@@ -22,6 +22,40 @@ from stockagent.data_sync.completed_forward_capacity import CapacityDeferred
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@pytest.mark.parametrize('problem',['none','guest','backing','alias','unmounted','controls','redirect'])
+def test_crypto_daily_projects_only_to_enrolled_workspace_with_control_headroom(tmp_path,monkeypatch,problem):
+    from stockagent.data_sync import workspace_volume as volume, workspace_source_handoff as handoff
+    root=tmp_path/'project'
+    root.mkdir()
+    for venue in ('binance','okx','bybit'):
+        data=root/('data_'+venue)
+        if venue=='bybit' and problem!='alias':
+            dest=root/'service_data/stockagent-live/data_bybit'
+            data.symlink_to(dest)
+            data=dest
+        (data/'1m').mkdir(parents=True)
+        if problem=='redirect' and venue=='okx':
+            (data/'daily').symlink_to(data/'1m')
+        else:
+            (data/'daily').mkdir()
+    monkeypatch.setattr(dispatch,'ROOT',root)
+    real=Path.stat
+    def info(path,*args,**kw):
+        stat=real(path,*args,**kw)
+        if path==root:
+            return SimpleNamespace(st_dev=stat.st_dev+1)
+        return stat
+    monkeypatch.setattr(Path,'stat',info)
+    monkeypatch.setattr(handoff,'guard_path',lambda path:problem!='unmounted')
+    monkeypatch.setattr(volume,'configuration',lambda:{'mount_point':str(tmp_path)})
+    monkeypatch.setattr(volume,'background_write_reserve',lambda config:96)
+    monkeypatch.setattr(volume,'admit',lambda **kw:dict(physical_free_bytes=90 if problem=='backing' else 100,
+                                                      filesystem_available_bytes=92 if problem=='guest' else 100))
+    monkeypatch.setattr(dispatch,'priority_dispatch_status',lambda *a,**kw:dict(
+        state='deferred' if problem=='controls' else 'admitted',required_bytes=49))
+    assert dispatch.main(['--crypto-daily','--path',str(root)])==(0 if problem=='none' else 75)
+
+
 def _inventory(root):
     return {str(path.relative_to(root)): (
         hashlib.sha256(path.read_bytes()).hexdigest(), path.stat().st_ino,

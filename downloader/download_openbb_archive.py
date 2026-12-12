@@ -23,7 +23,7 @@ from concurrent.futures import (
     ThreadPoolExecutor,
     wait,
 )
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -6398,13 +6398,30 @@ class Manifest:
         return max(0.0, (due - datetime.now(timezone.utc)).total_seconds())
 
     def accepted_endpoints(self, plan_token: str) -> set[str]:
-        """Return routes with evidence of data or authoritative absence."""
+        """Seek to each next accepted endpoint within one SQLite snapshot.
+
+        The active-plan index orders the non-null endpoint after the three
+        equality constraints. Skip duplicate groups within each status and
+        combine the two small sets in Python.
+        """
         return {
             str(row[0])
             for row in self.connection.execute(
                 """
-                SELECT DISTINCT endpoint FROM tasks
-                WHERE active=1 AND plan_token=? AND status IN ('success','empty')
+                WITH RECURSIVE routes(status, endpoint) AS (
+                    SELECT 'success', MIN(endpoint) FROM tasks INDEXED BY idx_tasks_active_plan
+                    WHERE active=1 AND plan_token=?1 AND status='success'
+                    UNION ALL
+                    SELECT 'empty', MIN(endpoint) FROM tasks INDEXED BY idx_tasks_active_plan
+                    WHERE active=1 AND plan_token=?1 AND status='empty'
+                    UNION ALL
+                    SELECT r.status, (
+                        SELECT MIN(t.endpoint) FROM tasks AS t INDEXED BY idx_tasks_active_plan
+                        WHERE t.active=1 AND t.plan_token=?1 AND t.status=r.status
+                          AND t.endpoint>r.endpoint
+                    ) FROM routes AS r WHERE r.endpoint IS NOT NULL
+                )
+                SELECT endpoint FROM routes WHERE endpoint IS NOT NULL
                 """,
                 (plan_token,),
             )
@@ -6576,6 +6593,85 @@ class Manifest:
         if terminal:
             _quarantine_obsolete_task_output(result.task)
 
+    def repair_empty_port_catalog(self, *, plan_token: str, apply: bool = False) -> int:
+        """Reopen only IMF validations against an empty port directory.
+
+        The legacy HTTP classifier mistook identifiers such as port401 for
+        a credential rejection. Keep the original diagnostic and every other
+        route's outcome. This is a bounded active-plan index lookup even when
+        the old one-time repair marker is present.
+        """
+        self.connection.create_function(
+            'openbb_empty_port_catalog', 1, _empty_port_catalog, deterministic=True
+        )
+        condition = """
+            active=1 AND plan_token=? AND status='unavailable'
+            AND endpoint='economy.shipping.port_volume'
+            AND json_extract(provider_outcomes_json, '$.imf')='unavailable'
+            AND openbb_empty_port_catalog(json_extract(provider_evidence_json, '$.imf'))
+            AND EXISTS (SELECT 1 FROM json_each(providers_json) WHERE value='imf')
+        """
+        if not apply:
+            return self.connection.execute(
+                f'SELECT count(*) FROM tasks INDEXED BY idx_tasks_active_plan WHERE {condition}',
+                (plan_token,),
+            ).fetchone()[0]
+        with self.connection:
+            cursor = self.connection.execute(
+                f"""UPDATE tasks INDEXED BY idx_tasks_active_plan
+                       SET status='pending', selected_provider=NULL, execution_started_at=NULL,
+                           provider_outcomes_json=json_remove(provider_outcomes_json, '$.imf'),
+                           attempts=MAX(0,attempts-1), updated_at=?
+                     WHERE {condition}""",
+                (datetime.now(timezone.utc).isoformat(), plan_token),
+            )
+        return cursor.rowcount
+
+    def repair_macro_history_adapters(self, *, plan_token: str, apply: bool = False) -> int:
+        """Retry only the two superseded adapter errors, once per task and plan."""
+        routes = (
+            ("oecd", "economy.gdp.nominal", "%Error with the OECD request: 404",
+             """AND json_extract(kwargs_json,'$.country')='all'
+                AND json_extract(kwargs_json,'$.frequency')='quarter'
+                AND json_extract(kwargs_json,'$.units')='level'
+                AND json_extract(kwargs_json,'$.price_base')='current_prices'"""),
+            ("imf", "economy.shipping.chokepoint_volume", "%Failed to fetch data for chokepoint%: 'features'%",
+             "AND json_extract(kwargs_json,'$.chokepoint') IS NULL"),
+        )
+        changed = 0
+        with self.connection if apply else nullcontext():
+            for provider, endpoint, message, dimensions in routes:
+                where = f"""active=1 AND plan_token=? AND status='failed' AND endpoint=?
+                    AND selected_provider=? AND error LIKE ?
+                    AND json_extract(provider_outcomes_json, '$.{provider}')='permanent'
+                    AND json_type(kwargs_json,'$.start_date')='text' AND json_type(kwargs_json,'$.end_date')='text'
+                    AND EXISTS (SELECT 1 FROM json_each(providers_json) WHERE value=?)
+                    {dimensions}"""
+                params = (plan_token, endpoint, provider, message, provider)
+                rows = self.connection.execute(
+                    f"SELECT task_id,error FROM tasks INDEXED BY idx_tasks_active_plan WHERE {where}", params
+                ).fetchall()
+                for task_id, error in rows:
+                    marker = f"macro_history_adapter_v1:{plan_token}:{task_id}"
+                    if self.meta_value(marker) is not None:
+                        continue
+                    if not apply:
+                        changed += 1
+                        continue
+                    stamp = datetime.now(timezone.utc).isoformat()
+                    update = self.connection.execute(
+                        f"""UPDATE tasks SET status='pending',selected_provider=NULL,execution_started_at=NULL,
+                            provider_outcomes_json=json_remove(provider_outcomes_json,'$.{provider}'),updated_at=?
+                            WHERE task_id=? AND error=? AND {where}
+                            AND NOT EXISTS (SELECT 1 FROM archive_meta WHERE key=?)""",
+                        (stamp, task_id, error, *params, marker),
+                    )
+                    if update.rowcount:
+                        self.connection.execute("INSERT INTO archive_meta(key,value,updated_at) VALUES(?,?,?)",
+                                                (marker, error, stamp))
+                        changed += 1
+        return changed
+
     def repair_unproven_provider_outcomes(
         self,
         unavailable_providers: Mapping[str, str],
@@ -6592,6 +6688,8 @@ class Manifest:
         categorical-only outcomes are removed so they are observed again under
         the evidence-preserving schema.
         """
+        port_repairs = self.repair_empty_port_catalog(plan_token=plan_token, apply=True)
+        port_repairs += self.repair_macro_history_adapters(plan_token=plan_token, apply=True)
         global_scopes = frozenset(map(str, unavailable_providers))
         route_scopes = frozenset(
             (str(provider), str(endpoint)) for provider, endpoint in unavailable_routes
@@ -6604,7 +6702,7 @@ class Manifest:
         if self.meta_value(recovery_key) == str(
             UNPROVEN_PROVIDER_OUTCOME_RECOVERY_REVISION
         ):
-            return 0
+            return port_repairs
 
         def capability_proven(
             provider: object, endpoint: object, kwargs_json: object
@@ -6689,7 +6787,7 @@ class Manifest:
             recovery_key, str(UNPROVEN_PROVIDER_OUTCOME_RECOVERY_REVISION)
         )
         self.connection.commit()
-        return max(0, int(cursor.rowcount))
+        return port_repairs + max(0, int(cursor.rowcount))
 
     def repair_unproven_permanent_outcomes(self, *, plan_token: str) -> int:
         """Requeue permanent provider claims that lost their error evidence.
@@ -16414,12 +16512,21 @@ def _is_http_status_500(exc: Exception) -> bool:
     )
 
 
+def _empty_port_catalog(value: object) -> bool:
+    text = str(value or '').lower()
+    return ('invalid port_code:' in text and 'available options: []' in text
+            and not is_authoritative_unavailable_evidence(text)
+            and not re.search(r'\b(?:http|status|error)\s*[:=]?\s*(?:401|402|403|429)\b', text))
+
+
 def classify_error(exc: Exception) -> str:
     text = f"{type(exc).__name__}: {exc}".lower()
     if 'eiaworkbooktransienterror' in text:
         return 'rate' if getattr(exc,'code',None) == 429 else 'transient'
     if "__archive_provider_deferred__" in text:
         return "deferred"
+    if _empty_port_catalog(text):
+        return "transient"
     if (
         isinstance(exc, ProviderResponseShapeError)
         or "providerresponseshapeerror" in text
@@ -17313,6 +17420,23 @@ class OpenBBWorker:
                                 from openbb_eia_history import fetch_history
 
                             result = ColumnarTaskPayload(fetch_history(provider_kwargs, self.obb))
+                        elif (task.endpoint == "economy.gdp.nominal" and provider == "oecd"
+                              and tuple(provider_kwargs.get(k) for k in ("country","frequency","units","price_base"))
+                              == ("all", "quarter", "level", "current_prices")
+                              and provider_kwargs.get("start_date") and provider_kwargs.get("end_date")):
+                            if __package__:
+                                from .openbb_macro_history import nominal_quarterly_usd
+                            else:
+                                from openbb_macro_history import nominal_quarterly_usd
+                            result = ColumnarTaskPayload(nominal_quarterly_usd(provider_kwargs))
+                        elif (task.endpoint == "economy.shipping.chokepoint_volume" and provider == "imf"
+                              and not provider_kwargs.get("chokepoint")
+                              and provider_kwargs.get("start_date") and provider_kwargs.get("end_date")):
+                            if __package__:
+                                from .openbb_macro_history import chokepoint_volume
+                            else:
+                                from openbb_macro_history import chokepoint_volume
+                            result = ColumnarTaskPayload(chokepoint_volume(provider_kwargs))
                         elif task.endpoint == "economy.gdp.forecast" and provider == "oecd":
                             if __package__:
                                 from .openbb_oecd_history import fetch_gdp_forecast
@@ -17666,7 +17790,7 @@ class OpenBBWorker:
                     # evidence.  Repeating it immediately only consumes the
                     # upstream request budget; persist a task deadline below
                     # and let unrelated URLs continue through the provider.
-                    if _is_http_server_error(exc):
+                    if _is_http_server_error(exc) or _empty_port_catalog(exc):
                         break
                     if attempt + 1 < self.max_retries:
                         delay = min(self.max_backoff, self.base_backoff * (2**attempt))

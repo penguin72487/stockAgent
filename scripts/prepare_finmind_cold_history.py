@@ -48,14 +48,23 @@ def record_census_workload(operation, checkpoint, attempt, anchor):
             cached = json.loads(read_stable_bytes(target, maximum=8192))
         except FileNotFoundError:
             cached = {}
-        if all(cached.get(k) == v for k,v in binding.items()):
+        # Ranges describe this immutable index and scope list. A new
+        # cutover anchor changes the projection, not those range counts.
+        if all(cached.get(k) == v for k,v in binding.items() if k != 'anchor_sha256'):
             counts = cached.get('excluded_files_by_scope')
         else:
             # Three B-tree ranges on the previous immutable SSD index. Subsequent
             # retries reuse these counts, and an already narrowed index returns zeros.
             counts = {}
+            # COUNT over millions of pages is advisory only. Keep the
+            # collector off this path if counting would monopolize the
+            # publication lease. A narrowed index needs only empty seeks.
+            deadline = time.monotonic()+1.0
             with closing(sqlite3.connect(checkpoint.index.as_uri()+'?mode=ro&immutable=1', uri=True)) as db:
+                db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 8192)
                 for scope in history.SCOPES:
+                    if time.monotonic() >= deadline:
+                        return
                     low, high = (scope+'/').encode(), (scope+'0').encode()
                     counts[scope] = db.execute("SELECT count(*) FROM entries WHERE path>=? AND path<? "
                                                "AND kind='file'", (low, high)).fetchone()[0]

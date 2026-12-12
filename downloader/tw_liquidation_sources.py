@@ -129,7 +129,13 @@ class Sources:
             return r.status_code,r.headers,bytes(buf)
 
     def landing(self):
-        code,_,data=self.request("GET",FOI,limit=1_000_000)
+        # Retry only the idempotent edition probe. A temporary connection
+        # failure here would otherwise defer the entire index until tomorrow.
+        try:
+            code,_,data=self.request("GET",FOI,limit=1_000_000)
+        except requests.exceptions.ConnectTimeout:
+            sleep(1)
+            code,_,data=self.request("GET",FOI,limit=1_000_000)
         if code!=200:raise ValueError("FOI landing unavailable")
         soup=BeautifulSoup(data,"html.parser")
         return foi_release(soup),foi_form(soup)

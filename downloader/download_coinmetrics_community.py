@@ -830,4 +830,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_source_cli(main))
+    raise SystemExit(run_source_cli(main, reuse_workspace_probe=True))

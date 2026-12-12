@@ -76,7 +76,7 @@ def parse_args() -> argparse.Namespace:
 
 def _write_parquet_atomic(frame: pl.DataFrame, path: Path) -> None:
     from stockagent.data.working_parquet import write_working_parquet
-    write_working_parquet(path, frame)
+    write_working_parquet(path, frame, reserve_as_written=True, retry_pending_capacity=True)
 
 
 def _daily_frame(
@@ -366,7 +366,7 @@ def _run_locked_materialization(
                                  f"{type(error).__name__}: {error}")
 
     try:
-        require_working_stream_headroom(output_dir)
+        require_working_stream_headroom(output_dir, retry_pending=True)
         results = run_parallel_tasks(
             paths, work, max_workers=args.workers, desc=f"{args.provider} daily", unit="symbol",
             on_error=failed, on_result=lambda result: progress.update("daily_materialize", result.status),
@@ -428,4 +428,4 @@ def _run_locked_materialization(
 
 if __name__ == "__main__":
     from downloader.common import run_source_cli
-    raise SystemExit(run_source_cli(main))
+    raise SystemExit(run_source_cli(main, reuse_workspace_probe=True))

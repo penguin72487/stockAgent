@@ -76,11 +76,16 @@ def pending_feature_capacity_codes(report: Path) -> set[str]:
     return codes
 
 
-def run_source_cli(entrypoint):
-    """Return a temporary failure only for a declined local admission."""
+def run_source_cli(entrypoint, *, reuse_workspace_probe=False):
+    """Classify temporary admission failures without replaying source writes."""
     from downloader.dataset_lock import DatasetLockPathChanged, DatasetLockTimeout
     from stockagent.data.working_parquet import SourceWorkingCapacityDeferred
     from stockagent.data_sync.workspace_volume import WorkspaceMountProbeTimeout
+    if reuse_workspace_probe:
+        # Keep only the read-only transport for the duration of this CLI.
+        # The probe still checks every nonce, volume identity and free space.
+        from stockagent.data_sync import workspace_identity_session
+        workspace_identity_session.enable()
     try:
         return entrypoint()
     except DatasetLockPathChanged:
@@ -94,6 +99,9 @@ def run_source_cli(entrypoint):
     except SourceWorkingCapacityDeferred as error:
         print(json.dumps({"state": "capacity_deferred", "admission": error.admission}), flush=True)
         return 75
+    finally:
+        if reuse_workspace_probe:
+            workspace_identity_session.disable()
 
 
 def load_env_file(

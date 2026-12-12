@@ -370,6 +370,37 @@ def test_scheduler_step_receipt_omits_commands_and_publishes_latest(
     assert "command" not in persisted
 
 
+@pytest.mark.parametrize("deferred", [True, False])
+def test_daily_resume_executes_only_the_selected_groups(tmp_path, deferred):
+    command = """
+    source downloader/run_daily_all_markets.sh
+    RUN_CRYPTO_ETF_HISTORY=1
+    RUN_COINMETRICS_COMMUNITY=1
+    run_crypto_etf_history_incremental() { echo etf >> "$RUN_RECORD_FILE.steps"; return "$ETF_RC"; }
+    run_coinmetrics_community_incremental() { echo coin >> "$RUN_RECORD_FILE.steps"; }
+    run_frankfurter_incremental() { echo unexpected >> "$RUN_RECORD_FILE.steps"; }
+    run_data_quality_audit() { echo unexpected >> "$RUN_RECORD_FILE.steps"; }
+    run_once_cycle 1 crypto_etf_history coinmetrics_community
+    """
+    result = subprocess.run(["bash", "-c", f'RUN_RECORD_FILE={shlex.quote(str(tmp_path/"record"))}\n'
+                             f'ETF_RC={75 if deferred else 0}\n' + command],
+                            cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True)
+    assert result.returncode == (75 if deferred else 0), result.stderr
+    assert (tmp_path/"record.steps").read_text().splitlines() == ["etf", "coin"]
+    assert (tmp_path/"record").read_text().splitlines()[-1].split("\t")[4] == ("deferred" if deferred else "completed")
+
+
+def test_daily_runner_does_not_parse_a_new_revision_after_main(tmp_path):
+    source = (Path(__file__).resolve().parents[1]/"downloader/run_daily_all_markets.sh").read_text()
+    guard = 'if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then'
+    runner = tmp_path/"runner.sh"
+    # Simulate a writer extending the file while a successful old main runs.
+    runner.write_text("""set -euo pipefail
+main() { printf 'broken="' >> "$0"; }
+""" + source[source.rindex(guard):])
+    subprocess.run(["bash", str(runner)], check=True)
+
+
 def test_daily_runner_records_real_failed_exit_code(tmp_path: Path) -> None:
     receipt_dir = tmp_path / "run"
     latest_dir = tmp_path / "latest"

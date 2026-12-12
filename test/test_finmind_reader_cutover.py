@@ -161,8 +161,28 @@ def test_census_estimate_counts_only_files_in_fixed_ranges_and_reuses_the_index(
     monkeypatch.setattr(sqlite3,'connect',lambda *args, **kwargs: pytest.fail('counted the same censused ranges twice'))
     second = prepare.record_census_workload(tmp_path, checkpoint, 'b'*32, 'd'*64)
     assert second == {**first, 'attempt_id':'b'*32}
+    rebound = prepare.record_census_workload(tmp_path, checkpoint, 'c'*32, 'f'*64)
+    assert rebound == {**first,'attempt_id':'c'*32,'anchor_sha256':'f'*64}
     checkpoint.record.write_text(json.dumps({'state':'superseded'}))
     assert prepare.record_census_workload(tmp_path, checkpoint, 'e'*32, 'd'*64) is None
+
+
+def test_workload_query_yields_to_publication_without_persisting_partial_counts(tmp_path,monkeypatch):
+    from scripts import prepare_finmind_cold_history as prepare
+    from stockagent.data_sync.packing_checkpoint import SourceCensusCheckpoint
+    checkpoint = SourceCensusCheckpoint(tmp_path/'checkpoint', None)
+    with sqlite3.connect(checkpoint.index) as db:
+        db.execute('CREATE TABLE entries(path BLOB PRIMARY KEY,kind TEXT) WITHOUT ROWID')
+        db.executemany('INSERT INTO entries VALUES (?,?)',
+                       (((history.SCOPES[0]+'/'+str(i)).encode(),'file') for i in range(12000)))
+    checkpoint.record.write_text(json.dumps({'state':'sealed','sha256':'d'*64,
+        'bytes':checkpoint.index.stat().st_size,'summary':{'files':13000}}))
+    (tmp_path/'publication').mkdir()
+    from types import SimpleNamespace
+    ticks = iter([0.,.1,2.])
+    monkeypatch.setattr(prepare,'time',SimpleNamespace(monotonic=lambda:next(ticks,2.)))
+    assert prepare.record_census_workload(tmp_path,checkpoint,'a'*32,'b'*64) is None
+    assert not list((tmp_path/'publication').iterdir())
 
 
 @pytest.mark.parametrize('refresh', [False, True])

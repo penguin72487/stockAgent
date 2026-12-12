@@ -1055,6 +1055,7 @@ run_market_close_cycle() {
 
 run_once_cycle() {
   local cycle_id="$1"
+  shift
   local cycle_start
   local cycle_end
   local cycle_elapsed
@@ -1064,22 +1065,41 @@ run_once_cycle() {
   cycle_start="$(date +%s)"
   log "cycle=${cycle_id} start mode=${RUN_MODE} root=${ROOT_DIR}"
 
-  run_parallel_groups \
-    alpaca_us run_alpaca_us_incremental \
-    yahoo run_yahoo_incremental \
-    tw_public run_tw_public_data_update \
-    frankfurter run_frankfurter_incremental \
-    okx_perpetuals run_okx_perp_incremental \
-    bybit_perpetuals run_bybit_perp_incremental \
-    binance_perpetuals run_binance_perp_incremental \
-    crypto_reference run_crypto_reference_incremental \
-    dune_crypto_history run_dune_crypto_history_incremental \
-    crypto_etf_history run_crypto_etf_history_incremental \
-    fred_crypto_macro run_fred_crypto_macro_daily \
-    free_public_context run_free_public_context_incremental \
-    coinmetrics_community run_coinmetrics_community_incremental
-
-  run_data_quality_audit "$cycle_id" || true
+  if (( $# )); then
+    log "cycle=${cycle_id} resuming_deferred_groups=$*"
+    local -a selected=()
+    local group
+    for group in "$@"; do
+      case "$group" in
+        frankfurter) [[ "$RUN_FRANKFURTER" == 1 ]] || return 75
+          selected+=("$group" run_frankfurter_incremental) ;;
+        crypto_etf_history) [[ "$RUN_CRYPTO_ETF_HISTORY" == 1 ]] || return 75
+          selected+=("$group" run_crypto_etf_history_incremental) ;;
+        coinmetrics_community) [[ "$RUN_COINMETRICS_COMMUNITY" == 1 ]] || return 75
+          selected+=("$group" run_coinmetrics_community_incremental) ;;
+        *) return 75 ;;
+      esac
+    done
+    # Each writer checks capacity when it starts. Avoid competing for
+    # scratch a second time, and do not repeat successful providers.
+    DAILY_PARALLEL_GROUPS=0 run_parallel_groups "${selected[@]}"
+  else
+    run_parallel_groups \
+      alpaca_us run_alpaca_us_incremental \
+      yahoo run_yahoo_incremental \
+      tw_public run_tw_public_data_update \
+      frankfurter run_frankfurter_incremental \
+      okx_perpetuals run_okx_perp_incremental \
+      bybit_perpetuals run_bybit_perp_incremental \
+      binance_perpetuals run_binance_perp_incremental \
+      crypto_reference run_crypto_reference_incremental \
+      dune_crypto_history run_dune_crypto_history_incremental \
+      crypto_etf_history run_crypto_etf_history_incremental \
+      fred_crypto_macro run_fred_crypto_macro_daily \
+      free_public_context run_free_public_context_incremental \
+      coinmetrics_community run_coinmetrics_community_incremental
+    run_data_quality_audit "$cycle_id" || true
+  fi
 
   cycle_end="$(date +%s)"
   cycle_elapsed="$((cycle_end - cycle_start))"
@@ -1104,6 +1124,7 @@ acquire_lock() {
   exec 9>"$LOCK_FILE"
   if ! flock -n 9; then
     log "another scheduler instance is running lock_file=${LOCK_FILE}"
+    if [[ "${1:-}" == --deferred-of ]]; then exit 75; fi
     exit 3
   fi
 }
@@ -1296,25 +1317,41 @@ run_scheduler() {
 }
 
 main() {
-  local registered_scope
+  local registered_scope selection
+  local -a retry_groups=()
   if registered_scope="$(registered_log_scope)"; then
     validate_settings
-    acquire_lock
+    acquire_lock "${1:-}"
+    if [[ "${1:-}" == --deferred-of ]]; then
+      [[ "$registered_scope" == daily && "$RUN_MODE" == once && $# == 2 ]] || return 2
+      selection="$("$PYTHON_BIN" -m downloader.registered_runtime_log daily --deferred-of "$2")" || return 75
+      read -r -a retry_groups <<< "$selection"
+      (( ${#retry_groups[@]} )) || return 75
+    fi
     mkdir -p "$RUN_LOG_DIR"
     if ! "$PYTHON_BIN" -m downloader.registered_runtime_log "$registered_scope" --writer-log "$RUN_LOG_FILE"; then
       log "registered_progress_head_unavailable scope=${registered_scope}"
     fi
     init_run_logging
   else
+    if [[ "${1:-}" == --deferred-of ]]; then return 75; fi
     init_run_logging
     validate_settings
     acquire_lock
   fi
   load_schedule_state
   log "scheduler boot run_id=${RUN_ID} run_mode=${RUN_MODE} parallel_groups=${DAILY_PARALLEL_GROUPS} interval_sec=${INTERVAL_SECONDS} max_cycles=${MAX_CYCLES} crypto_grain=${CRYPTO_ACTIVE_INTRADAY_GRAIN} crypto_events=disabled python=${PYTHON_BIN} log_file=${RUN_LOG_FILE}"
-  run_scheduler
+  if (( ${#retry_groups[@]} )); then
+    log "resuming_deferred_run=$2"
+    run_once_cycle 1 "${retry_groups[@]}"
+  else
+    run_scheduler
+  fi
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  # Finish in this parsed compound command. A long cycle must never parse
+  # an appended or shifted tail from a different revision after main returns.
   main "$@"
+  exit "$?"
 fi

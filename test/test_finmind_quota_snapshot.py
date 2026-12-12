@@ -106,3 +106,28 @@ def test_slow_inventory_has_its_own_clock_while_quota_ticks_each_minute(tmp_path
     assert sampler._eta_due(tmp_path, now + timedelta(seconds=120))
     status.write_text(json.dumps({'state': 'failed', 'attempt_started_at_utc': now.isoformat()}))
     assert sampler._eta_due(tmp_path, now + timedelta(seconds=60))
+
+
+def test_scheduled_quota_and_eta_do_not_duplicate_work_or_provider_calls(tmp_path, monkeypatch):
+    monkeypatch.setattr(sampler, '__file__', str(tmp_path / 'scripts' / 'snapshot_finmind_quota.py'))
+    root = tmp_path / 'data_finmind'
+    root.mkdir()
+    calls = []
+    monkeypatch.setattr(sampler, 'load_env_file', lambda *_a, **_kw: calls.append('env'))
+    monkeypatch.setattr(sampler, 'verified_account', lambda *_a, **_kw: calls.append('account') or {
+        'tier': 'Sponsor', 'provider_used_in_hour': 30, 'official_requests_per_hour': 6000})
+    monkeypatch.setattr(sampler, 'sample_local_dispatch', lambda *_: calls.append('dispatch'))
+    monkeypatch.setattr('scripts.check_finmind_health.sample', lambda *_a, **_kw: calls.append('health'))
+    monkeypatch.setattr(sampler, 'sample_local_eta', lambda *_: calls.append('eta'))
+    monkeypatch.setattr('sys.argv', ['snapshot_finmind_quota', '--quota-only'])
+    assert sampler.main() == 0
+    assert calls == ['env', 'account', 'dispatch', 'health']
+    monkeypatch.setattr('sys.argv', ['snapshot_finmind_quota', '--eta-if-due'])
+    assert sampler.main() == 1
+    assert calls.pop() == 'eta'
+    assert json.loads((root / 'quota_refresh_status.json').read_bytes())['state'] == 'ok'
+    (root / 'eta_status.json').write_text('{}')
+    (root / 'eta_refresh_status.json').write_text(json.dumps({
+        'state': 'ok', 'attempt_started_at_utc': datetime.now(UTC).isoformat()}))
+    assert sampler.main() == 0
+    assert calls == ['env', 'account', 'dispatch', 'health']

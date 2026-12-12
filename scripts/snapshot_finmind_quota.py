@@ -89,7 +89,7 @@ def _eta_due(root: Path, now: datetime) -> bool:
         return True
 
 
-def sample_cycle(root: Path, *, token: str, audit_path: Path) -> int:
+def sample_cycle(root: Path, *, token: str, audit_path: Path, include_eta: bool = True) -> int:
     """Keep quota, local dispatch, ETA and health diagnostics independently recoverable."""
     started = datetime.now(UTC)
     failures = []
@@ -108,7 +108,7 @@ def sample_cycle(root: Path, *, token: str, audit_path: Path) -> int:
         except (OSError, RuntimeError, ValueError, sqlite3.Error) as error:
             failures.append('dispatch_sample_failed')
             print(f'FinMind local dispatch sample failed ({type(error).__name__})')
-    if _eta_due(root, started) and sample_local_eta(root) is None:
+    if include_eta and _eta_due(root, started) and sample_local_eta(root) is None:
         failures.append('eta_sample_failed')
     atomic_write_json(root / 'quota_refresh_status.json', {
         'schema_version': 1, 'state': 'failed' if failures else 'ok',
@@ -126,14 +126,20 @@ def sample_cycle(root: Path, *, token: str, audit_path: Path) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--eta-only', action='store_true', help='estimate from local receipts only; no provider call')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--eta-only', action='store_true', help='estimate from local receipts only')
+    mode.add_argument('--eta-if-due', action='store_true', help='refresh local estimate when due, without provider calls')
+    mode.add_argument('--quota-only', action='store_true', help='sample account and dispatch independently of ETA work')
     args = parser.parse_args()
     repo_root = Path(__file__).resolve().parents[1]
-    if args.eta_only:
-        return 0 if sample_local_eta(repo_root / 'data_finmind') is not None else 1
+    root = repo_root / 'data_finmind'
+    if args.eta_only or args.eta_if_due:
+        if args.eta_if_due and not _eta_due(root, datetime.now(UTC)):
+            return 0
+        return 0 if sample_local_eta(root) is not None else 1
     load_env_file(repo_root / ".env", allowed_names=("FINMIND_TOKEN",))
     token = os.environ.get("FINMIND_TOKEN", "").strip()
-    return sample_cycle(repo_root / 'data_finmind', token=token,
+    return sample_cycle(root, token=token, include_eta=not args.quota_only,
                         audit_path=repo_root / 'artifacts/data_quality/finmind_sponsor_source_audit/latest.json')
 
 

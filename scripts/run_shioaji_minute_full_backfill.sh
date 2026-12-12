@@ -267,6 +267,21 @@ else:
 PY
 }
 
+audit_minute_frontier() {
+  echo "[shioaji-minute-runner] auditing historical source coverage from 2020-03-02"
+  run_fintech_python -m scripts.audit_shioaji_minute_history \
+    --start-date 2020-03-02 --end-date "$BACKFILL_END_DATE" --require-classified
+}
+
+refresh_daily_and_hybrid() {
+  # Daily inputs may change independently of a committed minute generation.
+  echo "[shioaji-minute-runner] materializing zero-traffic daily and hybrid datasets"
+  run_fintech_python -m downloader.download_shioaji_tw_kbars \
+    --local-only --start-date 2020-03-02 --end-date "$BACKFILL_END_DATE"
+  run_fintech_python -m scripts.build_tw_shioaji_dataset
+  run_fintech_python -m scripts.audit_tw_shioaji_dataset
+}
+
 echo "[shioaji-minute-runner] started_at=$(TZ=Asia/Taipei date --iso-8601=seconds) rolling_target=true"
 
 deferred_publication_day=""
@@ -320,7 +335,6 @@ PY
     continue
   fi
 
-  echo "[shioaji-minute-runner] download_start=$(TZ=Asia/Taipei date --iso-8601=seconds)"
   echo "[shioaji-minute-runner] connection_plan minute_workers=$minute_workers fop_workers=$fop_workers reserved_fop=$reserved_fop history_workers=$history_workers reserved_history=$reserved_history reserved_stock_quotes=$quote_clients stop_at=$minute_deadline account_limit=5"
   minute_deadline_args=()
   if [[ "$minute_deadline" != - ]]; then
@@ -354,6 +368,24 @@ PY
     minute_retry_args+=(--retry-source-gaps --fallback-missing-kbars-to-ticks)
   fi
   echo "[shioaji-minute-runner] frontier_ready_before_run=$frontier_ready_before_run retry_source_gaps=$retry_source_gaps deferred_source_gap_retry=$deferred_source_gap_retry marker=$SOURCE_GAP_RETRY_MARKER"
+  minute_publication_sync_root="${STOCKAGENT_PACKED_ROOT:-/srv/stockagent-packed}"
+  # A repeat of a closed session used to rewrite run receipts and then
+  # hold the D publication fence for another full inventory. Reuse only
+  # the exact pair bound to both local validations, before any new write.
+  if [[ "$frontier_ready_before_run" == 1 && "$retry_source_gaps" == 0 \
+        && "$deferred_source_gap_retry" == 0 && -z "$deferred_publication_day" \
+        && -f "$minute_publication_sync_root/.stockagent-d-primary" ]] \
+      && run_fintech_python -m scripts.check_shioaji_minute_publication \
+        --target-date "$BACKFILL_END_DATE" --source-rows "$source_rows_before" \
+        --fingerprint "$source_fingerprint_before" --source-lock-fd 9 \
+        --sync-root "$minute_publication_sync_root" \
+      && audit_minute_frontier; then
+    refresh_daily_and_hybrid
+    echo "[shioaji-minute-runner] cold_publication=reused_existing_pair api_requests_started=0"
+    echo "[shioaji-minute-runner] collection_completed_at=$(TZ=Asia/Taipei date --iso-8601=seconds)"
+    exit 0
+  fi
+  echo "[shioaji-minute-runner] download_start=$(TZ=Asia/Taipei date --iso-8601=seconds)"
   download_started_ns="$(date +%s%N)"
   set +e
   run_fintech_python -m downloader.download_shioaji_tw_minute_kbars \
@@ -433,11 +465,7 @@ PY
 
   if (( download_rc == 0 )) \
     && [[ "$summary_state" == "ready=true "* ]]; then
-    echo "[shioaji-minute-runner] auditing historical source coverage from 2020-03-02"
-    if ! run_fintech_python -m scripts.audit_shioaji_minute_history \
-      --start-date 2020-03-02 \
-      --end-date "$BACKFILL_END_DATE" \
-      --require-classified; then
+    if ! audit_minute_frontier; then
       echo "[shioaji-minute-runner] source_history_audit=incomplete reason=unclassified_or_pending_history"
       minute_runner_sleep_unlocked 300
       continue
@@ -478,17 +506,10 @@ PY
     fi
     # Code tests run at deployment/CI, not once per unchanged data refresh.
     # Source receipts and the full dataset audit are the runtime gates.
-    echo "[shioaji-minute-runner] materializing zero-traffic daily and hybrid datasets"
-    run_fintech_python -m downloader.download_shioaji_tw_kbars \
-      --local-only \
-      --start-date 2020-03-02 \
-      --end-date "$BACKFILL_END_DATE"
-    run_fintech_python -m scripts.build_tw_shioaji_dataset
-    run_fintech_python -m scripts.audit_tw_shioaji_dataset
+    refresh_daily_and_hybrid
     # The terminal collector owns FD 9. Borrow its exact catalog coordination
     # lock so verification/publication cannot race the next downloader. This
     # uses the canonical cold publisher, never raw small-file synchronization.
-    minute_publication_sync_root="${STOCKAGENT_PACKED_ROOT:-/srv/stockagent-packed}"
     minute_raw_notification=()
     minute_research_notification=()
     if [[ -f "$minute_publication_sync_root/.stockagent-d-primary" ]]; then

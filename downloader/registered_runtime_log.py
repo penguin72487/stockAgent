@@ -7,6 +7,7 @@ Only explicit bootstrap can perform the legacy latest-mtime census.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import fcntl
 import json
 import os
@@ -107,12 +108,17 @@ def _publish(directory: Path, scope: str, log: Path, *, create: bool) -> None:
                            durable=True, mode=0o600)
 
 
-def publish_from_writer(root: Path, scope: str, log: Path, lock_fd: int) -> None:
+def _require_writer(root, scope, lock_fd):
     directory, lock = paths(root, scope)
     info = os.fstat(lock_fd)
     if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not os.path.samestat(info, lock.lstat())):
         raise ValueError("registered log writer lock differs")
     fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return directory
+
+
+def publish_from_writer(root: Path, scope: str, log: Path, lock_fd: int) -> None:
+    directory = _require_writer(root, scope, lock_fd)
     try:
         _publish(directory, scope, log, create=True)
     except (OSError, ValueError):
@@ -145,13 +151,90 @@ def bootstrap(root: Path, scope: str) -> str:
         return "writer_busy"
 
 
+_RESUMABLE_DAILY = {
+    "frankfurter": "frankfurter_forex_incremental",
+    "crypto_etf_history": "crypto_etf_history_update",
+    "coinmetrics_community": "coinmetrics_community_update",
+}
+
+
+def deferred_daily_groups(root, run_id, lock_fd, *, now=None):
+    """Only resume a closed, still-current daily cycle with exclusively retriable groups."""
+    directory = _require_writer(root, "daily", lock_fd)
+    now = now or datetime.now(timezone.utc)
+    if (not re.fullmatch(r"registered-daily-\d{8}T\d{15}Z", run_id)
+            or directory.resolve(strict=True) != directory
+            or _head(directory, "daily")["name"] != run_id + ".log"):
+        return ()
+    log = directory / (run_id + ".log")
+    with _read_regular(log) as stream:
+        info = _regular(stream)
+        head = _head(directory, "daily")
+        if (info.st_dev, info.st_ino) != (head["device"], head["inode"]):
+            return ()
+    with _read_regular(directory.parent / "registered_daily_runs.tsv") as stream:
+        # The append-only cycle log can also be linked by the local backup
+        # owner. It is a read-only hint, independently matched to the current
+        # log inode and two unaliased step receipts under the runner lock.
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            return ()
+        size = info.st_size
+        stream.seek(max(0, size - 8192))
+        tail = stream.read(8192)
+        after = os.fstat(stream.fileno())
+        if (size, info.st_mtime_ns, info.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            return ()
+    if not tail.endswith(b"\n"):
+        return ()
+    fields = tail.splitlines()[-1].decode().split("\t")
+    if (len(fields) != 8 or fields[1:5] != [run_id, "once", "1", "deferred"]
+            or fields[7] != str(log)):
+        return ()
+    groups = fields[6].split(",")
+    if len(set(groups)) != len(groups) or not set(groups) <= _RESUMABLE_DAILY.keys():
+        return ()
+    for group in groups:
+        step = _RESUMABLE_DAILY[group]
+        receipts = []
+        for name in (run_id, "latest"):
+            path = directory / "step_receipts" / name / (step + ".json")
+            if path.resolve(strict=True) != path:
+                return ()
+            with _read_regular(path) as stream:
+                if _regular(stream).st_size > 16384:
+                    return ()
+                receipts.append(json.loads(stream.read(16385)))
+        receipt, latest = receipts
+        if (not isinstance(receipt, dict) or receipt != latest or receipt.get("schema_version") != 1
+                or receipt.get("run_id") != run_id or receipt.get("run_mode") != "once"
+                or receipt.get("step") != step or receipt.get("state") != "deferred"
+                or receipt.get("exit_code") != 75):
+            return ()
+        ended = datetime.fromisoformat(receipt["ended_at_utc"])
+        if ended.tzinfo is None or not 300 <= (now - ended).total_seconds() < 86400:
+            return ()
+    return tuple(groups)
+
+
 def _main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scope", choices=SCOPES)
     parser.add_argument("--writer-log", type=Path)
+    parser.add_argument("--deferred-of")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
-    if args.writer_log is None:
+    if args.deferred_of is not None:
+        if args.scope != "daily" or args.writer_log is not None:
+            parser.error("deferred groups require the daily runner before log publication")
+        try:
+            groups = deferred_daily_groups(root, args.deferred_of, 9)
+        except (OSError, ValueError, TypeError, KeyError):
+            groups = ()
+        if not groups:
+            raise SystemExit(75)
+        print(" ".join(groups))
+    elif args.writer_log is None:
         print(json.dumps({"scope": args.scope, "state": bootstrap(root, args.scope)}), flush=True)
     else:
         publish_from_writer(root, args.scope, args.writer_log, 9)

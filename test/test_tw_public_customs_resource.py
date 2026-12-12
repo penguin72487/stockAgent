@@ -78,6 +78,19 @@ def test_resource_failure_names_actual_leg_without_changing_accepted_version(mon
     assert row["last_probe_failed_leg"]==result.failed_leg and "ticket" not in json.dumps(result.failed_leg)
     assert row["last_probe_http_status"] is None and row["http_status"]==304
 
+    from scripts.tw_day_trade_guardian_evidence import publication_source_diagnostics
+    events = dict(state, updated_at_taipei=AT.isoformat(), failed_probe_datasets=[SPEC.name])
+    def diagnosis():
+        return publication_source_diagnostics({}, events, known={SPEC.name},
+            session_date=AT.date().isoformat(), observed=AT)["by_dataset"][SPEC.name]
+    # A failed CSV must be diagnosed even before the day's first group download.
+    assert diagnosis() == {"probe_failed":True, "customs_attempt":{
+        "stage":"resource", "catalog_http":200, "checked_at":row["last_checked_at_taipei"]}}
+    row["last_probe_http_status"] = 502
+    assert diagnosis()["customs_attempt"]["request_http"] == 502
+    row["last_checked_at_taipei"] = AT.replace(day=10).isoformat()
+    assert diagnosis() == {"probe_failed":True}
+
 
 def test_wrong_catalog_identity_or_html_resource_cannot_ack(monkeypatch):
     bad=probe(monkeypatch,lambda *a,**k:catalog(identity=99))

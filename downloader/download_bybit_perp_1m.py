@@ -13,4 +13,4 @@ from download_bybit_perp_daily import main
 
 if __name__ == "__main__":
     from downloader.common import run_source_cli
-    raise SystemExit(run_source_cli(main))
+    raise SystemExit(run_source_cli(main, reuse_workspace_probe=True))

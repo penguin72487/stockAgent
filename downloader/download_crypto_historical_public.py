@@ -29,6 +29,8 @@ import polars as pl
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR.parent) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR.parent))
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
@@ -436,9 +438,6 @@ def main() -> None:
     if end < start:
         raise ValueError(f"invalid date range: {start}..{end}")
     output_dir = args.output_dir.resolve()
-    repo_root = SCRIPT_DIR.parent
-    if str(repo_root) not in sys.path:
-        sys.path.insert(0, str(repo_root))
     from stockagent.data_sync.workspace_source_handoff import guard_locked_path, guard_path
     guard_path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
