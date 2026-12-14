@@ -72,9 +72,46 @@ def _member(name: str) -> None:
 
 
 @dataclass(frozen=True, slots=True)
+class _ZipBody:
+    """Read a bounded member from its private ZIP and verify it on every use."""
+
+    archive: zipfile.ZipFile
+    entry: zipfile.ZipInfo
+    digest: str
+
+    def __len__(self) -> int:
+        return self.entry.file_size
+
+    def read(self) -> bytes:
+        try:
+            body = self.archive.read(self.entry)
+        except (zipfile.BadZipFile, NotImplementedError, zlib.error, EOFError) as exc:
+            raise ValueError("corrupt source ZIP") from exc
+        _check(
+            len(body) == len(self) and _sha(body) == self.digest,
+            "ZIP member checksum mismatch",
+        )
+        return body
+
+
+@dataclass(frozen=True, slots=True)
 class _Node:
-    body: bytes | None
+    body: bytes | _ZipBody | None
     mode: int
+
+
+def _matches(stream, body: bytes | _ZipBody) -> bool:
+    expected = body.read() if isinstance(body, _ZipBody) else body
+    if len(expected) < _MIB:
+        return stream.read(len(expected) + 1) == expected
+    # A retained source.zip can reach 160 MiB. Compare every byte and EOF
+    # without allocating a second copy of the whole file on readback.
+    with memoryview(expected) as view:
+        for start in range(0, len(view), _MIB):
+            chunk = view[start : start + _MIB]
+            if stream.read(len(chunk)) != chunk:
+                return False
+    return not stream.read(1)
 
 
 def _unique_fields(pairs: list[tuple[str, object]]) -> dict:
@@ -83,7 +120,9 @@ def _unique_fields(pairs: list[tuple[str, object]]) -> dict:
     return result
 
 
-def _inventory(receipt: bytes, bundle: bytes, expected: str) -> dict[str, _Node]:
+def _inventory(
+    receipt: bytes, bundle: bytes, expected: str, *, lifetime: ExitStack | None = None
+) -> dict[str, _Node]:
     _check(
         type(receipt) is bytes
         and 0 < len(receipt) <= 8 * _MIB
@@ -127,7 +166,9 @@ def _inventory(receipt: bytes, bundle: bytes, expected: str) -> dict[str, _Node]
     )
     nodes = {}
     try:
-        with zipfile.ZipFile(io.BytesIO(bundle)) as archive:
+        with ExitStack() as local:
+            stack = local if lifetime is None else lifetime
+            archive = stack.enter_context(zipfile.ZipFile(io.BytesIO(bundle)))
             entries = archive.infolist()
             _check(
                 len(entries) == len(files)
@@ -151,11 +192,12 @@ def _inventory(receipt: bytes, bundle: bytes, expected: str) -> dict[str, _Node]
                     in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED),
                     "invalid ZIP member",
                 )
-                body = archive.read(entry)
-                _check(
-                    len(body) == entry.file_size and _sha(body) == files[name],
-                    "ZIP member checksum mismatch",
-                )
+                member = _ZipBody(archive, entry, files[name])
+                # The default is a fully materialized, verified layout. Capsule
+                # callers hold a private archive open for one version only.
+                # Preflight verifies every member before any write. Readback
+                # verifies it while comparing bytes, before any owner checks.
+                body = member.read() if lifetime is None else member
                 nodes[name] = _Node(body, mode)
     except (zipfile.BadZipFile, NotImplementedError, zlib.error, EOFError) as exc:
         raise ValueError("corrupt source ZIP") from exc
@@ -280,10 +322,7 @@ def _timestamps(root: Path, nodes: dict[str, _Node]) -> bytes:
                 if node.body is not None:
                     _check(_identity(st) == _identity(info), "source binding changed")
                     with os.fdopen(fd, "rb", closefd=False) as stream:
-                        _check(
-                            stream.read(len(node.body) + 1) == node.body,
-                            "source bytes differ",
-                        )
+                        _check(_matches(stream, node.body), "source bytes differ")
                 else:
                     _check(
                         before[name] == _identity(st),
@@ -334,7 +373,8 @@ def _write(root: Path, nodes: dict[str, _Node], stamps: bytes, workers: int) -> 
                 dir_fd=dirs[str(path.parent)],
             )
             with os.fdopen(fd, "wb") as stream:
-                stream.write(node.body)
+                body = node.body
+                stream.write(body.read() if isinstance(body, _ZipBody) else body)
                 stream.flush()
                 _seal(fd, node.mode, clocks[name])
 
@@ -403,11 +443,18 @@ def restore_layout(
     )
     fd = os.open(destination, _DIRECTORY)
     try:
-        st = os.fstat(fd)
+        held = os.fstat(fd)
+
+        def private_scratch() -> bool:
+            st = destination.lstat()
+            return (
+                os.path.samestat(held, st)
+                and st.st_uid == os.geteuid()
+                and stat.S_IMODE(st.st_mode) == 0o700
+            )
+
         _check(
-            st.st_uid == os.geteuid()
-            and stat.S_IMODE(st.st_mode) == 0o700
-            and not os.listdir(fd),
+            private_scratch() and not os.listdir(fd),
             "scratch must be empty and private",
         )
         parent = Path(f"/proc/self/fd/{fd}")
@@ -415,8 +462,7 @@ def restore_layout(
         with tempfile.TemporaryDirectory(dir=parent, prefix=".stage-") as tmp:
             stage = Path(tmp).resolve(strict=True)
             _check(
-                stage.parent == destination
-                and os.path.samestat(st, destination.lstat()),
+                stage.parent == destination and private_scratch(),
                 "scratch moved",
             )
             # Keep the sealed 0555 directory in this same parent. Moving
@@ -425,19 +471,19 @@ def restore_layout(
             _check(_timestamps(stage, nodes) == stamps, "source timestamps differ")
             verified = stage.lstat()
             _check(
-                os.path.samestat(st, destination.lstat())
-                and os.listdir(fd) == [stage.name],
+                private_scratch() and os.listdir(fd) == [stage.name],
                 "destination binding changed",
             )
             rename_without_overwrite(parent / stage.name, parent / "source")
         os.fsync(fd)
         _check(
-            os.path.samestat(st, destination.lstat())
+            private_scratch()
             and os.listdir(fd) == ["source"]
             and os.path.samestat(verified, target.lstat()),
             "published source binding changed",
         )
         _check(_timestamps(target, nodes) == stamps, "published timestamps differ")
+        _check(private_scratch(), "published scratch binding changed")
         return target
     finally:
         os.close(fd)

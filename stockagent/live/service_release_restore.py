@@ -7,8 +7,10 @@ No live mounts, pointers, service state or network operations are involved.
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 import fcntl
+import io
 import os
 from pathlib import Path, PurePosixPath
 import stat
@@ -101,12 +103,11 @@ class _Package:
         # CRC, index and trusted digest. Limit the byte copy to one such ZIP.
         pos, info = entry
         self.view.seek(pos)
-        body = b"".join(
-            self.view.read(min(_MIB, info.file_size - start))
-            for start in range(0, info.file_size, _MIB)
-        )
-        _require(len(body) == info.file_size)
-        return body
+        with io.BytesIO() as buffer:
+            for start in range(0, info.file_size, _MIB):
+                buffer.write(self.view.read(min(_MIB, info.file_size - start)))
+            _require(buffer.tell() == info.file_size)
+            return buffer.getvalue()
 
     def _assets(self, tree: _Tree, rid: str, spec: dict) -> None:
         rows = wire._document(self._read("ui-attributes/" + rid), canonical=True)
@@ -132,7 +133,7 @@ class _Package:
                 nodes[str(parent)] = layout._Node(None, 0o555)
         tree.add("public-ui", nodes, rows)
 
-    def tree(self, rid: str) -> _Tree:
+    def tree(self, rid: str, lifetime: ExitStack) -> _Tree:
         raw = self._read("receipts/" + rid)
         doc = wire._document(raw)
         if rid in self.pins or "service_namespace" in doc:
@@ -144,7 +145,9 @@ class _Package:
         if rid in self.pins:
             pin = self.pins[rid]
             bundle = self._read("source/" + rid + ".zip")
-            nodes = layout._inventory(raw, bundle, pin["receipt_sha256"])
+            nodes = layout._inventory(
+                raw, bundle, pin["receipt_sha256"], lifetime=lifetime
+            )
             side = wire._document(self._read("attributes/" + rid), canonical=True)
             _require(
                 set(side) == {"receipt_sha256", "source"}
@@ -160,18 +163,21 @@ class _Package:
     def preflight(self) -> dict:
         code = ui = files = dirs = logical = 0
         for rid in self.keys:
-            tree = self.tree(rid)
-            for name, node in tree.nodes.items():
-                if node.body is None:
-                    dirs += 1
-                    continue
-                files += 1
-                logical += len(node.body)
-                if name.startswith("source/") and name not in _EMPTY_INPUTS:
-                    code += 1
-                if name.startswith("public-ui/"):
-                    ui += 1
-            del tree
+            with ExitStack() as lifetime:
+                tree = self.tree(rid, lifetime)
+                for name, node in tree.nodes.items():
+                    if node.body is None:
+                        dirs += 1
+                        continue
+                    if isinstance(node.body, layout._ZipBody):
+                        node.body.read()  # CRC, size and SHA before creating any paths.
+                    files += 1
+                    logical += len(node.body)
+                    if name.startswith("source/") and name not in _EMPTY_INPUTS:
+                        code += 1
+                    if name.startswith("public-ui/"):
+                        ui += 1
+                del tree
         return dict(
             releases=len(self.pins),
             code_files=code,
@@ -220,18 +226,19 @@ def _visit(path: Path, package: _Package, *, workers: int, create: bool) -> dict
             _check_root(path, fd, package)
         observed = {}
         for rid in package.keys:
-            tree = package.tree(rid)
-            stamps = tree.stamps()
-            root = path / rid
-            if create:
-                os.mkdir(rid, 0o700, dir_fd=fd)
-                layout._write(root, tree.nodes, stamps, workers)
-            names = {str(PurePosixPath(rid) / name) for name in tree.nodes}
-            observed.update(
-                {name: layout._identity((path / name).lstat()) for name in names}
-            )
-            _require(layout._timestamps(root, tree.nodes) == stamps)
-            del tree
+            with ExitStack() as lifetime:
+                tree = package.tree(rid, lifetime)
+                stamps = tree.stamps()
+                root = path / rid
+                if create:
+                    os.mkdir(rid, 0o700, dir_fd=fd)
+                    layout._write(root, tree.nodes, stamps, workers)
+                names = {str(PurePosixPath(rid) / name) for name in tree.nodes}
+                observed.update(
+                    {name: layout._identity((path / name).lstat()) for name in names}
+                )
+                _require(layout._timestamps(root, tree.nodes) == stamps)
+                del tree
         if create:
             layout._seal(fd, 0o555, _DEFAULT_CLOCK)
         _check_root(path, fd, package)
@@ -273,12 +280,12 @@ def _publish(package, entries, destination: Path, fd: int, workers: int) -> str:
             os.close(directory)
         _check_entries(entries)
 
-    same_tree(path)
     if new:
+        same_tree(path)
         rename_without_overwrite(parent / path.name, parent / final.name)
     os.fsync(fd)
-    if new:
-        same_tree(final)
+    # Reuse has no rename to guard. Run its single identity pass after fsync.
+    same_tree(final)
     return "created" if new else "reused"
 
 

@@ -7,6 +7,7 @@ implementation admission remains unchanged and observes the pinned files.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import fcntl
 import hashlib
 import json
@@ -22,6 +23,7 @@ import uuid
 import zipfile
 
 from downloader.artifact_io import atomic_write_json, atomic_write_text
+from stockagent import runtime_identity as runtime
 from stockagent.runtime_identity import identity_sha256, stable_source_sha256, verify_source_release
 
 CODE_DIRS = ("stockagent", "downloader", "scripts")
@@ -53,19 +55,38 @@ def _owner(role: str) -> tuple[str, str, Path]:
     raise ValueError("unknown pinned source owner")
 
 
+# Same receipt ceiling as service_release_layout. Training manifests use their own bounds.
+_RECEIPT_LIMIT = 8 * 1024**2
+
+
+def _receipt_bytes(path: Path, expected_sha256: str | None = None) -> bytes:
+    if not hasattr(runtime, "read_regular_bytes"):
+        raise RuntimeError("service code requires a matching runtime_identity reader")
+    body = runtime.read_regular_bytes(path, maximum=_RECEIPT_LIMIT)
+    if expected_sha256 is not None and hashlib.sha256(body).hexdigest() != expected_sha256:
+        raise RuntimeError("release receipt changed after verification")
+    return body
+
+
 def _read_source_bytes(path: Path) -> tuple[bytes, int]:
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(descriptor, "rb") as stream:
-        before = os.fstat(stream.fileno())
+    try:
+        before = os.fstat(descriptor)
         if not stat.S_ISREG(before.st_mode) or before.st_size > 2 * 1024**2:
             raise ValueError("source copy requires a bounded regular member")
-        body = stream.read(2 * 1024**2 + 1)
-        generation = lambda value: (value.st_dev, value.st_ino, value.st_size,
-                                    value.st_mtime_ns, value.st_ctime_ns)
-        if (len(body) > 2 * 1024**2 or generation(before) != generation(os.fstat(stream.fileno()))
-                or generation(before) != generation(path.lstat())):
+        os.set_blocking(descriptor, True)
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            body = stream.read(before.st_size + 1)
+        def _member_stamp(info):
+            return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
+                    info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+        if (len(body) != before.st_size or _member_stamp(before) != _member_stamp(os.fstat(descriptor))
+                or _member_stamp(before) != _member_stamp(path.lstat())):
             raise RuntimeError("source changed during freeze")
         return body, before.st_mode
+    finally:
+        os.close(descriptor)
 
 
 def _copy_sealed_members(source: Path, source_roots: dict[str, Path], hashes: dict[str, str],
@@ -111,9 +132,15 @@ def _seal_directory_tree(source: Path) -> None:
 
 
 def _seal_control_file(path: Path) -> None:
-    with path.open("rb") as stream:
-        os.fchmod(stream.fileno(), 0o444)
-        os.fsync(stream.fileno())
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not os.path.samestat(info, path.lstat()):
+            raise ValueError("cannot seal a special or aliased control file")
+        os.fchmod(fd, 0o444)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def _seal_release_directory(path: Path) -> None:
@@ -210,7 +237,7 @@ def freeze_source(root: Path, output: Path, *, base_receipt: Path | None = None,
     else:
         proof = verify_frozen_source(base_receipt, root)
         base_receipt = Path(proof["receipt"])
-        base = json.loads(base_receipt.read_bytes())
+        base = json.loads(_receipt_bytes(base_receipt, proof["receipt_sha256"]))
         ui = base.get("public_ui")
         selected = tuple(include_sources)
         if ((not selected and public_ui_root is None) or len(set(selected)) != len(selected)
@@ -260,7 +287,8 @@ def freeze_source(root: Path, output: Path, *, base_receipt: Path | None = None,
             or (base_receipt is None and names != source_members(root))):
         raise RuntimeError("source membership/content changed during freeze; unpublished release retained")
     if base_receipt is not None:
-        verify_frozen_source(base_receipt, root)
+        if verify_frozen_source(base_receipt, root) != proof:
+            raise RuntimeError("base receipt changed during freeze")
         if not set(include_sources).issubset(source_members(root)):
             raise RuntimeError("selected source membership changed during freeze")
     bundle = release / "source.zip"
@@ -292,7 +320,7 @@ def freeze_source(root: Path, output: Path, *, base_receipt: Path | None = None,
     atomic_write_json(receipt, {"schema_version": 1, "state": "built",
         "code": {"git_head": head, "files": files, "source_sha256": identity_sha256(files)},
         "source_bundle": {"file": bundle.name, "files": files,
-                          "sha256": hashlib.sha256(bundle.read_bytes()).hexdigest()},
+                          "sha256": stable_source_sha256(release, bundle.name)},
         "service_namespace": namespace_contract(root),
         **({"public_ui":ui} if ui is not None else {}),
         **({"source_overlay": lineage} if lineage is not None else {})})
@@ -302,37 +330,150 @@ def freeze_source(root: Path, output: Path, *, base_receipt: Path | None = None,
     return receipt
 
 
+def _frozen_stamp(info: os.stat_result) -> tuple[int, ...]:
+    """File identity and immutable metadata. Observing the file may change its atime."""
+    directory = stat.S_ISDIR(info.st_mode)
+    if info.st_mode & 0o222 or not directory and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+        raise ValueError("frozen code is mutable, linked or escaped")
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _frozen_entries(source: Path, *, pin=None):
+    """One descriptor-relative pass. Never follow a substituted directory."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+    def walk(directory, expected, prefix, parent=None):
+        fd = os.open(directory, flags, dir_fd=parent)
+        try:
+            if _frozen_stamp(os.fstat(fd)) != expected:
+                raise ValueError("frozen source directory changed before traversal")
+            if pin is not None:
+                pin(prefix.rstrip("/"), fd)
+            with os.scandir(fd) as entries:
+                for entry in entries:
+                    name = prefix + entry.name
+                    info = entry.stat(follow_symlinks=False)
+                    stamp = _frozen_stamp(info)
+                    yield name, stamp
+                    if stat.S_ISDIR(info.st_mode):
+                        yield from walk(entry.name, stamp, name + "/", fd)
+            if _frozen_stamp(os.fstat(fd)) != expected:
+                raise ValueError("frozen source directory changed during traversal")
+        finally:
+            os.close(fd)
+
+    initial = _frozen_stamp(source.lstat())
+    yield "", initial
+    yield from walk(source, initial, "")
+
+
+_MAX_FROZEN_DESCRIPTORS = 128
+
+
+def _can_pin_directories() -> bool:
+    """Choose once, before checking any member. Leave headroom for the walk and workers."""
+    import resource
+
+    soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft == resource.RLIM_INFINITY:
+        return True
+    try:
+        used = len(os.listdir("/proc/self/fd"))
+    except FileNotFoundError:
+        return False
+    return soft - used >= 2 * _MAX_FROZEN_DESCRIPTORS + 64
+
+
+def _sealed_inventory(receipt: Path, source: Path):
+    """Pin only the first walk. The final walk always reopens the named directories."""
+    if _can_pin_directories():
+        held = {}
+        overflow = False
+        with ExitStack() as stack:
+            def remember(prefix, fd):
+                nonlocal overflow
+                if len(held) >= _MAX_FROZEN_DESCRIPTORS:
+                    overflow = True
+                    return
+                descriptor = os.dup(fd)
+                stack.callback(os.close, descriptor)
+                held[prefix] = descriptor
+
+            def digest_member(root, name):
+                # The first walk constructs keys only from literal, non-followed
+                # directory entries. Exact membership excludes absolute paths,
+                # dot aliases, empty components, and all traversal components.
+                expected = tree.get(name)
+                if not expected or not stat.S_ISREG(expected[2]) or "\\" in name:
+                    raise ValueError(f"source escapes repository: {name}")
+                prefix, _, leaf = name.rpartition("/")
+                parent = held[prefix]
+                fd = os.open(leaf, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
+                try:
+                    if _frozen_stamp(os.fstat(fd)) != expected:
+                        raise RuntimeError(f"source changed before observation: {name}")
+                    os.set_blocking(fd, True)
+                    with os.fdopen(fd, "rb", closefd=False) as stream:
+                        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                    if (_frozen_stamp(os.fstat(fd)) != expected
+                            or _frozen_stamp(os.stat(leaf, dir_fd=parent, follow_symlinks=False)) != expected
+                            or _frozen_stamp((root / name).lstat()) != expected):
+                        raise RuntimeError(f"source changed during observation: {name}")
+                    return digest
+                finally:
+                    os.close(fd)
+
+            tree = dict(_frozen_entries(source, pin=remember))
+            if not overflow:
+                proof = runtime._verify_source_release(receipt, source, _RECEIPT_LIMIT, digest_member)
+                return tree, proof
+        # More directories than the fixed budget: close all pins before
+        # selecting the original verifier. Never retry after a verification error.
+    else:
+        tree = dict(_frozen_entries(source))
+    return tree, verify_source_release(receipt, source, receipt_limit=_RECEIPT_LIMIT)
+
+
 def verify_frozen_source(receipt: Path, root: Path) -> dict:
     receipt, root = Path(receipt).absolute(), root.resolve()
     if receipt.is_symlink() or not receipt.resolve().is_relative_to(root / "artifacts/operations/service_code_releases"):
         raise ValueError("code release receipt escapes canonical private root")
-    value = json.loads(receipt.read_bytes())
+    raw = _receipt_bytes(receipt)
+    value = json.loads(raw)
     expected = namespace_contract(root)
     if value.get("service_namespace") != expected:
         raise ValueError("code release namespace differs from canonical owner")
     source = receipt.parent / "source"
-    proof = verify_source_release(receipt, source)
-    actual = {str(p.relative_to(source)) for p in source.rglob("*") if p.is_file() or p.is_symlink()}
+    bundle = receipt.parent / "source.zip"
+    controls = (receipt, receipt.parent, bundle)
+    before = [_frozen_stamp(path.lstat()) for path in controls]
+    tree, proof = _sealed_inventory(receipt, source)
+    if hashlib.sha256(raw).hexdigest() != proof["receipt_sha256"]:
+        raise RuntimeError("frozen source receipt changed during verification")
+    actual = {name for name, stamp in tree.items() if stat.S_ISREG(stamp[2])}
     files = value["source_bundle"]["files"]
     placeholders = {f"{SERVICE_DIR}/{name}" for name, kind, _ in LIVE_INPUTS if kind == "file"}
     if actual != set(files) | placeholders or files != value["code"]["files"] or ENTRYPOINT not in files:
         raise ValueError("unrecorded/missing frozen source members")
     for name, kind, _ in LIVE_INPUTS:
         target = source / SERVICE_DIR / name
-        if (kind == "file" and target.read_bytes() != b""
+        if (kind == "file" and runtime.read_regular_bytes(target, empty=True) != b""
                 or kind == "directory" and (not target.is_dir() or any(target.iterdir()))):
             raise ValueError("live input placeholder contains copied data")
-    bundle = receipt.parent / "source.zip"
-    for path in (receipt, receipt.parent, bundle, source, *source.rglob("*")):
-        info = path.lstat()
-        if path.is_symlink() or info.st_mode & 0o222 or (path.is_file() and info.st_nlink != 1):
-            raise ValueError("frozen code is mutable, linked or escaped")
     if (value["source_bundle"].get("file") != bundle.name
-            or hashlib.sha256(bundle.read_bytes()).hexdigest() != value["source_bundle"].get("sha256")):
+            or stable_source_sha256(receipt.parent.resolve(), bundle.name) != value["source_bundle"].get("sha256")):
         raise ValueError("frozen recovery bundle checksum differs")
     ui=value.get("public_ui")
     assets=({"public_ui_root":str(verified_public_assets(root,ui)), "public_ui_sha256":ui["sha256"]}
             if ui is not None else {})
+    # Reopen the directories after all hashes. Account for new, missing and
+    # replaced entries, including empty directories and live placeholders.
+    for name, stamp in _frozen_entries(source):
+        if tree.pop(name, None) != stamp:
+            raise ValueError("frozen source inventory changed during verification")
+    if tree or before != [_frozen_stamp(path.lstat()) for path in controls]:
+        raise ValueError("frozen source inventory changed during verification")
     return {**proof, **assets, "receipt": str(receipt), "source_root": str(source)}
 
 
@@ -429,7 +570,7 @@ def control_live_env(root: Path, *, action: str = "inspect", namespace_pid: int 
     selected = os.environ.get(ENVIRONMENT)
     if selected:
         receipt = Path(selected)
-        value = json.loads(receipt.read_bytes())
+        value = json.loads(_receipt_bytes(receipt))
         atomic_path = receipt.parent / "source/downloader/artifact_io.py"
         atomic_sha = value["code"]["files"]["downloader/artifact_io.py"]
     elif action == "inspect":
@@ -669,8 +810,12 @@ def configured_release(root: Path, drop_in: Path | None = None, *, role: str = "
 
 def verify_unit_bindings(receipt: Path, root: Path, *, role: str = "discord") -> dict:
     """Read parsed manager properties: syntax validity is not mount validity."""
-    bus_unit = _owner(role)[1]
     expected = {(str(source), str(target), readonly) for source, target, readonly in mount_bindings(receipt, root, role=role)}
+    return _verify_bindings(root, role, expected)
+
+
+def _verify_bindings(root, role, expected):
+    bus_unit = _owner(role)[1]
     actual = []
     for readonly in (False, True):
         result = subprocess.run(["busctl", "--system", "--json=short", "get-property",
@@ -682,13 +827,14 @@ def verify_unit_bindings(receipt: Path, root: Path, *, role: str = "discord") ->
             raise ValueError("unknown parsed systemd bind-path schema")
         for row in value["data"]:
             if (not isinstance(row, list) or len(row) != 4 or not all(isinstance(p, str) for p in row[:2])
-                    or type(row[2]) is not bool or type(row[3]) is not int):
+                    or type(row[2]) is not bool or type(row[3]) is not int or not 0 <= row[3] < 2**64):
                 raise ValueError("malformed parsed systemd bind path")
-            source, target, ignore_missing, _flags = row
+            source, target, ignore_missing, flags = row
             binding = (source, target, readonly)
             overlaps = any(Path(target).is_relative_to(root / name) or (root / name).is_relative_to(Path(target))
                            for name in (*CODE_DIRS, SERVICE_DIR))
-            if overlaps and (binding not in expected or ignore_missing):
+            # Our renderer uses the systemd default rbind (Linux MS_REC).
+            if overlaps and (binding not in expected or ignore_missing or flags != 16384):
                 raise ValueError("unapproved/optional parsed systemd code/live-input mount")
             actual.append(binding)
     if any(actual.count(binding) != 1 for binding in expected):
@@ -696,48 +842,76 @@ def verify_unit_bindings(receipt: Path, root: Path, *, role: str = "discord") ->
     return {"parsed_unit_bindings_verified": True, "verified_bindings": len(expected)}
 
 
-def _public_transition(current: Path | None, candidate: Path, *, rollback_from: Path | None = None) -> None:
-    """The latest tested *child* wins, not the last process that finishes testing."""
+def verify_configured_bindings(receipt: Path | None, root: Path, drop_in: Path | None = None, *,
+                               role: str = "discord") -> dict:
+    """Bracket the two non-secret manager properties with exact on-disk pin checks."""
+    if configured_release(root, drop_in, role=role) != receipt:
+        raise ValueError("unit pin differs before parsed mount readback")
+    proof = (verify_unit_bindings(receipt, root, role=role) if receipt is not None
+             else _verify_bindings(root, role, set()))
+    if configured_release(root, drop_in, role=role) != receipt:
+        raise ValueError("unit pin changed during parsed mount readback")
+    return proof
+
+
+def _public_transition(
+    current: Path | None, candidate: Path, *, rollback_from: Path | None = None, candidate_sha256: str | None = None
+) -> str | None:
+    """The offline planner verifies both endpoints itself. Installation also pins the preview."""
+    if rollback_from is not None and current != rollback_from:
+        raise ValueError("public rollback no longer owns the installed candidate")
+    if current is None or (current == candidate and rollback_from is None):
+        return None
+    current_bytes = _receipt_bytes(current)
+    current_release = json.loads(current_bytes)
     if rollback_from is not None:
-        if current != rollback_from or current is None:
-            raise ValueError("public rollback no longer owns the installed candidate")
-        if (json.loads(current.read_bytes()).get("source_overlay") or {}).get("base_receipt") != str(candidate):
+        if (current_release.get("source_overlay") or {}).get("base_receipt") != str(candidate):
             raise ValueError("public rollback is not to the installed candidate's base")
-    elif current is not None and current != candidate:
-        next_release = json.loads(candidate.read_bytes())
+    else:
+        next_release = json.loads(_receipt_bytes(candidate, candidate_sha256))
         if (next_release.get("source_overlay") or {}).get("base_receipt") != str(current):
             raise ValueError("public base changed: rebase the reviewed members and requalify")
-        if json.loads(current.read_bytes()).get("public_ui") and not next_release.get("public_ui"):
+        if current_release.get("public_ui") and not next_release.get("public_ui"):
             raise ValueError("public candidate silently drops the approved UI")
+    return hashlib.sha256(current_bytes).hexdigest() if candidate_sha256 is not None else None
+
+
+_UNSPECIFIED_PIN = object()
 
 
 def install_drop_in(receipt: Path, root: Path, drop_in: Path | None = None, *, role: str = "discord",
-                    verification_timeout_seconds: int = 30, rollback_from: Path | None = None) -> dict:
+                    verification_timeout_seconds: int = 30, rollback_from: Path | None = None,
+                    expected_previous=_UNSPECIFIED_PIN) -> dict:
+    """Compare the reviewed pin under the directory lock. Explicit None requires absence."""
     if type(verification_timeout_seconds) is not int or not 1 <= verification_timeout_seconds <= 600:
         raise ValueError('unit verification timeout must be within 1..600 seconds')
     unit_name, _, default = _owner(role)
     drop_in = default if drop_in is None else drop_in
-    verify_frozen_source(receipt, root)
-    if role != "public":
-        if rollback_from is not None:
-            raise ValueError("public rollback provided for a different role")
-        return _install_verified_pin(receipt, root, drop_in, role, unit_name, verification_timeout_seconds)
-    # Lock a stable directory, not the atomically replaced drop-in inode.
+    candidate_sha256 = verify_frozen_source(receipt, root)["receipt_sha256"]
+    if role != "public" and rollback_from is not None:
+        raise ValueError("public rollback provided for a different role")
+    # All cooperating install paths lock the stable directory, not the replaced inode.
     drop_in.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(drop_in.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        _public_transition(configured_release(root, drop_in, role=role), receipt, rollback_from=rollback_from)
-        return _install_verified_pin(receipt, root, drop_in, role, unit_name, verification_timeout_seconds)
+        previous = configured_release(root, drop_in, role=role)
+        if expected_previous is not _UNSPECIFIED_PIN and previous != expected_previous:
+            raise ValueError("unit pin differs from the reviewed previous version")
+        current_sha256 = None
+        if role == "public":
+            current_sha256 = _public_transition(
+                previous, receipt, candidate_sha256=candidate_sha256, rollback_from=rollback_from
+            )
+        return _install_verified_pin(receipt, root, drop_in, role, unit_name, verification_timeout_seconds,
+                                     previous=previous, candidate_sha256=candidate_sha256, current_sha256=current_sha256)
     finally:
         os.close(fd)
 
 
-def _install_verified_pin(receipt, root, drop_in, role, unit_name, verification_timeout_seconds):
-    # Never overwrite an operator's unknown/mutated configuration. Replacing a
-    # previous verified pin must not leave both old and new mounts in preview.
-    configured_release(root, drop_in, role=role)
-    previous = drop_in.read_text() if drop_in.exists() else None
+def _install_verified_pin(receipt, root, drop_in, role, unit_name, verification_timeout_seconds, *,
+                          previous, candidate_sha256, current_sha256):
+    # Keep the same baseline for transition checks, preview, installation and rollback.
     body = render_drop_in(receipt, root, role=role)
     # Validate the effective unit before changing its persistent configuration.
     unit = subprocess.run(["systemctl", "cat", "--no-pager", unit_name],
@@ -754,29 +928,47 @@ def _install_verified_pin(receipt, root, drop_in, role, unit_name, verification_
         subprocess.run(["systemd-analyze", "verify", str(preview)], check=True,
                        capture_output=True, text=True, timeout=verification_timeout_seconds)
     drop_in.parent.mkdir(parents=True, exist_ok=True)
-    if (drop_in.read_text() if drop_in.exists() else None) != previous:
+    if configured_release(root, drop_in, role=role) != previous:
         raise ValueError("unit configuration changed during candidate verification")
-    atomic_write_text(drop_in, body, durable=True)
+    # The preview may take minutes. Recheck the inputs before the first persistent write.
+    if current_sha256 is not None:
+        _receipt_bytes(previous, current_sha256)
+    _receipt_bytes(receipt, candidate_sha256)
+    try:
+        atomic_write_text(drop_in, body, durable=True)
+    except OSError as error:
+        # A failed directory fsync may follow a completed rename.
+        error.unit_rollback_verified = False
+        raise
     try:
         subprocess.run(["systemctl", "daemon-reload"], check=True, timeout=verification_timeout_seconds)
-        proof = verify_unit_bindings(receipt, root, role=role)
-    except (OSError, subprocess.SubprocessError, ValueError):
-        # No restart has occurred. Restore only our exact, known drop-in;
-        # never alter the unit, other drop-ins or the running owner.
-        if drop_in.read_text() != body:
-            raise ValueError("another unit version owns rollback; refusing to overwrite it")
-        if previous is None:
-            drop_in.unlink()
-            descriptor = os.open(drop_in.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            try:
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
+        return verify_configured_bindings(receipt, root, drop_in, role=role)
+    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as error:
+        # Preserve the original failure. This marker proves only the restored
+        # pin (or absence) and parsed mounts, never running service readiness.
+        error.unit_rollback_verified = False
+        error.unit_rollback_had_pin = previous is not None
+        try:
+            if configured_release(root, drop_in, role=role) != receipt:
+                raise ValueError("another unit version owns rollback")
+            if previous is None:
+                drop_in.unlink()
+                descriptor = os.open(drop_in.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    os.fsync(descriptor)
+                finally:
+                    os.close(descriptor)
+            else:
+                atomic_write_text(drop_in, render_drop_in(previous, root, role=role), durable=True)
+            subprocess.run(["systemctl", "daemon-reload"], check=True, timeout=verification_timeout_seconds)
+            if previous is not None:
+                verify_frozen_source(previous, root)
+            verify_configured_bindings(previous, root, drop_in, role=role)
+        except Exception as rollback_error:
+            error.add_note(f"unit rollback unverified ({type(rollback_error).__name__})")
         else:
-            atomic_write_text(drop_in, previous, durable=True)
-        subprocess.run(["systemctl", "daemon-reload"], check=True, timeout=verification_timeout_seconds)
+            error.unit_rollback_verified = True
         raise
-    return proof
 
 
 def frozen_generation(receipt: Path) -> tuple:
@@ -841,7 +1033,7 @@ def freeze_probe_inputs(root: Path, *, roots: tuple[str, ...] = PROBE_INPUT_ROOT
                 or path.resolve() != path or not stat.S_ISREG(info.st_mode) or info.st_size > 2 * 1024**2):
             raise ValueError("verification inputs must be regular bounded public test/assets")
         total += info.st_size
-        before[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        before[name] = hashlib.sha256(_read_source_bytes(path)[0]).hexdigest()
     if total > 128 * 1024**2:
         raise ValueError("verification input bytes exceed bounds")
     directory = root / "artifacts/operations/service_probe_inputs" / (
@@ -851,7 +1043,7 @@ def freeze_probe_inputs(root: Path, *, roots: tuple[str, ...] = PROBE_INPUT_ROOT
     for prefix in roots:
         (source / prefix).mkdir(parents=True, exist_ok=True)
     _copy_sealed_members(source, dict.fromkeys(names, reviewed), before, executable=False)
-    if names != members() or before != {name: hashlib.sha256((reviewed / name).read_bytes()).hexdigest() for name in names}:
+    if names != members() or before != {name: hashlib.sha256(_read_source_bytes(reviewed / name)[0]).hexdigest() for name in names}:
         raise RuntimeError("verification inputs changed during freeze")
     _seal_directory_tree(source)
     receipt = directory / "receipt.json"
@@ -874,7 +1066,7 @@ def verify_probe_inputs(receipt: Path, root: Path) -> dict:
     if (receipt.resolve() != receipt or receipt.parent.parent != allowed or receipt.name != "receipt.json"
             or not stat.S_ISREG(receipt.lstat().st_mode) or receipt.stat().st_mode & 0o222):
         raise ValueError("invalid verification input receipt")
-    value = json.loads(receipt.read_bytes())
+    value = json.loads(_receipt_bytes(receipt))
     roots, files = value.get("roots"), value.get("files")
     if (value.get("contract") != "readonly_verification_inputs_v1" or value.get("workspace_root") != str(root)
             or value.get("native_code_or_live_data") is not False
@@ -898,7 +1090,7 @@ def verify_probe_inputs(receipt: Path, root: Path) -> dict:
                 or not any(name.startswith(prefix + "/") for prefix in roots)):
             raise ValueError("unexpected verification input")
         total += info.st_size
-        observed[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        observed[name] = hashlib.sha256(_read_source_bytes(path)[0]).hexdigest()
     if total > 128 * 1024**2 or observed != files or not all((source / prefix).is_dir() for prefix in roots):
         raise ValueError("verification input contents differ")
     proof = {"receipt": str(receipt), "sha256": value["sha256"], "roots": roots,
@@ -960,7 +1152,7 @@ def run_in_namespace(receipt: Path, root: Path, arguments: list[str], *, timeout
         # The worker explicitly execs these verified bytes. A pytest/import
         # probe must see the same bytes at the canonical __file__ too.
         name = FORMAL_HISTORY_ENTRYPOINT
-        if name not in json.loads(receipt.read_bytes())["code"]["files"]:
+        if name not in json.loads(_receipt_bytes(receipt, proof["receipt_sha256"]))["code"]["files"]:
             raise ValueError("no frozen trainer for formal verification")
         bindings.append((receipt.parent / "source" / name, root / name, True))
     inputs = verify_probe_inputs(verification_inputs, root) if verification_inputs is not None else None
@@ -1011,15 +1203,27 @@ print(json.dumps({'readonly_verified':True,'mounted_files':result['native_file_c
             detail = result.stderr[-2000:] or f"exit status {result.returncode}"
             raise RuntimeError(f"frozen public namespace verification failed: {detail}")
         return json.loads(result.stdout)
-    probe = """import json,errno,os
+    probe = """import json,errno,os,hashlib,stat
 from pathlib import Path
 from stockagent.live.completed_inference_cache import implementation_identity,file_identity
 from stockagent.live.service_code_release import verify_mounted_source
 root=Path.cwd()
 receipt=Path(os.environ['STOCKAGENT_SERVICE_CODE_RELEASE'])
-verify_mounted_source(receipt,root,os.getpid())
+proof=verify_mounted_source(receipt,root,os.getpid())
 code=implementation_identity()
-files=json.loads(receipt.read_bytes())['code']['files']
+# This probe must work with the earlier, already sealed owner modules as well.
+fd=os.open(receipt,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+try:
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        raise ValueError('invalid receipt file')
+    os.set_blocking(fd,True)
+    with os.fdopen(fd,'rb',closefd=False) as stream:
+        raw=stream.read(8*1024**2+1)
+finally:
+    os.close(fd)
+if len(raw)>8*1024**2 or hashlib.sha256(raw).hexdigest()!=proof['receipt_sha256']:
+    raise RuntimeError('release receipt changed during namespace identity probe')
+files=json.loads(raw)['code']['files']
 for item in code:
     name=str(Path(item['path']).relative_to(root))
     if name not in files or name=='train.py':
@@ -1065,10 +1269,15 @@ def run_cli_against_active_source(root: Path, script: Path, arguments: list[str]
 def verify_mounted_source(receipt: Path, root: Path, python_pid: int, *, role: str = "discord") -> dict:
     """Verify actual code/live-input mounts without claiming Gateway readiness."""
     proof = verify_frozen_source(receipt, root)
-    value = json.loads(receipt.read_bytes())
+    raw = _receipt_bytes(receipt)
+    if hashlib.sha256(raw).hexdigest() != proof["receipt_sha256"]:
+        raise RuntimeError("frozen source receipt changed before native readback")
+    value = json.loads(raw)
     process = Path(f"/proc/{python_pid}")
     mounted_count = 0
     unmounted = []
+    native_root = process / "root" / str(root).lstrip("/")
+    frozen_root = receipt.parent / "source"
     for name, digest in value["code"]["files"].items():
         if role == "public" and not any(name.startswith(directory + "/") for directory in CODE_DIRS):
             unmounted.append(name)
@@ -1081,11 +1290,11 @@ def verify_mounted_source(receipt: Path, root: Path, python_pid: int, *, role: s
             continue
         # Keep /proc/pid/root magic resolution. Path.resolve() here would jump
         # back to the observer's mount namespace and silently read the workspace.
-        native = process / "root" / str(root / name).lstrip("/")
-        frozen = receipt.parent / "source" / name
+        native = native_root / name
+        frozen = frozen_root / name
         a, b = native.stat(), frozen.stat()
         if ((a.st_dev, a.st_ino) != (b.st_dev, b.st_ino)
-                or hashlib.sha256(native.read_bytes()).hexdigest() != digest):
+                or hashlib.sha256(runtime.read_regular_bytes(native, expected=a, maximum=2 * 1024**2)).hexdigest() != digest):
             raise ValueError(f"native owner is not bound to the frozen source: {name}")
         mounted_count += 1
     mounts = (process / "mountinfo").read_text().splitlines()

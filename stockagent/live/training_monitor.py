@@ -20,6 +20,51 @@ REFRESH_SECONDS = 60
 MAX_FEED_AGE_SECONDS = 150
 MAX_FILE_BYTES = 128 * 1024
 CLOCKS = ("0845", "0900")
+ADAPTIVE_STUDY = Path("artifacts/markets/tw_adaptive_information_fold14_20261214_v1")
+ADAPTIVE_PRIORITY = Path("artifacts/operations/futures-adaptive-information-20261214/priority.json")
+ADAPTIVE_DIGEST = "7dbd4c7b6d806a94080a83b12c93abb2f23e65b2a918e76e81d22876757b9d4a"
+ADAPTIVE_ORDER = ["0845/adaptive", "0900/adaptive", "cash0900/adaptive"]
+ADAPTIVE_CASH_DETAIL = "0900-adaptive_cash"
+RATE_STUDY = Path("artifacts/markets/tw_decision_rate_20261214_v1")
+RATE_PRIORITY = Path("artifacts/operations/tw-decision-rate-20261214-v1/priority.json")
+RATE_DIGEST = "e1fc097b15148c93ae063c61e2188b99bb26ff7f6f349e101e70cafc1291aab9"
+RATE_ORDER = [
+    "cash0900/adaptive4", "0845/adaptive4", "0900/adaptive4",
+    "cash0900/direct", "cash0900/uniform4", "cash0900/small",
+    "cash0900/medium", "cash0900/adaptive6", "0845/direct", "0900/direct",
+    "0845/small", "0900/small",
+]
+ENVELOPE_STUDY = Path("artifacts/markets/tw_decision_envelope_20261214_v1")
+ENVELOPE_PRIORITY = Path("artifacts/operations/tw-decision-envelope-20261214-v1/priority.json")
+ENVELOPE_DIGEST = "4092d9794d745bc555dcff5a327a06b249cf3f98bf6e59b46b8479b83ddf2caf"
+ENVELOPE_ORDER = [
+    "cash0900/wide_open", "0845/wide_open", "0900/wide_open", "cash0900/wide_native",
+    "cash0900/wide_manual", "cash0900/wide_variable", "cash0900/wide_full",
+    "cash0900/wide_256day", "cash0900/wide_32day", "cash0900/wide_64",
+    "cash0900/wide_256", "cash0900/wide_32", "0845/wide_variable", "0900/wide_variable",
+]
+RATE_CASH = {k: "0900-rate_cash_" + k.split("/")[1]
+             for k in RATE_ORDER + ENVELOPE_ORDER if k.startswith("cash0900/")}
+ENVELOPE_LABELS = {
+    "wide_open": "完整歷史，多尺度 128 維 · BF16 SDPA",
+    "wide_native": "完整歷史，多尺度 128 維 · FP32",
+    "wide_manual": "完整歷史，多尺度 128 維 · BF16 手動注意力",
+    "wide_variable": "完整歷史，多尺度 128 維 · 自選精度",
+    "wide_full": "累積至今，128 維",
+    "wide_256day": "最近 256 天，128 維",
+    "wide_32day": "最近 32 天，128 維",
+    "wide_64": "累積至今，64 維",
+    "wide_256": "累積至今，256 維",
+    "wide_32": "累積至今，32 維",
+}
+RATE_LABELS = {
+    "direct": "完整精度，32 位元",
+    "uniform4": "固定精度，4 位元",
+    "adaptive4": "依決策分配精度，三分之一細化",
+    "adaptive6": "依決策分配精度，三分之二細化",
+    "small": "低秩投影 8，三分之一細化",
+    "medium": "低秩投影 24，三分之一細化",
+}
 FULL = Path("artifacts/markets/tw_futures_network_commission_full_history_20261123_v1")
 ARCHITECTURE = Path("artifacts/markets/tw_futures_network_commission_fold14_model_comparison_20261123_v1")
 FACTORIAL = Path("artifacts/markets/tw_futures_unit_mgda_projection_l1_fold14_20261124_v1")
@@ -245,6 +290,9 @@ CASE_LABELS = {
     **OPPORTUNITY_BOOK_LABELS,
     "consensus_collateral": "跨年一致加碼 × 持倉路徑保證金",
     **ASYMMETRIC_LABELS,
+    "adaptive": "自適應資訊表示，自由多空",
+    **RATE_LABELS,
+    **ENVELOPE_LABELS,
     "double_funded": "雙時鐘八倍保證金請求，帳內封頂",
 }
 DIRECTION_CASES = {"tradable_beta_neutral", "tradable_long_short"}
@@ -272,6 +320,17 @@ def training_experiment_key(location, started_at):
 def live_key_for_path(path):
     """Resolve a known study's detail route from its logical artifact root."""
     name = PurePosixPath(path)
+    for folder, cases in ((RATE_STUDY,RATE_ORDER), (ENVELOPE_STUDY,ENVELOPE_ORDER)):
+        rate = PurePosixPath(*folder.parts[1:])
+        if name.is_relative_to(rate):
+            key = str(name.relative_to(rate))
+            return RATE_CASH.get(key, key.replace("/", "-")) if key in cases else None
+    adaptive = PurePosixPath(*ADAPTIVE_STUDY.parts[1:])
+    if name.is_relative_to(adaptive):
+        key = str(name.relative_to(adaptive))
+        if key == "cash0900/adaptive":
+            return ADAPTIVE_CASH_DETAIL
+        return key.replace("/", "-") if key in ADAPTIVE_ORDER else None
     append_root = PurePosixPath(*WALK_FORWARD_APPEND_STUDY.parts[1:])
     if name.is_relative_to(append_root):
         parts = name.relative_to(append_root).parts
@@ -549,6 +608,12 @@ def _append_learning_diagnostics(repo, queue, order):
 
 
 def scheduled_artifact_root(key, study, queue):
+    if study == "decision_envelope" and key in ENVELOPE_ORDER:
+        return ENVELOPE_STUDY / key
+    if study == "decision_rate" and key in RATE_ORDER:
+        return RATE_STUDY / key
+    if study == "adaptive" and key in ADAPTIVE_ORDER:
+        return ADAPTIVE_STUDY / key
     if study == "observed_open_gap":
         return OPEN_CLOSE_STUDY / key
     if study == "feature_hierarchy":
@@ -851,6 +916,46 @@ def _append_funded_books(repo, queue, order, *, study, folder, digest, keys, pre
             order+[[k,study] for k in keys])
 
 
+def _adaptive_priority(repo, queue, order):
+    # Preserve historical experiment numbers. Priority affects the active
+    # owner, never the sealed forward-validation predecessor chain.
+    if len(order) != 162 or list(order[-1]) != [ASYMMETRIC_ORDER[-1], "asymmetric_payoff"]:
+        return queue, order
+    raw = _read_file(repo / ADAPTIVE_PRIORITY)
+    if not raw or hashlib.sha256(raw).hexdigest() != ADAPTIVE_DIGEST:
+        return queue, order
+    q = _read_json(repo / ADAPTIVE_STUDY / "queue-progress.json")
+    jobs = _mapping(q.get("jobs"))
+    if (q.get("request_sha256") != ADAPTIVE_DIGEST or q.get("case_order") != ADAPTIVE_ORDER
+            or set(jobs) != set(ADAPTIVE_ORDER)):
+        return queue, order
+    current = q.get("current")
+    merged = dict(_mapping(queue.get("jobs")))
+    for i, key in enumerate(ADAPTIVE_ORDER, 163):
+        job = _mapping(jobs[key])
+        if job.get("position") != i or job.get("fold") != (10 if i == 165 else 14):
+            return queue, order
+        state = {"trainer_running":"running", "complete":"complete", "blocked":"failed",
+                 "queued":"queued"}.get(job.get("state"))
+        if state is None:
+            return queue, order
+        merged[key] = {"state":state, "epoch_cap":1000}
+    view = {**queue, "jobs":merged, "effective_planned_cases":165}
+    if current in ADAPTIVE_ORDER and q.get("state") in ("blocked", "trainer_running"):
+        view.update(current=current, updated_at=q.get("updated_at"),
+                    state="trainer_running" if q["state"]=="trainer_running" else "case_failures")
+    old = "0900/calendar_append_log_growth"
+    if old in merged and q.get("state") in ("preparing", "trainer_running", "blocked", "complete"):
+        old_progress = _read_json(repo / scheduled_artifact_root(old, "walk_forward_append", queue) / "progress.json")
+        if (old_progress.get("state") == "failed"
+                and _mapping(old_progress.get("failure")).get("message") == "143"
+                and _mapping(old_progress.get("fold")).get("id") == 9):
+            merged[old] = {**merged[old], "state":"paused"}
+            if view.get("current") == old:
+                view["state"] = "paused"
+    return view, order + [[key, "adaptive"] for key in ADAPTIVE_ORDER]
+
+
 def _issuer_path_speed(repo):
     root = repo / ISSUER_PATH_STUDY
     source = _read_file(root / "request.json")
@@ -894,6 +999,45 @@ def _public_issuer_speed(value):
     epoch=_integer(row.get("epoch"))
     return dict(trial=row["trial"],planned=n,accepted=accepted,failed=failed,selected=row["selected"],
                 epoch=epoch if epoch in (1,2,3,4) else None,updated_at=_timestamp(row.get("updated_at")))
+
+
+def _decision_rate_queue(repo, queue, order, *, envelope=False):
+    if envelope:
+        count, last, study = 177, [RATE_ORDER[-1],"decision_rate"], "decision_envelope"
+        folder, priority, digest, cases = ENVELOPE_STUDY, ENVELOPE_PRIORITY, ENVELOPE_DIGEST, ENVELOPE_ORDER
+    else:
+        count, last, study = 165, [ADAPTIVE_ORDER[-1],"adaptive"], "decision_rate"
+        folder, priority, digest, cases = RATE_STUDY, RATE_PRIORITY, RATE_DIGEST, RATE_ORDER
+    if (len(order) != count or list(order[-1]) != last
+            or hashlib.sha256(_read_file(repo / priority) or b"").hexdigest() != digest):
+        return queue, order
+    q = _read_json(repo / folder / "queue-progress.json")
+    jobs = _mapping(q.get("jobs"))
+    merged = dict(_mapping(queue.get("jobs")))
+    if (q.get("request_sha256") != digest or q.get("case_order") != cases
+            or set(jobs) != set(cases) or merged.keys() & jobs.keys()):
+        return queue, order
+    if envelope and q.get("state") != "queued" and any(
+            _mapping(merged.get(k)).get("state")!="complete" for k in RATE_ORDER):
+        return queue, order
+    running = []
+    for number, key in enumerate(cases, count + 1):
+        j = _mapping(jobs[key])
+        state = {"trainer_running": "running", "complete": "complete", "blocked": "failed",
+                 "queued": "queued"}.get(j.get("state"))
+        if not state or j.get("position") != number or j.get("fold") != (10 if key in RATE_CASH else 14):
+            return queue, order
+        if state == "running":
+            running.append(key)
+        merged[key] = {"state": state, "epoch_cap": 1000}
+    current = q.get("current")
+    if running != ([current] if q.get("state") == "trainer_running" else []):
+        return queue, order
+    view = {**queue, "jobs": merged, "effective_planned_cases": count + len(cases)}
+    if current in cases and q.get("state") in ("trainer_running", "blocked"):
+        view.update(current=current, updated_at=q.get("updated_at"),
+                    state="trainer_running" if running else "case_failures")
+    return view, order + [[key, study] for key in cases]
 
 
 def collect_raw(repo):
@@ -946,6 +1090,9 @@ def collect_raw(repo):
         digest=ASYMMETRIC_REQUEST,keys=ASYMMETRIC_ORDER,preceding=152,
         last=[CONSENSUS_COLLATERAL_ORDER[-1],"consensus_collateral"],parent=CONSENSUS_COLLATERAL_STUDY,
         parent_sha=CONSENSUS_COLLATERAL_REQUEST)
+    queue, order = _adaptive_priority(repo, queue, order)
+    queue, order = _decision_rate_queue(repo, queue, order)
+    queue, order = _decision_rate_queue(repo, queue, order, envelope=True)
     return {
         "controls": {clock: _read_run(repo / FULL / clock) for clock in CLOCKS},
         "issuer_path_speed": _issuer_path_speed(repo),
@@ -1051,9 +1198,19 @@ def project_snapshot(raw):
                    or (study == "opportunity_books" and key in OPPORTUNITY_BOOK_ORDER)
                    or (study == "consensus_collateral" and key in CONSENSUS_COLLATERAL_ORDER)
                    or (study == "asymmetric_payoff" and key in ASYMMETRIC_ORDER))
-        if ((clock not in CLOCKS and not forward) or case not in CASE_LABELS or key in seen
-                or study not in {"architecture", "unit_mgda", "learning_diagnostics", "mgda_geometry",
-                                 "market_independence", "regime_growth", "inventory_alpha", "gross_budget", "issuer_transfer", "observed_open_gap", "feature_hierarchy", "hierarchy_init", "issuer_route_geometry", "issuer_blend", "session_opportunity", "one_lot_value", "margin_price", "clock_forward", "clock_laboratory", "clock_leverage", "walk_forward_append", "causal_frontier", *FUNDED_STUDIES}):
+        adaptive = study == "adaptive" and key in ADAPTIVE_ORDER
+        rate = study == "decision_rate" and key in RATE_ORDER
+        if (study == "decision_rate" or case in RATE_LABELS) and not rate:
+            continue
+        wide = study == "decision_envelope" and key in ENVELOPE_ORDER
+        if (study == "decision_envelope" or case in ENVELOPE_LABELS) and not wide:
+            continue
+        rate = rate or wide
+        if (study == "adaptive" or case == "adaptive") and not adaptive:
+            continue
+        if ((clock not in CLOCKS and not forward and not adaptive and not rate) or case not in CASE_LABELS or key in seen
+                or study not in {"architecture", "unit_mgda", "learning_diagnostics", "mgda_geometry", "decision_rate", "decision_envelope",
+                                 "market_independence", "regime_growth", "inventory_alpha", "gross_budget", "issuer_transfer", "observed_open_gap", "feature_hierarchy", "hierarchy_init", "issuer_route_geometry", "issuer_blend", "session_opportunity", "one_lot_value", "margin_price", "clock_forward", "clock_laboratory", "clock_leverage", "walk_forward_append", "causal_frontier", "adaptive", *FUNDED_STUDIES}):
             continue
         seen.add(key)
         job = _mapping(jobs.get(key))
@@ -1062,12 +1219,16 @@ def project_snapshot(raw):
         if study in FUNDED_STUDIES and job_state=="running" and job.get("research_stage")=="scoring":
             status="running"
         fitting = study == "walk_forward_append" and job.get("closed_fit") is True
+        if fitting and job_state == "paused":
+            status = "paused"
         if (current == key and queue_stage == "trainer_running") or (fitting and job_state=="running"):
             status = "running"
         if current == key and queue_stage == "paused" and job_state == "paused":
             status = "paused"
         raw_run = _mapping(runs.get(key))
         selected = WALK_FORWARD_APPEND_FOLDS if study == "walk_forward_append" else (14,)
+        if (adaptive or rate) and clock == "cash0900":
+            selected = (10,)
         view = _project_run(raw_run, selected=range(1,14) if fitting else selected, status=status)
         if fitting:
             view.update(fit_completed_folds=view["completed_folds"], completed_folds=0, total_folds=14,
@@ -1110,8 +1271,9 @@ def project_snapshot(raw):
                     view["forward_validation"]["prospective_directional"]=_mapping(job["prospective_directional"])
             view.update(epoch_cap=None,epoch=None,no_improve=None,fold=None,total_folds=None)
         entries.append({
-            "case_key": key, "name": CASE_LABELS[case], "study": study,
-            "clock": "08:45＋09:00" if forward else f"{clock[:2]}:{clock[2:]}", "position": len(entries) + 1,
+            "case_key": key, "name": ("現股當沖 · " if clock=="cash0900" else "") + CASE_LABELS[case], "study": study,
+            **({"detail_run": RATE_CASH.get(key, ADAPTIVE_CASH_DETAIL)} if clock == "cash0900" else {}),
+            "clock": "08:45＋09:00" if forward else "09:00" if clock=="cash0900" else f"{clock[:2]}:{clock[2:]}", "position": len(entries) + 1,
             **view,
         })
 
