@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from datetime import date, datetime, time as wall_time
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -16,9 +17,13 @@ if __package__ in (None, ''):
     sys.path.insert(0, str(ROOT))
 
 from downloader.artifact_io import atomic_write_json
-from scripts.activate_tw_day_trade_signal_tiers import PUBLIC, _verify_role, live_api, manager
+from scripts.activate_tw_day_trade_signal_tiers import PUBLIC, _verify_role, live_api, manager, read_starting_public
+from scripts.reload_tw_day_trade_services_if_flat import owner as _unit_owner
 from stockagent.live.day_trade_maintenance import control_lease
-from stockagent.live.service_code_release import configured_release, freeze_source, install_drop_in, run_in_namespace, verify_frozen_source
+from stockagent.live.service_code_release import (
+    configured_release, freeze_source, install_drop_in, native_owner_pid, run_in_namespace,
+    verify_configured_bindings, verify_frozen_source,
+)
 
 ALLOWED = {"stockagent/live/carried_valuation_view.py", "stockagent/live/tw_day_trade_dashboard.py",
            "scripts/serve_public_dashboards.py", "scripts/benchmark_tw_day_trade_signal_page.py"}
@@ -137,9 +142,11 @@ def reference_clock_admitted(proof, *, session, prior, now):
         return False
 
 
-def read_paper_roster(fetch, *, retry_wait=time.sleep):
+def read_paper_roster(fetch, *, retry_wait=time.sleep, before_fetch=None):
     """Retry only transient transport faults; never retry away a bad trading identity."""
     for attempt in range(2):
+        if before_fetch is not None:
+            before_fetch()
         try:
             snapshot = fetch()
             break
@@ -161,6 +168,45 @@ def read_paper_roster(fetch, *, retry_wait=time.sleep):
     return roster
 
 
+def _control_bytes(path, *, maximum=None, receipt=False):
+    """Frozen overlays may supply this file alone. Keep the original per-input limits."""
+    import stat
+
+    if receipt:
+        from stockagent.live import service_code_release as owner
+
+        if hasattr(owner, "_receipt_bytes"):
+            return owner._receipt_bytes(path)
+    before = path.lstat()
+    if maximum is not None and before.st_size > maximum:
+        raise ValueError("public control file exceeds limit")
+    # A standalone recovery worker must not import deployment code to read a proof.
+    reader = getattr(sys.modules.get("stockagent.runtime_identity"), "read_regular_bytes", None)
+    if reader is not None:
+        return reader(path, expected=before)
+
+    def stamp(info):
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode):
+            raise ValueError("public control is not a regular file")
+        if stamp(before) != stamp(opened):
+            raise RuntimeError("public control changed before open")
+        os.set_blocking(fd, True)
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = stream.read(opened.st_size + 1)
+        if (len(data) != opened.st_size or stamp(os.fstat(fd)) != stamp(opened)
+                or stamp(path.lstat()) != stamp(opened)):
+            raise RuntimeError("public control changed during read")
+        return data
+    finally:
+        os.close(fd)
+
+
 def cold_reader_admitted(proofs, release, *, operations, expected_head):
     """Separate unit readiness from repeatable cold browser recovery. No service mutations."""
     from scripts.audit_public_tw_dashboard_nightly import complete_browser
@@ -177,7 +223,11 @@ def cold_reader_admitted(proofs, release, *, operations, expected_head):
                 file=path/name
                 if file.is_symlink() or file.stat().st_size>8<<20:
                     raise ValueError("invalid proof member")
-                return json.loads(file.read_bytes())
+                try:
+                    raw = _control_bytes(file, maximum=8 << 20)
+                except RuntimeError as exc:
+                    raise ValueError("changed proof member") from exc
+                return json.loads(raw)
             c,r,b=result("private-capture.json"),result("private-restore.json"),result("cold-browser.json")
             when=b.get("observed_at")
             if (not when or when in seen_observations or not complete_browser(b)
@@ -198,8 +248,8 @@ def adapted_reader(requested, expected, current, work, *, members=ALLOWED, tests
     """Carry this exact reviewed overlay across unrelated releases, never merge a changed selected file."""
     if current in (None, expected, requested):
         return requested, expected
-    value = json.loads(requested.read_bytes())
-    live = json.loads(current.read_bytes())
+    value = json.loads(_control_bytes(requested, receipt=True))
+    live = json.loads(_control_bytes(current, receipt=True))
     receipts = work/"reviewed-bases"
     receipts.mkdir(mode=0o700,exist_ok=True)
 
@@ -212,10 +262,10 @@ def adapted_reader(requested, expected, current, work, *, members=ALLOWED, tests
         prior = Path(live["source_overlay"]["base_receipt"])
         accepted = receipts/(prior.parent.name+".json")
         if accepted.exists():
-            item = json.loads(accepted.read_bytes())
+            item = json.loads(_control_bytes(accepted))
             if passed(item, prior, current):
                 return current, prior
-    base = json.loads(expected.read_bytes())
+    base = json.loads(_control_bytes(expected, receipt=True))
     if any(base["code"]["files"].get(n) != live["code"]["files"].get(n) for n in members):
         raise ValueError("public source overlap changed; automatic merge not admitted")
     candidate_ui = value.get("public_ui")
@@ -224,7 +274,7 @@ def adapted_reader(requested, expected, current, work, *, members=ALLOWED, tests
         raise ValueError("public UI changed in both releases; requalify against the latest UI")
     path = receipts/(current.parent.name+".json")
     if path.is_file():
-        item = json.loads(path.read_bytes())
+        item = json.loads(_control_bytes(path))
         if passed(item, current):
             release=Path(item["release"])
             verify_frozen_source(release,ROOT)
@@ -234,7 +284,7 @@ def adapted_reader(requested, expected, current, work, *, members=ALLOWED, tests
     release = freeze_source(ROOT,ROOT/"artifacts/operations/service_code_releases",base_receipt=current,
                             include_sources=tuple(sorted(members)),include_root=requested.parent/"source",
                             **({"public_ui_root":ui_root} if ui_changes else {}))
-    new = json.loads(release.read_bytes())
+    new = json.loads(_control_bytes(release, receipt=True))
     merged = dict(live["code"]["files"])
     merged.update({n:value["code"]["files"][n] for n in members})
     if new["code"]["files"] != merged:
@@ -250,11 +300,11 @@ def adapted_reader(requested, expected, current, work, *, members=ALLOWED, tests
 def qualify_version_browser(release, work):
     """Run the candidate server in its own frozen namespace, before changing the native unit."""
     from stockagent.live.dashboard_access import public_release_version
-    receipt = json.loads(release.read_bytes())
+    receipt = json.loads(_control_bytes(release, receipt=True))
     expected = public_release_version(receipt["code"]["source_sha256"],receipt["public_ui"]["sha256"])
     path = work/("qualified-ui-"+release.parent.name+".json")
     if path.is_file():
-        last=json.loads(path.read_bytes())
+        last=json.loads(_control_bytes(path))
         if last.get("release")==str(release) and last.get("version")==expected and last.get("passed") is True:
             return
     # Only the ephemeral listener and its metrics are new; use the real
@@ -292,6 +342,105 @@ with PublicDashboardServer(('127.0.0.1',0),public_static_root=assets/'public_das
     if result.get("version")!=expected or result.get("passed") is not True or result.get("release")!=str(release):
         raise ValueError("isolated candidate browser observed another release")
     atomic_write_json(path,result,durable=True)
+
+
+def _reader_identity():
+    unit = _unit_owner(PUBLIC)
+    invocation, main = unit.get("InvocationID"), unit.get("MainPID")
+    if (unit.get("ActiveState") != "active" or not invocation
+            or not isinstance(main, str) or not main.isdecimal() or int(main) <= 0):
+        raise RuntimeError("missing active public invocation")
+    return invocation, int(main), native_owner_pid(ROOT, role="public")
+
+
+def _check_reader(release, expected):
+    verify_configured_bindings(release, ROOT, role="public")
+    if (_verify_role(release, "public")["native_python_pid"] != expected[2]
+            or configured_release(ROOT, role="public") != release or _reader_identity() != expected):
+        raise RuntimeError("public invocation changed during verification")
+
+
+def _restart_reader(release, previous):
+    # The pin changes before the service. Never restart a successor on its behalf.
+    if configured_release(ROOT, role="public") != release or _reader_identity() != previous:
+        raise RuntimeError("public owner changed before restart")
+    manager("restart", PUBLIC)
+    current = _reader_identity()
+    if current[0] == previous[0] or current[2] == previous[2]:
+        raise RuntimeError("unconfirmed new public invocation")
+    _check_reader(release, current)
+    return current
+
+
+def _read_starting_roster(release, expected, paper_scope, *, lose_owner=None,
+                          clock=time.monotonic, retry_wait=time.sleep):
+    def validate():
+        if configured_release(ROOT, role="public") != release or _reader_identity() != expected:
+            raise RuntimeError("public owner changed during readiness check")
+
+    return read_starting_public(paper_scope, validate, lose_owner=lose_owner,
+                                clock=clock, retry_wait=retry_wait)
+
+
+def _handoff_reader(release, prior, roster, paper_scope, browser, record):
+    """Keep local handoff and its recovery inside the caller's control lease."""
+    installed = False
+    previous = started = rollback_owner = None
+
+    def lose_owner():
+        # Once an unexpected owner or unreadable pin is observed, a later
+        # matching sample cannot restore this transaction's authority.
+        nonlocal rollback_owner
+        rollback_owner = None
+
+    try:
+        previous = _reader_identity()
+        _check_reader(prior, previous)
+        install_drop_in(release, ROOT, role="public", verification_timeout_seconds=120,
+                        expected_previous=prior)
+        installed = True
+        started = _restart_reader(release, previous)
+        rollback_owner = started
+        if _read_starting_roster(release, started, paper_scope, lose_owner=lose_owner) != roster:
+            raise ValueError("paper roster changed during handoff")
+        local = browser("http://127.0.0.1:8770", "local-grid")
+        if paper_scope() != roster:
+            raise ValueError("paper roster changed during local verification")
+        rollback_owner = None  # A failed final identity check is not permission to restart.
+        _check_reader(release, started)
+    except BaseException as error:
+        # Failure before install_drop_in returns can include a failed rollback.
+        # The old file alone does not establish what the manager or reader uses.
+        try:
+            if installed:
+                if rollback_owner is None:
+                    raise RuntimeError("unconfirmed public restart ownership")
+                _check_reader(release, rollback_owner)
+                install_drop_in(prior, ROOT, role="public", verification_timeout_seconds=120,
+                                expected_previous=release, rollback_from=release)
+                previous = _restart_reader(prior, rollback_owner)
+                restored = _read_starting_roster(prior, previous, paper_scope)
+            elif previous is None or getattr(error, "unit_rollback_verified", None) is False:
+                raise RuntimeError("public pin recovery not confirmed")
+            else:
+                restored = paper_scope()
+            if restored != roster:
+                raise ValueError("previous public reader or paper roster changed")
+            _check_reader(prior, previous)
+        except Exception as recovery:
+            error.add_note(f"prior reader recovery unverified ({type(recovery).__name__})")
+            status = "admission_failed_prior_reader_unverified"
+            fields = dict(recovery_error=type(recovery).__name__, service_restore_verified=False)
+        else:
+            status = "admission_failed_prior_reader_restored"
+            fields = dict(service_restore_verified=True)
+        try:
+            record(status, reason=type(error).__name__, **fields)
+        except Exception as write_error:
+            error.add_note(f"failure receipt not confirmed ({type(write_error).__name__})")
+        raise
+    # A persistence error on an already verified handoff must not restart a service.
+    record("native_reader_verified", local_browser=local)
 
 
 def main():
@@ -334,8 +483,8 @@ def main():
     if not work.is_relative_to(scope) or not args.tests.resolve(strict=True).is_relative_to(scope):
         raise ValueError("readback and admission belong in private operations")
     work.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tests = json.loads(args.tests.read_bytes())
-    receipt = json.loads(release.read_bytes())
+    tests = json.loads(_control_bytes(args.tests))
+    receipt = json.loads(_control_bytes(release, receipt=True))
     overlay = receipt["source_overlay"]
     expected = Path(overlay["base_receipt"])
     score = args.profile=="score_evidence"
@@ -353,7 +502,7 @@ def main():
     if (versions or inventory) and not receipt.get("public_ui"):
         raise ValueError("public version requires a sealed UI")
     version_members = VERSION_MEMBERS
-    if args.profile == "version_identity" and json.loads(expected.read_bytes()).get("public_ui"):
+    if args.profile == "version_identity" and json.loads(_control_bytes(expected, receipt=True)).get("public_ui"):
         version_members = set(overlay["included_sources"])
         if not version_members or not version_members <= VERSION_MEMBERS:
             raise ValueError("version maintenance outside the reviewed website release machinery")
@@ -372,7 +521,7 @@ def main():
             or overlay.get("unselected_workspace_changes_promoted") is not False):
         raise ValueError("no passing admission for this exact public reader")
     if reference_clock or signal_isolation or history_source or lookup or cards or versions or inventory:
-        prior_files = json.loads(expected.read_bytes())["code"]["files"]
+        prior_files = json.loads(_control_bytes(expected, receipt=True))["code"]["files"]
         new_files = receipt["code"]["files"]
         permitted_new = {VERSION_RECORDER} if args.profile=="version_identity" else set()
         if (set(prior_files)-set(new_files) or (set(new_files)-set(prior_files))-permitted_new
@@ -405,7 +554,7 @@ def main():
                 "--url", origin + "/tw-day-trade/", "--mode-count", "8", "--verify-assets",
                 "--detail-control-date", args.session, "--output", str(path)]
             subprocess.run(command, cwd=ROOT, timeout=170, check=True)
-            proof = json.loads(path.read_bytes())
+            proof = json.loads(_control_bytes(path))
             if lookup:
                 checks={item["id"]:item for item in proof.get("checks",[]) if isinstance(item,dict) and "id" in item}
                 for name in ("01.shell_health_clock_roster","01b.loaded_asset_version_matches_bytes","09b.historical_positive_detail_control",
@@ -449,7 +598,7 @@ def main():
             records.append(str(path))
         return records
     if args.apply and output.is_file():
-        previous = json.loads(output.read_bytes())
+        previous = json.loads(_control_bytes(output))
         if previous.get("status")=="public_verified" and previous.get("requested_release",previous.get("release"))==str(release):
             # History records a past success, not the generation currently serving.
             last = Path(previous["release"])
@@ -457,7 +606,7 @@ def main():
                 atomic_write_json(work/"superseded.json",{"status":"superseded_not_reactivated",
                                   "previous_verified":str(last)},durable=True)
                 return 75
-            if json.loads(last.read_bytes()).get("public_ui"):
+            if json.loads(_control_bytes(last, receipt=True)).get("public_ui"):
                 from scripts.record_public_dashboard_version import observe
                 try:
                     observe(ROOT,expected=last)
@@ -486,7 +635,7 @@ def main():
         if len(args.cold_proof)!=1:return False
         p=args.cold_proof[0].absolute()
         if p.resolve(strict=True)!=p or not p.is_relative_to(scope) or p.stat().st_size>2_000_000:return False
-        return signal_lookup_trials(json.loads(p.read_bytes()),release=release,head=source_key(SOURCE)[2],positive=args.session)
+        return signal_lookup_trials(json.loads(_control_bytes(p, maximum=2_000_000)),release=release,head=source_key(SOURCE)[2],positive=args.session)
     if args.apply and configured_release(ROOT,role="public")!=release and phase_active():
         record("waiting_monitored_trade_phase"); return 75
     def current_reference_proof():
@@ -527,7 +676,7 @@ def main():
                        day=args.session)
     if inventory:
         result["cold_live_positions"] = inventory_trial()
-        browser_trial = json.loads((work / "browser-comparison.json").read_bytes())
+        browser_trial = json.loads(_control_bytes(work / "browser-comparison.json"))
         suite = browser_trial.get("version_suites", {})
         if (browser_trial.get("release") != str(release) or browser_trial.get("browser_ok") is not True
                 or suite.get("returncode") != 0 or "passed" not in suite.get("tail", "")):
@@ -541,8 +690,8 @@ def main():
         if old not in (release,expected):
             record("waiting_newer_public_base"); return 75
         _verify_role(old,"public")
-        def paper_scope():
-            return read_paper_roster(live_api)
+        def paper_scope(*, before_fetch=None):
+            return read_paper_roster(live_api, before_fetch=before_fetch)
         try:
             roster = paper_scope()
         except (ValueError,OSError) as error:
@@ -563,28 +712,13 @@ def main():
             if inventory and inventory_trial() != result["cold_live_positions"]:
                 record("inventory_source_advanced_before_handoff"); return 75
             record("handoff_started")
-            installed = False
-            try:
-                install_drop_in(release,ROOT,role="public",verification_timeout_seconds=120)
-                installed = True
-                manager("restart",PUBLIC)
-                _verify_role(release,"public")
-                if paper_scope()!=roster:
-                    raise ValueError("paper roster changed during handoff")
-                record("native_reader_verified",local_browser=browser("http://127.0.0.1:8770","local-grid"))
-            except BaseException as error:
-                if installed:
-                    install_drop_in(expected,ROOT,role="public",verification_timeout_seconds=120,rollback_from=release)
-                    manager("restart",PUBLIC)
-                    _verify_role(expected,"public")
-                record("admission_failed_prior_reader_restored",reason=str(error)[:400])
-                raise
+            _handoff_reader(release, old, roster, paper_scope, browser, record)
     # A failed WAN path is not a reason to roll back a verified local reader.
     try:
         public = browser("https://penguin72487.dpdns.org","public-grid")
         if configured_release(ROOT,role="public")!=release:
             raise ValueError("public release changed during external readback")
-        if not (versions or inventory) and json.loads(release.read_bytes()).get("public_ui"):
+        if not (versions or inventory) and json.loads(_control_bytes(release, receipt=True)).get("public_ui"):
             from scripts.record_public_dashboard_version import observe
             atomic_write_json(work/"verified-public-version.json",observe(ROOT,expected=release),durable=True)
     except (BrowserError,ValueError,OSError,RuntimeError,subprocess.SubprocessError) as error:

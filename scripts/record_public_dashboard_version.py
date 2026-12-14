@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 from urllib.parse import urlsplit
@@ -47,10 +48,89 @@ def published_manifest(code, bundle, head, template, assets, ui):
             "public_asset_sha256":dict(assets)}
 
 
-def _source_tree(root, ui_root, hashes):
+def _stamp(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _control_bytes(path, *, maximum=None, receipt=False, expected=None):
+    """Frozen overlays may supply this file alone. Keep the original per-input limits."""
+
+    if receipt:
+        from stockagent.live import service_code_release as owner
+
+        if hasattr(owner, "_receipt_bytes"):
+            return owner._receipt_bytes(path)
+    before = path.lstat() if expected is None else expected
+    if maximum is not None and before.st_size > maximum:
+        raise ValueError("public control file exceeds limit")
+    # A standalone recovery worker must not import deployment code to read a proof.
+    reader = getattr(sys.modules.get("stockagent.runtime_identity"), "read_regular_bytes", None)
+    if reader is not None:
+        return reader(path, expected=before)
+
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode):
+            raise ValueError("public control is not a regular file")
+        if _stamp(before) != _stamp(opened):
+            raise RuntimeError("public control changed before open")
+        os.set_blocking(fd, True)
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = stream.read(opened.st_size + 1)
+        if (len(data) != opened.st_size or _stamp(os.fstat(fd)) != _stamp(opened)
+                or _stamp(path.lstat()) != _stamp(opened)):
+            raise RuntimeError("public control changed during read")
+        return data
+    finally:
+        os.close(fd)
+
+
+def _ui_generation(ui_root, hashes, *, expected=None):
+    """Reject unexpected or unsealed paths before handing a directory to the scanner."""
+    from contextlib import ExitStack
     from stockagent.live.service_code_release import public_asset_members
-    if set(hashes) != public_asset_members():
+    if (set(hashes) != public_asset_members() or ui_root.resolve(strict=True) != ui_root
+            or not all(isinstance(h,str) and HASH.fullmatch(h) for h in hashes.values())):
         raise ValueError("refusing to archive non-UI members")
+    members = set(map(Path, hashes))
+    folders = {parent for name in members for parent in name.parents}
+    entries, dirs = {}, {}
+    with ExitStack() as stack:
+        for rel in sorted(folders):
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            fd = (os.open(ui_root, flags) if not rel.parts
+                  else os.open(rel.name, flags, dir_fd=dirs[rel.parent]))
+            stack.callback(os.close, fd)
+            dirs[rel] = fd
+            entries[rel] = os.fstat(fd)
+            with os.scandir(fd) as children:
+                for child in children:
+                    path = rel / child.name
+                    if path in folders:
+                        continue
+                    if path not in members:
+                        raise ValueError("unexpected public UI member")
+                    info = child.stat(follow_symlinks=False)
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 2 << 20:
+                        raise ValueError("expected bounded regular UI member")
+                    entries[path] = info
+    if set(entries) != folders | members or any(s.st_mode & 0o222 for s in entries.values()):
+        raise ValueError("incomplete or mutable public UI")
+    if expected is not None and any(_stamp(s)!=_stamp(expected[p]) for p,s in entries.items()):
+        raise ValueError("public UI changed during Git capture")
+    return entries
+
+
+def _source_tree(root, ui_root, hashes, *, expected=None):
+    hashes = dict(hashes)
+    generation = _ui_generation(ui_root, hashes, expected=expected)
+    for name, digest in hashes.items():
+        if hashlib.sha256(_control_bytes(ui_root / name, maximum=2 << 20,
+                                         expected=generation[Path(name)])).hexdigest() != digest:
+            raise ValueError("UI changed before Git capture")
+    _ui_generation(ui_root, hashes, expected=generation)
     # Scan only the sealed, explicitly reviewed UI, before storing any source
     # blobs. Never scan the repository's data, or adopt its working index.
     scan=subprocess.run(["gitleaks","detect","--no-git","--source",str(ui_root),"--redact","--no-banner"],
@@ -58,18 +138,20 @@ def _source_tree(root, ui_root, hashes):
                         capture_output=True,timeout=30)
     if scan.returncode:
         raise ValueError("public UI did not pass the release credential scan")
+    _ui_generation(ui_root, hashes, expected=generation)
     tree = {}
     for name, expected in hashes.items():
         source = ui_root / name
         if source.resolve(strict=True) != source or source.stat().st_size > 2 * 1024**2:
             raise ValueError("unexpected UI source")
-        data = source.read_bytes()
+        data = _control_bytes(source, maximum=2 << 20, expected=generation[Path(name)])
         if hashlib.sha256(data).hexdigest() != expected:
             raise ValueError("UI changed before Git capture")
         node = tree
         for part in name.split("/")[:-1]:
             node = node.setdefault(part,{})
         node[source.name] = _git(root,"hash-object","-w","--stdin",data=data).stdout.strip()
+        del data
     def write(node):
         entries = [((b"040000 tree "+write(v)) if isinstance(v,dict) else b"100644 blob "+v)
                    + b"\t"+k.encode()+b"\n" for k,v in sorted(node.items())]
@@ -85,6 +167,7 @@ def record(root, manifest, *, verify_current, ui_root, ui_files):
         raise ValueError("cannot read deployment history")
     old = probe.stdout.decode().strip()
     verify_current()
+    manifest = json.loads(body)
     previous = json.loads(_git(root,"show",old+":release.json").stdout) if old else {}
     identity = ("schema","scope","source_sha256","ui_source_sha256","public_release_version",
                 "public_template_sha256","public_asset_sha256")
@@ -92,12 +175,21 @@ def record(root, manifest, *, verify_current, ui_root, ui_files):
         if _git(root,"rev-parse","--verify",REF).stdout.decode().strip()!=old:
             raise ValueError("deployment history moved during observation")
         return old
+    ui_files = dict(ui_files)
+    from stockagent.runtime_identity import identity_sha256
+    if manifest != published_manifest(
+        manifest["source_sha256"], manifest["source_bundle_sha256"], manifest["git_source_base"],
+        manifest["public_template_sha256"], manifest["public_asset_sha256"], identity_sha256(ui_files)
+    ):
+        raise ValueError("unexpected public software manifest")
+    generation = _ui_generation(ui_root, ui_files)
+    ui_tree = _source_tree(root, ui_root, ui_files, expected=generation)
     blob = _git(root,"hash-object","-w","--stdin",data=body).stdout.strip()
-    ui_tree = _source_tree(root, ui_root, ui_files)
     tree = _git(root,"mktree",data=b"100644 blob "+blob+b"\trelease.json\n040000 tree "+ui_tree+b"\tui\n").stdout.decode().strip()
     commit = _git(root,"commit-tree",tree,*(("-p",old) if old else ()),
                   "-m","Verify public TW dashboard "+manifest["public_release_version"][:12]).stdout.decode().strip()
     verify_current()
+    _ui_generation(ui_root, ui_files, expected=generation)
     _git(root,"update-ref","-m","accepted public dashboard readback",REF,commit,old or "0"*len(commit))
     return commit
 
@@ -164,7 +256,10 @@ def observe(root, *, expected=None, origin=ORIGIN, store=True):
     proof=verify_owner_namespace(receipt,root,pid,role="public")
     ui=proof.get("public_ui_sha256")
     shell,assets=browser_version(origin,public_release_version(proof["source_sha256"],ui),ui)
-    spec=json.loads(receipt.read_bytes()).get("public_ui")
+    raw = _control_bytes(receipt, receipt=True)
+    if "receipt_sha256" in proof and hashlib.sha256(raw).hexdigest() != proof["receipt_sha256"]:
+        raise ValueError("public release changed after native verification")
+    spec=json.loads(raw).get("public_ui")
     if not spec or spec["sha256"]!=proof.get("public_ui_sha256"):
         raise ValueError("no verified public UI in the running release")
     for path,sha in assets.items():

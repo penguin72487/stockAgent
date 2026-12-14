@@ -1303,9 +1303,11 @@
           const reserved = volume === "E" ? health.E_reserved_growth_bytes : 0;
           capacity = ` · 可用 ${bytes(free)}，保留線 ${bytes(reserve)}`;
           if (known(reserved) && reserved > 0) capacity += `，其他在途預約 ${bytes(reserved)}`;
-          if (target > reserve) capacity += `，下一批需求 ${bytes(target)}`;
+          if (volume === "D") capacity += `，保留線以上 ${bytes(Math.max(0, free - reserve))}`;
+          if (target > reserve) capacity += `，${volume === "D" ? "週轉目標" : "下一批需求"} ${bytes(target)}`;
           if (known(reserved) && target + reserved > free) {
-            capacity += `，${volume === "E" ? "日常寫入" : "提交"}尚差 ${bytes(target + reserved - free)}`;
+            capacity += `，${volume === "E" ? "日常寫入" : "距週轉目標"}尚差 ${bytes(target + reserved - free)}`;
+            if (volume === "D") capacity += "。單包能否提交依實際大小與寫入前量測決定";
           }
           if (volume === "E" && known(health.E_migration_floor_bytes)) {
             const floor = health.E_migration_floor_bytes;
@@ -1325,7 +1327,7 @@
           if (volume === "D" && target > free) {
             const eta = health.D_next_batch_funding_epoch;
             capacity += known(eta) && eta * 1000 > Date.now()
-              ? ` · 預估 ${date(new Date(eta * 1000).toISOString())} 備足下一批空間`
+              ? ` · 預估 ${date(new Date(eta * 1000).toISOString())} 達到週轉目標`
               : " · 備足時間等候本批淨可用空間的連續量測";
           }
         }
@@ -1451,7 +1453,17 @@
         focus.push(`其中 ${number(p.completed_items - metrics.processed_source_files)} 檔將在封裝時一併計算雜湊`);
       }
       if (publication.eta?.state === "estimated" && publication.eta.completion_at_utc) {
-        focus.push(`${census ? "清點預估" : "本階段預估"} ${date(publication.eta.completion_at_utc)}（台北）完成`);
+        const {completion_at_utc, remaining_seconds, fastest_seconds, slowest_seconds} = publication.eta;
+        const end = Date.parse(completion_at_utc);
+        focus.push(`${census ? "清點預估" : "本階段預估"} ${date(completion_at_utc)}（台北）完成`);
+        // Anchor the range to the producer's observation, not the browser's
+        // refresh time. Never extend a stale ETA by another polling interval.
+        if ([remaining_seconds, fastest_seconds, slowest_seconds].every(known) &&
+            fastest_seconds <= remaining_seconds && remaining_seconds <= slowest_seconds &&
+            slowest_seconds <= 366 * 86400 && Number.isFinite(end)) {
+          const origin = end - remaining_seconds * 1000;
+          focus.push(`本階段估計範圍 ${date(origin + fastest_seconds * 1000)} 至 ${date(origin + slowest_seconds * 1000)}`);
+        }
       }
     }
     // Keep a live rollout dependency beside the phase estimate. It has

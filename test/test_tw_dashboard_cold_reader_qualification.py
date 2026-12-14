@@ -182,3 +182,362 @@ def test_live_inventory_deadline_includes_transfer_and_cannot_pass_from_304_alon
     result = verify((200, 90, 100), (304, 4, 5))
     assert (result["state"], result["bodies"], result["revalidations"]) == ("passed", 1, 1)
     assert result["cache_state"] == "not_inferred"
+
+
+@pytest.mark.parametrize("scenario", [
+    "success", "unverified", "before_write", "after_write", "wrong_mount", "old_not_running",
+    "late_pin", "roster_drift", "undo_failed", "install_takeover", "restart_timeout", "same_owner",
+    "bad_native", "browser_takeover", "browser_pid", "browser_pin", "browser_mount", "failed_takeover",
+    "undo_takeover", "success_eio", "failure_eio", "undo_eio",
+])
+def test_handoff_never_infers_recovery_from_the_drop_in_alone(monkeypatch, scenario):
+    from scripts import activate_tw_dashboard_reader_overlay as deploy
+
+    old, new = Path("/previous"), Path("/candidate")
+    steps, evidence = [], []
+    roster = [f"test{i}" for i in range(8)]
+    problem = ValueError("synthetic input must not appear in receipts")
+    io_error = OSError(5, "private path must not be recorded")
+    pin, invocation, pid = old, 1, 101
+
+    def owner(unit):
+        assert unit == deploy.PUBLIC
+        return dict(ActiveState="active", MainPID=str(10 + invocation), InvocationID=str(invocation))
+
+    def install(path, root, **kw):
+        nonlocal pin, invocation
+        assert kw["expected_previous"] == pin
+        steps.append(("install", path))
+        if path == new:
+            if scenario == "unverified":
+                problem.unit_rollback_verified = False
+                raise problem
+            if scenario == "before_write":
+                raise problem
+            if scenario == "install_takeover":
+                invocation += 1
+        else:
+            assert path == old and kw["rollback_from"] == new and pin == new
+            if scenario in ("undo_failed", "undo_eio"):
+                raise OSError("blocked undo")
+            if scenario == "undo_takeover":
+                invocation += 1
+        pin = path
+
+    def manager(action, unit):
+        nonlocal invocation, pid
+        assert unit == deploy.PUBLIC and action == "restart"
+        steps.append((action, pin))
+        if scenario != "same_owner":
+            invocation += 1
+            pid += 1
+        if scenario == "restart_timeout":
+            raise problem  # A changed unit after an uncertain request is not ours.
+
+    def bind(path, _root, *, role):
+        assert role == "public"
+        steps.append(("bind", path))
+        if (pin != path or (scenario == "wrong_mount" and invocation == 3)
+                or (scenario == "browser_mount" and ("browser", new) in steps)):
+            raise RuntimeError("mount mismatch")
+
+    def verify(path, role):
+        steps.append(("native", path))
+        assert role == "public"
+        if path == new and scenario == "bad_native":
+            raise problem
+        if invocation == 3 and scenario == "old_not_running":
+            raise RuntimeError("old PID missing")
+        return {"native_python_pid": pid}
+
+    def scope(*, before_fetch=None):
+        nonlocal pin
+        if before_fetch is not None:
+            before_fetch()
+        steps.append(("roster", pin))
+        if scenario == "late_pin" and invocation == 3:
+            pin = new
+        return [] if scenario == "roster_drift" else roster
+
+    def browser(*_):
+        nonlocal invocation, pin, pid
+        steps.append(("browser", pin))
+        if scenario in ("browser_takeover", "failed_takeover"):
+            invocation += 1
+        if scenario == "browser_pid":
+            pid += 1
+        if scenario == "browser_pin":
+            pin = old
+        if scenario not in ("success", "success_eio") and not scenario.startswith("browser_"):
+            raise problem
+        return ["ok"]
+
+    def record(state, **fields):
+        evidence.append((state, fields))
+        if scenario.endswith("_eio"):
+            raise io_error
+
+    monkeypatch.setattr(deploy, "install_drop_in", install)
+    monkeypatch.setattr(deploy, "manager", manager)
+    monkeypatch.setattr(deploy, "_verify_role", verify)
+    monkeypatch.setattr(deploy, "_unit_owner", owner)
+    monkeypatch.setattr(deploy, "native_owner_pid", lambda *_a, **_kw: pid)
+    monkeypatch.setattr(deploy, "verify_configured_bindings", bind)
+    monkeypatch.setattr(deploy, "configured_release", lambda *_a, **_kw: pin)
+
+    def run():
+        deploy._handoff_reader(new, old, roster, scope, browser, record)
+
+    if scenario in ("success", "success_eio"):
+        if scenario == "success_eio":
+            with pytest.raises(OSError) as caught:
+                run()
+            assert caught.value is io_error
+        else:
+            run()
+        assert evidence == [("native_reader_verified", {"local_browser": ["ok"]})]
+        assert steps[steps.index(("browser", new)) + 1:] == [
+            ("roster", new), ("bind", new), ("native", new)]
+        assert [s for s in steps if s[0] in ("install", "restart")] == [("install", new), ("restart", new)]
+        return
+
+    with pytest.raises((ValueError, RuntimeError)) as caught:
+        run()
+    if scenario not in ("roster_drift", "install_takeover", "same_owner") and not scenario.startswith("browser_"):
+        assert caught.value is problem
+    if scenario.endswith("_eio"):
+        assert "failure receipt not confirmed" in caught.value.__notes__[-1]
+        assert "private path" not in str(caught.value.__notes__)
+    assert len(evidence) == 1
+    status, fields = evidence[0]
+    assert str(problem) not in json.dumps(fields)
+    ok = scenario in ("before_write", "after_write", "failure_eio")
+    assert fields["service_restore_verified"] is ok
+    assert status == ("admission_failed_prior_reader_restored" if ok else "admission_failed_prior_reader_unverified")
+    actions = [s for s in steps if s[0] in ("install", "restart")]
+    wanted = [("install", new)]
+    if scenario not in ("before_write", "unverified", "install_takeover"):
+        wanted.append(("restart", new))
+    if scenario in ("after_write", "failure_eio", "wrong_mount", "old_not_running", "late_pin", "roster_drift",
+                    "undo_failed", "undo_eio", "undo_takeover"):
+        wanted.append(("install", old))
+        if scenario not in ("undo_failed", "undo_eio", "undo_takeover"):
+            wanted.append(("restart", old))
+    assert actions == wanted
+    if ok:
+        assert steps[-2:] == [("bind", old), ("native", old)]
+
+
+@pytest.mark.parametrize("error_type", ["wrapped", "plain"])
+def test_restarted_reader_waits_for_listener_only_while_pinned(monkeypatch, error_type):
+    from scripts import activate_tw_dashboard_reader_overlay as control
+
+    elapsed, pauses, calls = 0.0, [], []
+    pin = Path("/trial")
+    active = ("new", 2, 3)
+    monkeypatch.setattr(control, "_reader_identity", lambda: active)
+    monkeypatch.setattr(control, "configured_release", lambda *a, **kw: pin)
+
+    def wait(delay):
+        nonlocal elapsed
+        assert 0 < delay <= 1.0
+        elapsed += delay
+        pauses.append(delay)
+
+    def read(*, before_fetch):
+        before_fetch()
+        calls.append(elapsed)
+        if elapsed < 2:
+            cause = ConnectionRefusedError(111, "fixture")
+            raise control.URLError(cause) if error_type == "wrapped" else cause
+        return ["ready"]
+
+    assert control._read_starting_roster(pin, active, read, clock=lambda: elapsed, retry_wait=wait) == ["ready"]
+    assert calls[0] == 0 and len(pauses) + 1 == len(calls)
+    assert 2 <= elapsed < 15
+
+
+@pytest.mark.parametrize("scenario", [
+    "unchanged_timeout", "oversleep", "pin", "new_pid", "terminal_response", "bad_roster",
+    "unexpected_error", "connect_timeout", "name_resolution", "new_invocation_on_success",
+])
+def test_reader_startup_fails_closed_on_timeout_or_changed_authority(monkeypatch, scenario):
+    from scripts import activate_tw_dashboard_reader_overlay as control
+
+    target = pin = Path("/trial")
+    expected = current = ("new", 20, 30)
+    attempts, delays = [], []
+    elapsed = 0.
+    monkeypatch.setattr(control, "_reader_identity", lambda: current)
+    monkeypatch.setattr(control, "configured_release", lambda *a, **kw: pin)
+    error = {
+        "bad_roster": ValueError("invalid roster"),
+        "terminal_response": control.HTTPError("http://localhost", 503, "busy", {}, None),
+        "connect_timeout": control.URLError(TimeoutError()),
+        "name_resolution": control.URLError("unavailable"),
+        "unexpected_error": ConnectionResetError(),
+    }.get(scenario, ConnectionRefusedError())
+
+    def wait(delay):
+        nonlocal elapsed, pin, current
+        elapsed += 20 if scenario == "oversleep" else delay
+        delays.append(delay)
+        if scenario == "pin":
+            pin = Path("/changed")
+        elif scenario == "new_pid":
+            current = ("new", 20, 31)
+
+    def read(*, before_fetch):
+        nonlocal current
+        before_fetch()
+        assert len(attempts) < 25 and elapsed < 15
+        attempts.append(elapsed)
+        if scenario == "new_invocation_on_success":
+            current = ("another", 20, 30)
+            return ["ready"]
+        raise error
+
+    changed = scenario in {"pin", "new_pid", "new_invocation_on_success"}
+    with pytest.raises(RuntimeError if changed else type(error)) as caught:
+        control._read_starting_roster(target, expected, read, clock=lambda: elapsed, retry_wait=wait)
+    if not changed:
+        assert caught.value is error
+    if scenario == "unchanged_timeout":
+        assert 14 <= elapsed < 15 and 2 < len(attempts) < 25
+    else:
+        assert len(attempts) == 1
+        assert len(delays) == int(scenario in {"oversleep", "pin", "new_pid"})
+
+
+def test_handoff_waits_during_candidate_start_and_actual_recovery_only(monkeypatch):
+    from scripts import activate_tw_dashboard_reader_overlay as control
+
+    old, new = Path("/a"), Path("/b")
+    pin, pid = old, 10
+    got, reads, phases = [], [], []
+    problem = ValueError("private injected UI failure")
+    real_wait = control._read_starting_roster
+
+    def install(current, *args, **kw):
+        nonlocal pin
+        assert current == new or kw["rollback_from"] == new
+        pin = current
+
+    def restart(current, previous):
+        nonlocal pid
+        assert pin == current and previous == ("start", pid, pid)
+        pid += 1
+        return "start", pid, pid
+
+    def fetch(*, before_fetch):
+        before_fetch()
+        reads.append((pin, pid))
+        if len(reads) in (1, 3):
+            raise control.URLError(ConnectionRefusedError(111, "not listening yet"))
+        return ["simulation"]
+
+    def check(current, identifier, scope, **kw):
+        phases.append((current, identifier[1]))
+        return real_wait(current, identifier, scope, retry_wait=lambda _: None, **kw)
+
+    def fail_ui(*args):
+        raise problem
+
+    monkeypatch.setattr(control, "_reader_identity", lambda: ("start", pid, pid))
+    monkeypatch.setattr(control, "_check_reader", lambda *a: None)
+    monkeypatch.setattr(control, "_restart_reader", restart)
+    monkeypatch.setattr(control, "configured_release", lambda *a, **kw: pin)
+    monkeypatch.setattr(control, "install_drop_in", install)
+    monkeypatch.setattr(control, "_read_starting_roster", check)
+    with pytest.raises(ValueError) as caught:
+        control._handoff_reader(new, old, ["simulation"], fetch, fail_ui,
+                                lambda status, **fields: got.append((status, fields)))
+    assert caught.value is problem
+    assert reads == [(new, 11), (new, 11), (old, 12), (old, 12)]
+    assert phases == [(new, 11), (old, 12)]
+    assert got == [("admission_failed_prior_reader_restored",
+                    {"reason": "ValueError", "service_restore_verified": True})]
+
+
+@pytest.mark.parametrize("change", ["pin", "owner", "error", "before_second", "after_response"])
+def test_startup_loss_once_forbids_rollback_even_after_an_identical_resample(monkeypatch, change):
+    from scripts import activate_tw_dashboard_reader_overlay as control
+
+    old, new = Path("/before"), Path("/after")
+    installed, restarted, history, requests = [], [], [], []
+    observation = "normal"
+
+    def active():
+        nonlocal observation
+        if observation in {"owner", "before_second", "after_response"}:
+            observation = "normal"
+            return ("different", 48, 71)
+        return ("new", 20, 30) if restarted else ("old", 10, 11)
+
+    def configured(*a, **kw):
+        nonlocal observation
+        if observation in {"pin", "error"}:
+            failure = observation == "error"
+            observation = "normal"
+            if failure:
+                raise OSError("private configuration path")
+            return Path("/brief-change")
+        return installed[-1] if installed else old
+
+    def restart(release, previous):
+        nonlocal observation
+        restarted.append(release)
+        if change in {"pin", "owner", "error"}:
+            observation = change
+        return active() if change != "owner" else ("new", 20, 30)
+
+    def scope(*, before_fetch=None):
+        def request():
+            nonlocal observation
+            requests.append(True)
+            observation = change
+            if change == "before_second":
+                raise ConnectionRefusedError()
+            return dict(simulation_only=True, production_order_possible=False,
+                        modes=[{"market": str(i)} for i in range(8)])
+        return control.read_paper_roster(request, retry_wait=lambda _: None, before_fetch=before_fetch)
+
+    monkeypatch.setattr(control, "_reader_identity", active)
+    monkeypatch.setattr(control, "_check_reader", lambda *args: None)
+    monkeypatch.setattr(control, "configured_release", configured)
+    monkeypatch.setattr(control, "install_drop_in", lambda path, *a, **kw: installed.append(path))
+    monkeypatch.setattr(control, "_restart_reader", restart)
+    with pytest.raises((RuntimeError, OSError)) as caught:
+        control._handoff_reader(new, old, [str(i) for i in range(8)], scope,
+                                lambda *args: pytest.fail("lost ownership"),
+                                lambda status, **fields: history.append((status, fields)))
+    assert type(caught.value) is (OSError if change == "error" else RuntimeError)
+    assert len(requests) == int(change in {"before_second", "after_response"})
+    assert installed == restarted == [new]
+    assert observation == "normal" and configured() == new and active() == ("new", 20, 30)
+    assert history[0][0] == "admission_failed_prior_reader_unverified"
+    assert history[0][1]["service_restore_verified"] is False
+    assert "private configuration path" not in str(history)
+
+
+def test_startup_deadline_checked_inside_original_roster_retry(monkeypatch):
+    from scripts import activate_tw_dashboard_reader_overlay as control
+
+    trial = Path("/pin")
+    current = ("current", 20, 30)
+    monkeypatch.setattr(control, "_reader_identity", lambda: current)
+    monkeypatch.setattr(control, "configured_release", lambda *a, **kw: trial)
+    attempts = []
+    now = 0.
+
+    def scope(*, before_fetch):
+        def request():
+            nonlocal now
+            attempts.append(now)
+            now += 15
+            raise ConnectionRefusedError()
+        return control.read_paper_roster(request, retry_wait=lambda _: None, before_fetch=before_fetch)
+
+    with pytest.raises(TimeoutError, match="startup window"):
+        control._read_starting_roster(trial, current, scope, clock=lambda: now)
+    assert attempts == [0.]

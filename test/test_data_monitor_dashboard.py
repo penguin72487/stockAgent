@@ -2838,7 +2838,10 @@ def test_registered_refresh_reuses_downloaders_and_preserves_tw_snapshot_owner()
     assert "RUN_YAHOO=0" in runner
     assert "RUN_CEX_PERP=1" in runner
     assert "CRYPTO_TAIL_ONLY=1" in runner
-    daily_scope = runner.split("  daily)", 1)[1].split("    ;;", 1)[0]
+    daily_scope = runner.split("  daily|daily-deferred)", 1)[1].split("    ;;", 1)[0]
+    assert '--retry-delay-of "$daily_run_id"' in daily_scope
+    assert 'sleep "$retry_delay"' in daily_scope
+    assert 'resume_args=(--deferred-of "$2")' in daily_scope
     intraday_scope = runner.split("  intraday)", 1)[1].split("    ;;", 1)[0]
     backfill_scope = runner.split("  backfill)", 1)[1].split("    ;;", 1)[0]
     assert "CRYPTO_HISTORICAL_FEATURES=0" in daily_scope

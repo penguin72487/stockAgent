@@ -19,7 +19,7 @@
     waiting_full_history: "等待兩個完整期間對照完成後，依序執行下列實驗。",
     waiting_full_history_recovery: "完整期間對照有待恢復，後續實驗仍在等候。",
     upstream_verified: "完整期間對照已驗收，正在準備第 14 折。",
-    trainer_running: "正在執行第 14 折排程。",
+    trainer_running: "正在執行訓練排程。",
     case_finished: "已記錄上一組結果，正在處理後續排程。",
     completed: "所有排程實驗已完成。",
     case_failures: "排程已結束，表內標記失敗的組別。",
@@ -70,6 +70,9 @@
     ["opportunity_books", "盤中與隔夜自由多空 · 第 14 折與 60 日前瞻驗證"],
     ["consensus_collateral", "跨年一致加碼與持倉路徑保證金 · 第 14 折"],
     ["asymmetric_payoff", "大台漲跌分開評估 · 第 14 折與 60 日前瞻驗證"],
+    ["adaptive", "自適應資訊表示 · 期貨第 14 折與現股當沖第 10 折"],
+    ["decision_rate", "交易價值與資訊成本 · 期貨第 14 折與現股當沖第 10 折"],
+    ["decision_envelope", "完整歷史、表示寬度與訓練速度 · 期貨第 14 折與現股當沖第 10 折"],
   ];
   const workUnits = {window: "樣本", batch: "批", session: "交易時段", day: "日", row: "筆", epoch: "回合"};
   const markets = {
@@ -114,7 +117,7 @@
   };
   const rowHref = row => row.forward_validation
     ? `experiment/?${new URLSearchParams({case: row.case_key})}`
-    : experimentHref(row.run || row.case_key.replace("/", "-"), row.run ? 14 : null);
+    : experimentHref(row.run || row.detail_run || row.case_key.replace("/", "-"), row.run ? 14 : null);
 
   let live = null;
   let liveRequestFailed = false;
@@ -168,7 +171,7 @@
     const nodeState = (node) => liveRequestFailed ? "stale" : node.state;
     const jobs = nodes.flatMap(node => node.jobs.map(job => {
       const scheduled = node.node===view?.remote_node && job.detail ?
-        view.queue.find(row=>row.case_key.replace("/","-")===job.detail) : null;
+        view.queue.find(row=>(row.detail_run || row.case_key.replace("/","-"))===job.detail) : null;
       return {node:node.node,state:nodeState(node),job,scheduled};
     }));
     const known = jobs.filter(({job, state}) => state === "fresh" && !["complete", "failed"].includes(job.state)).length;
@@ -303,11 +306,12 @@
     }
     if (view?.queue_order_verified) {
       const count = state => registered.filter(row => row.state === state).length;
-      setText("queue-counts", `共 ${number(registered.length)} 組 · 執行中 ${count("running")} · 待執行 ${count("queued")} · 已完成 ${count("complete")} · 失敗 ${count("failed")}`);
+      const paused = count("paused");
+      setText("queue-counts", `共 ${number(registered.length)} 組 · 執行中 ${count("running")} · 待執行 ${count("queued")}${paused ? ` · 暫停 ${paused}` : ""} · 已完成 ${count("complete")} · 失敗 ${count("failed")}`);
     } else setText("queue-counts", "");
     const queueStage = view?.queue_stage;
     const speed = view?.issuer_path_speed;
-    const activeFit = rows.find((row) => row.full_test_pending && row.state === "running");
+    const activeFit = rows.find((row) => (row.full_test_pending || ["adaptive", "decision_rate", "decision_envelope"].includes(row.study)) && row.state === "running");
     if (activeFit) {
       setText("queue-stage", `第 ${number(activeFit.position)} 組 · ${activeFit.clock} ${activeFit.name} · ${progressText(activeFit)}`);
     } else if (speed && !speed.selected) {
