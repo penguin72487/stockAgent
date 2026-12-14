@@ -143,6 +143,11 @@ def test_stitched_futures_replays_carried_account_and_holiday_event(tmp_path, mo
     assert expected.futures_account_ledger.account_only_mask.tolist() == [False, True, False]
     assert expected.futures_account_ledger.opening_quantities[1, 0] != 0
     results = [SimpleNamespace(fold_id=1), SimpleNamespace(fold_id=2)]
+    # The fixture's packet() uses Entmax with account feedback. The base
+    # YAML uses Projection L1, which must reject that packet on replay.
+    with pytest.raises(ValueError, match="complete policy packet"):
+        trainer._replay_taiwan_stitched_deployment(tmp_path, results, panel=panel, config=config)
+    config.training.financial_transformer.portfolio_output_mode = "score_entmax_log_cash"
     uncached = trainer._replay_taiwan_stitched_deployment(tmp_path, results, panel=panel, config=config)
     immutable_release = tmp_path / "test_release.json"
     immutable_release.write_text("{}")

@@ -73,12 +73,31 @@ sys.stdout.buffer.write(gzip.compress(payload.encode(), compresslevel=3))
 
 
 def _known_records(root, previous):
-    return {
-        run: {str(row["fold"]): row["revision"] for row in entry["folds"]
-              if row["reusable"] and row.get("local_identity") and row["local_identity"] == list(
-                  detail._file_token(detail.record_file(root, run, row["fold"])) or ())}
-        for run, entry in previous.get("runs", {}).items()
-    }
+    # A missing report dependency can leave hundreds of completed folds with
+    # only raw metrics. Rotate unchanged incomplete comparisons by last write
+    # time so their recovery cannot time out the live queue. A changed local
+    # file or a changed remote revision always triggers a fresh read.
+    known = {}
+    pending = []
+    for run, entry in previous.get("runs", {}).items():
+        known[run] = {}
+        for row in entry["folds"]:
+            fold = row["fold"]
+            token = detail._file_token(detail.record_file(root, run, fold))
+            if not token or row.get("local_identity") != list(token):
+                continue
+            if row["reusable"]:
+                known[run][str(fold)] = row["revision"]
+            elif row["summary"].get("state") == "complete":
+                pending.append((token[3], run, fold, row["revision"], entry.get("started_at") or ""))
+    # The daily-position projection has a separate four-fold budget. For
+    # whole comparisons, always include the newest completed publication.
+    if len(pending) > 6:
+        newest = max(pending, key=lambda item: (item[4], item[2], item[0]))
+        pending.remove(newest)
+        for _, run, fold, revision, _ in sorted(pending)[5:]:
+            known[run][str(fold)] = revision
+    return known
 
 
 def _known_days(root, previous):

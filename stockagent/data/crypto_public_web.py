@@ -17,6 +17,7 @@ from typing import Callable
 import numpy as np
 import polars as pl
 from stockagent.data.polars_io import read_parquet as read_source_parquet, scan_parquet as scan_source_parquet
+from stockagent.data.decision_index import DecisionIndex
 from stockagent.data.working_parquet import source_is_file
 from stockagent.data.partitioned_parquet import discover_sources
 
@@ -170,6 +171,21 @@ def _parse_utc(value: object) -> datetime | None:
 
 def _decision_cutoff(value: str) -> datetime:
     return datetime.combine(date.fromisoformat(value), time.min, tzinfo=timezone.utc)
+
+
+def _decision_prefix(dates: list[str]) -> list[datetime]:
+    """Plan the valid prefix and let the caller raise at the invalid decision.
+
+    Some adapters validate source files and the first decisions before
+    parsing later dates. Preserve that order even when a date is malformed.
+    """
+    cutoffs = []
+    for value in dates:
+        try:
+            cutoffs.append(_decision_cutoff(value))
+        except (TypeError, ValueError):
+            break
+    return cutoffs
 
 
 def _base_candidate(base: str) -> str:
@@ -437,7 +453,8 @@ def coinmetrics_vintage_rows(
     input_rows = 0
     first_available: datetime | None = None
     target_metrics = set(COINMETRICS_METRICS) | {"FlowInExUSD", "FlowOutExUSD"}
-    max_cutoff = max((_decision_cutoff(value) for value in dates), default=None)
+    cutoffs = [_decision_cutoff(value) for value in dates]
+    max_cutoff = max(cutoffs, default=None)
     if max_cutoff is None:
         return pl.DataFrame(), {"status": "empty_dates", "path": str(vintage_root)}
     for asset, symbols in by_asset.items():
@@ -450,42 +467,27 @@ def coinmetrics_vintage_rows(
             .select("date", "metric", "value", "available_at_utc")
             .collect()
         )
-        records: list[dict[str, object]] = []
-        for item in raw.to_dicts():
+        index = DecisionIndex(cutoffs)
+        for item in raw.iter_rows(named=True):
             available = _parse_utc(item["available_at_utc"])
             if available is None or available > max_cutoff:
                 continue
             event_date = date.fromisoformat(str(item["date"]))
-            records.append({**item, "available": available, "event_date": event_date})
+            input_rows += 1
             first_available = (
                 available
                 if first_available is None
                 else min(first_available, available)
             )
-        input_rows += len(records)
-        asset_first_available = min(
-            (item["available"] for item in records), default=None
-        )
-        for decision_text in dates:
-            cutoff = _decision_cutoff(decision_text)
-            if asset_first_available is None or cutoff < asset_first_available:
+            index.offer(
+                str(item["metric"]), available, (event_date, available),
+                {"value": item["value"], "event_date": event_date}, event_day=event_date,
+            )
+        latest_at = index.snapshots()
+        for decision_text, cutoff in zip(dates, cutoffs, strict=True):
+            latest = latest_at[cutoff]
+            if not latest:
                 continue
-            eligible = [
-                item
-                for item in records
-                if item["available"] <= cutoff and item["event_date"] < cutoff.date()
-            ]
-            if not eligible:
-                continue
-            latest: dict[str, dict[str, object]] = {}
-            for item in eligible:
-                metric = str(item["metric"])
-                incumbent = latest.get(metric)
-                if incumbent is None or (item["event_date"], item["available"]) > (
-                    incumbent["event_date"],
-                    incumbent["available"],
-                ):
-                    latest[metric] = item
             feature_values: dict[str, float | None] = {}
             ages: list[int] = []
             observed = 0
@@ -552,6 +554,79 @@ def _snapshot_files(root: Path, dataset: str) -> list[Path]:
     return sorted(discover_sources(root / "snapshots" / dataset, '**/*.parquet'))
 
 
+def _coingecko_assets(
+    frame: pl.DataFrame, bases: dict[str, str]
+) -> list[dict[str, object]]:
+    """Index a chosen snapshot once. Maintain original symbol and reduction order."""
+    if not bases:
+        return []
+    wanted = list(dict.fromkeys(bases.values()))
+    normalized = pl.col("symbol").str.to_lowercase()
+    # Reduce the native columns together before converting any row to Python.
+    # A single-symbol query need not build a hash set or scan rejected rows here.
+    if len(wanted) == 1:
+        candidates = frame.filter(normalized == wanted[0])
+    elif frame.schema.get("symbol") == pl.String:
+        candidates = frame.filter(normalized.is_in(wanted))
+    else:
+        # Keep the original typed expression (including its schema error) on
+        # non-string inputs. Do not coerce numeric identifiers to text.
+        candidates = pl.concat([frame.filter(normalized == base) for base in wanted])
+    if not candidates.height:
+        return []
+    valid = candidates.filter(
+        pl.col("market_cap").is_finite() & (pl.col("market_cap") > 0)
+    )
+    indices: dict[str, list[int]] = {}
+    for pos, base in enumerate(valid["symbol"].str.to_lowercase()):
+        indices.setdefault(base, []).append(pos)
+    by_base = {}
+    for base in wanted:
+        positions = indices.get(base)
+        if not positions:
+            continue
+        if len(positions) == 1:
+            selected = valid.row(positions[0], named=True)
+            share = 1.0
+        else:
+            # Keep the original Polars reduction and order for collisions.
+            matches = valid[positions].sort("market_cap", descending=True)
+            total_cap = float(matches["market_cap"].sum())
+            selected = matches.row(0, named=True)
+            share = float(selected["market_cap"]) / total_cap if total_cap > 0 else 0.0
+        if share < 0.90:
+            continue
+        cap = float(selected["market_cap"])
+        fdv = selected.get("fully_diluted_valuation")
+        volume = selected.get("total_volume")
+        by_base[base] = {
+            "crypto_public_coingecko_market_cap_log1p": float(np.log1p(cap)),
+            "crypto_public_coingecko_fdv_to_market_cap_log": float(
+                np.log(float(fdv) / cap)
+            )
+            if fdv is not None and float(fdv) > 0
+            else None,
+            "crypto_public_coingecko_volume_to_market_cap_log": float(
+                np.log(float(volume) / cap)
+            )
+            if volume is not None and float(volume) > 0
+            else None,
+            "crypto_public_coingecko_market_cap_rank_log1p": _safe_transform(
+                np.log1p, selected.get("market_cap_rank")
+            ),
+            "crypto_public_coingecko_circulating_supply_log1p": _safe_transform(
+                np.log1p, selected.get("circulating_supply")
+            ),
+            "crypto_public_coingecko_symbol_match_share": share,
+            "crypto_public_coingecko_asset_available": 1.0,
+        }
+    return [
+        {"symbol": symbol, **by_base[base]}
+        for symbol, base in bases.items()
+        if base in by_base
+    ]
+
+
 def coingecko_snapshot_rows(
     root: Path,
     dates: list[str],
@@ -562,25 +637,32 @@ def coingecko_snapshot_rows(
     market_rows = _empty_market_rows(dates, COINGECKO_MARKET_FEATURES)
     if not global_paths and not market_paths:
         return pl.from_dicts(market_rows), {"status": "missing", "path": str(root)}
-    globals_: list[dict[str, object]] = []
+    cutoffs = _decision_prefix([str(row["date"]) for row in market_rows])
+    globals_by_time = DecisionIndex(cutoffs)
+    markets_by_time = DecisionIndex(cutoffs)
+    earliest = None
     for path in global_paths:
-        for item in read_source_parquet(path).to_dicts():
+        for item in read_source_parquet(path).iter_rows(named=True):
             available = _parse_utc(item.get("available_at_utc"))
             if available is not None:
-                globals_.append({**item, "available": available})
-    snapshots: list[tuple[datetime, pl.DataFrame]] = []
+                earliest = available if earliest is None else min(earliest, available)
+                globals_by_time.offer("global", available, available, item)
     for path in market_paths:
         frame = read_source_parquet(path)
         available = _parse_utc(frame["available_at_utc"][0]) if frame.height else None
         if available is not None:
-            snapshots.append((available, frame))
+            earliest = available if earliest is None else min(earliest, available)
+            markets_by_time.offer("market", available, available, (available, frame))
+    global_at = globals_by_time.snapshots()
+    market_at = markets_by_time.snapshots()
+    bases = {symbol: _base_candidate(base).lower() for symbol, base in symbol_bases.items()}
+    assets_at = {}
     output: list[dict[str, object]] = []
     match_shares: list[float] = []
-    for row in market_rows:
-        cutoff = _decision_cutoff(str(row["date"]))
-        eligible_global = [item for item in globals_ if item["available"] <= cutoff]
-        if eligible_global:
-            selected = max(eligible_global, key=lambda item: item["available"])
+    for index, row in enumerate(market_rows):
+        cutoff = cutoffs[index] if index < len(cutoffs) else _decision_cutoff(str(row["date"]))
+        selected = global_at[cutoff].get("global")
+        if selected is not None:
             row.update(
                 {
                     "crypto_public_coingecko_total_market_cap_log1p": _safe_transform(
@@ -611,58 +693,15 @@ def coingecko_snapshot_rows(
                 }
             )
         output.append(row)
-        eligible_market = [item for item in snapshots if item[0] <= cutoff]
-        if not eligible_market:
+        current = market_at[cutoff].get("market")
+        if current is None:
             continue
-        _, frame = max(eligible_market, key=lambda item: item[0])
-        for symbol, raw_base in symbol_bases.items():
-            base = _base_candidate(raw_base).lower()
-            matches = frame.filter(pl.col("symbol").str.to_lowercase() == base)
-            if not matches.height:
-                continue
-            matches = matches.filter(
-                pl.col("market_cap").is_finite() & (pl.col("market_cap") > 0)
-            ).sort("market_cap", descending=True)
-            if not matches.height:
-                continue
-            total_cap = float(matches["market_cap"].sum())
-            selected = matches.row(0, named=True)
-            share = float(selected["market_cap"]) / total_cap if total_cap > 0 else 0.0
-            if share < 0.90:
-                continue
-            cap = float(selected["market_cap"])
-            fdv = selected.get("fully_diluted_valuation")
-            volume = selected.get("total_volume")
-            match_shares.append(share)
-            output.append(
-                {
-                    "date": row["date"],
-                    "symbol": symbol,
-                    "crypto_public_coingecko_market_cap_log1p": float(np.log1p(cap)),
-                    "crypto_public_coingecko_fdv_to_market_cap_log": float(
-                        np.log(float(fdv) / cap)
-                    )
-                    if fdv is not None and float(fdv) > 0
-                    else None,
-                    "crypto_public_coingecko_volume_to_market_cap_log": float(
-                        np.log(float(volume) / cap)
-                    )
-                    if volume is not None and float(volume) > 0
-                    else None,
-                    "crypto_public_coingecko_market_cap_rank_log1p": _safe_transform(
-                        np.log1p, selected.get("market_cap_rank")
-                    ),
-                    "crypto_public_coingecko_circulating_supply_log1p": _safe_transform(
-                        np.log1p, selected.get("circulating_supply")
-                    ),
-                    "crypto_public_coingecko_symbol_match_share": share,
-                    "crypto_public_coingecko_asset_available": 1.0,
-                }
-            )
-    earliest = min(
-        [item["available"] for item in globals_] + [item[0] for item in snapshots],
-        default=None,
-    )
+        available, frame = current
+        if available not in assets_at:
+            assets = _coingecko_assets(frame, bases)
+            assets_at[available] = assets
+            match_shares.extend(item["crypto_public_coingecko_symbol_match_share"] for item in assets)
+        output.extend({"date": row["date"], **item} for item in assets_at[available])
     return pl.from_dicts(output, infer_schema_length=None), {
         "status": "included_prospective_snapshots",
         "path": str(root),
@@ -675,6 +714,49 @@ def coingecko_snapshot_rows(
         else None,
         "historical_snapshot_backprojection": False,
     }
+
+
+def _issuer_by_asset(frame: pl.DataFrame):
+    by_asset = {}
+    for item in frame.iter_rows(named=True):
+        available = _parse_utc(item["available_at_utc"])
+        if available is not None:
+            base = str(item.get("asset") or "").upper()
+            by_asset.setdefault(base, []).append((available, item))
+    return by_asset
+
+
+def _issuer_holdings(rows, base, cutoffs, last):
+    """A release replaces its issuer's entire set, even if no ticker matches."""
+    releases = {}
+    first = None
+    for position, (available, item) in enumerate(rows):
+        if last is None or available > last:
+            continue
+        first = available if first is None else min(first, available)
+        key = (str(item["source_id"]), available)
+        group = releases.setdefault(key, [])
+        if str(item.get("holding_ticker") or "").upper() == base:
+            group.append((position, item))
+
+    changes = DecisionIndex(cutoffs)
+    for (issuer, available), group in releases.items():
+        changes.offer(issuer, available, available, group)
+
+    totals = {}
+    prior = None
+    for cutoff, view in changes.snapshots().items():
+        if not view:
+            continue
+        if view is not prior:
+            # Preserve the original file's floating-point summation order
+            # across issuers. Do not sum by issuer and re-associate.
+            chosen = sorted(pair for group in view.values() for pair in group)
+            market_value = sum(float(item.get("market_value_usd") or 0.0) for _, item in chosen)
+            units = sum(float(item.get("quantity") or 0.0) for _, item in chosen)
+            prior = view
+        totals[cutoff] = market_value, units
+    return first, totals
 
 
 def etf_issuer_snapshot_rows(
@@ -692,76 +774,36 @@ def etf_issuer_snapshot_rows(
     reserves = (
         read_source_parquet(reserves_path) if source_is_file(reserves_path) else pl.DataFrame()
     )
-    holding_records: list[dict[str, object]] = []
-    for item in holdings.to_dicts() if holdings.height else []:
-        available = _parse_utc(item["available_at_utc"])
-        if available is not None:
-            holding_records.append({**item, "available": available})
-    reserve_records: list[dict[str, object]] = []
-    for item in reserves.to_dicts() if reserves.height else []:
-        available = _parse_utc(item["available_at_utc"])
-        if available is not None:
-            reserve_records.append({**item, "available": available})
-    source_assets = {
-        str(item.get("asset") or "").upper()
-        for item in [*holding_records, *reserve_records]
-    }
+    holding_records = _issuer_by_asset(holdings)
+    reserve_records = _issuer_by_asset(reserves)
+    source_assets = holding_records.keys() | reserve_records.keys()
     by_asset_symbols: dict[str, list[str]] = {}
     for symbol, raw_base in symbol_bases.items():
         base = _base_candidate(raw_base)
         if base in source_assets:
             by_asset_symbols.setdefault(base, []).append(symbol)
-    holdings_by_asset = {
-        asset: [
-            item
-            for item in holding_records
-            if str(item.get("asset") or "").upper() == asset
-        ]
-        for asset in by_asset_symbols
-    }
-    reserves_by_asset = {
-        asset: [
-            item
-            for item in reserve_records
-            if str(item.get("asset") or "").upper() == asset
-        ]
-        for asset in by_asset_symbols
-    }
-    global_first_available = min(
-        (item["available"] for item in [*holding_records, *reserve_records]),
-        default=None,
-    )
+    cutoffs = _decision_prefix(dates)
+    last = max(cutoffs, default=None)
+    totals = {}
+    reserve_changes = DecisionIndex(cutoffs)
+    first_available = None
+    for base in by_asset_symbols:
+        first, totals[base] = _issuer_holdings(
+            holding_records.get(base, ()), base, cutoffs, last
+        )
+        if first is not None:
+            first_available = first if first_available is None else min(first_available, first)
+        for available, item in reserve_records.get(base, ()):
+            reserve_changes.offer(base, available, available, (available, item))
+    reserves_at = reserve_changes.snapshots()
     output: list[dict[str, object]] = []
-    first_available: datetime | None = None
-    for decision_text in dates:
-        cutoff = _decision_cutoff(decision_text)
-        if global_first_available is None or cutoff < global_first_available:
-            continue
+    for pos, decision_text in enumerate(dates):
+        cutoff = cutoffs[pos] if pos < len(cutoffs) else _decision_cutoff(decision_text)
         for base, symbols in by_asset_symbols.items():
             values: dict[str, object] = {"date": decision_text}
             any_value = False
-            eligible_holdings = [
-                item for item in holdings_by_asset[base] if item["available"] <= cutoff
-            ]
-            if eligible_holdings:
-                latest_time_by_source: dict[str, datetime] = {}
-                for item in eligible_holdings:
-                    key = str(item["source_id"])
-                    latest_time_by_source[key] = max(
-                        item["available"],
-                        latest_time_by_source.get(key, item["available"]),
-                    )
-                asset_rows = [
-                    item
-                    for item in eligible_holdings
-                    if item["available"]
-                    == latest_time_by_source[str(item["source_id"])]
-                    if str(item.get("holding_ticker") or "").upper() == base
-                ]
-                market_value = sum(
-                    float(item.get("market_value_usd") or 0.0) for item in asset_rows
-                )
-                units = sum(float(item.get("quantity") or 0.0) for item in asset_rows)
+            if cutoff in totals[base]:
+                market_value, units = totals[base][cutoff]
                 values["crypto_public_etf_holdings_value_usd_log1p"] = (
                     float(np.log1p(market_value)) if market_value > 0 else None
                 )
@@ -769,25 +811,14 @@ def etf_issuer_snapshot_rows(
                     float(np.log1p(units)) if units > 0 else None
                 )
                 any_value = market_value > 0 or units > 0
-                for item in eligible_holdings:
-                    available = item["available"]
-                    first_available = (
-                        available
-                        if first_available is None
-                        else min(first_available, available)
-                    )
-            eligible_reserves = [
-                item for item in reserves_by_asset[base] if item["available"] <= cutoff
-            ]
-            if eligible_reserves:
-                selected = max(eligible_reserves, key=lambda item: item["available"])
+            if base in reserves_at[cutoff]:
+                available, selected = reserves_at[cutoff][base]
                 nav = float(selected.get("nav_asset_units") or 0.0)
                 reserve = float(selected.get("reserve_asset_units") or 0.0)
                 values["crypto_public_etf_reserve_coverage_log"] = (
                     float(np.log(reserve / nav)) if nav > 0 and reserve > 0 else None
                 )
                 any_value = True
-                available = selected["available"]
                 first_available = (
                     available
                     if first_available is None

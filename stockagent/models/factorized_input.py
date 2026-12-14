@@ -163,6 +163,8 @@ def forward_factorized_live_window(model, window, mask, *, return_aux=None,
                                    symbol_indices=None, portfolio_context=None,
                                    materialize_candle_aux=True, prepared_full_shape_prefix=False):
     """Lossless bounded transport, full-shape original math, private workspace."""
+    if hasattr(model, "decision_rate"):
+        raise ValueError("decision-rate research requires a complete factorized slab")
     if model.training or not torch.is_inference_mode_enabled():
         raise RuntimeError("factorized live windows require eval and inference mode")
     if (model._input_basis_enabled() or model._raw_temporal_basis_enabled()
@@ -407,7 +409,18 @@ def _forward_factorized_slab_uncached(model,slab,mask,*,temperature=None,return_
     if sparse_projection:
         from stockagent.models.factorized_sparse_projection import project_factorized_sparse_rows
         slab._retain_gpu_packets=False
+        codec = getattr(model, "decision_rate", None)
+        if getattr(codec, "uses_prefix", False):
+            if mask.shape != (len(slab.rows) - model.lookback + 1, slab.size(1)):
+                raise ValueError("unaligned causal envelope decision dates")
+            embeddings = codec.encode_slab(model, slab).masked_fill(~safe_mask.unsqueeze(-1), 0.)
+            if _return_embeddings:
+                return embeddings
+            return _factorized_head_output(model, embeddings, mask, temperature=temperature,
+                return_aux=return_aux, portfolio_context=portfolio_context)
         sparse_embeddings=project_factorized_sparse_rows(model,slab)
+        if hasattr(model, "decision_rate"):
+            sparse_embeddings = model.decision_rate(sparse_embeddings)
     if encoder is not None and not raw_basis:
         raise ValueError("wide streaming currently admits the selected raw-feature basis ABI only")
     if raw_basis and not encoder.fuse_projection:
@@ -427,6 +440,8 @@ def _forward_factorized_slab_uncached(model,slab,mask,*,temperature=None,return_
             projected=(raw if sparse_projection else
                 model.candle_encoder.forward_compact_columns(raw,columns))
             h=projected.unfold(0,model.lookback,1).permute(0,3,1,2).contiguous()
+            if hasattr(model, "decision_rate"):
+                memory_source = h
             h=model._add_window_positions(h,int(raw.size(1)),stock_ids)
             basis=None
         else:
@@ -434,6 +449,9 @@ def _forward_factorized_slab_uncached(model,slab,mask,*,temperature=None,return_
             basis=model._raw_temporal_basis_windows_from_panel_slab(raw)
         temporal=model._apply_temporal_blocks(h,keep_all_steps=False)
         pooled=model._pool_temporal(temporal,stock_mask)
+        if hasattr(model, "decision_rate"):
+            pooled = model.decision_rate.memory(memory_source, pooled)
+            pooled = pooled.masked_fill(~stock_mask.unsqueeze(-1), 0.)
         if raw_basis:
             pooled=encoder._fused_projection(basis,pooled,effective_kernel=kernel,
                 lag_batched=encoder.fp32_contraction)

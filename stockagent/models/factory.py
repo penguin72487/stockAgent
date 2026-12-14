@@ -212,6 +212,18 @@ def build_model(
     model_name = _normalized_model_name(config.training.model_name)
     financial=getattr(config.training,"financial_transformer",None)
     margin_path = getattr(financial,"futures_margin_price_manifest_path",None)
+    adaptive_path = getattr(financial, "adaptive_market_manifest_path", None)
+    if adaptive_path:
+        from stockagent.data.adaptive_market import ADDRESS, GAP
+        from stockagent.models.adaptive_market import AdaptiveMarketPolicy
+        futures = config.trading.execution_mode == "tw_stock_context_futures_portfolio"
+        required = [ADDRESS + "_hi", ADDRESS + "_lo"]
+        if not futures and config.data.day_trade_open_feature:
+            required.append(GAP)
+        if list(feature_names or []) != required or num_features != len(required):
+            raise ValueError("adaptive policy requires unmodified source addresses")
+        return AdaptiveMarketPolicy(adaptive_path, financial.adaptive_market_manifest_sha256,
+                                    num_symbols, financial.d_model, futures=futures)
     if model_name in {"financial_transformer","financial_transformer_model"} and (margin_path or getattr(financial,"futures_one_lot_manifest_path",None)):
         from stockagent.data.futures_one_lot_value import CALENDAR_FEATURE
         from stockagent.models.futures_one_lot_value import FuturesOneLotValuePolicy
@@ -794,6 +806,9 @@ def build_model(
         )
         from stockagent.models.kernel_backends import configure_model_kernels
         configure_model_kernels(model, fin_cfg)
+        if getattr(fin_cfg, "decision_rate_mode", "off") != "off":
+            from stockagent.models.decision_rate import install
+            install(model, fin_cfg.decision_rate_mode)
         return model
 
     if model_name in _GRADIENT_BOOSTED_PORTFOLIO_TRANSFORMER_NAMES:

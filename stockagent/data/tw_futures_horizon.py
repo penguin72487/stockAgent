@@ -37,7 +37,8 @@ def load_values(path, digest, slot_count):
 
 
 def verify_attached_horizon(panel, config, *, snapshot_sha=None):
-    f = config.training.financial_transformer
+    # The calendar-only loader also serves account audits without a policy.
+    f = getattr(getattr(config, "training", None), "financial_transformer", None)
     if getattr(f, "futures_horizon_manifest_path", None) is None:
         return
     manifest = read_manifest(f.futures_horizon_manifest_path, f.futures_horizon_manifest_sha256)

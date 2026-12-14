@@ -16,6 +16,119 @@ from stockagent.live import training_result_mirror
 STAMP = "2026-11-24T02:00:00+00:00"
 
 
+def test_decision_rate_is_after_adaptive_without_losing_previous_cash(tmp_path, monkeypatch):
+    req = tmp_path / monitor.RATE_PRIORITY
+    req.parent.mkdir(parents=True)
+    req.write_bytes(b'{"job":"decision"}')
+    digest = hashlib.sha256(req.read_bytes()).hexdigest()
+    monkeypatch.setattr(monitor, "RATE_DIGEST", digest)
+    order = [["a", "b"]] * 164 + [[monitor.ADAPTIVE_ORDER[-1], "adaptive"]]
+    queue = {"jobs": {"cash0900/adaptive": {"state": "complete"}}}
+    path = tmp_path / monitor.RATE_STUDY / "queue-progress.json"
+    path.parent.mkdir(parents=True)
+    cases = monitor.RATE_ORDER
+    q = dict(request_sha256=digest, case_order=cases, current=cases[0], state="trainer_running",
+             jobs={k: dict(state="trainer_running" if n == 166 else "queued", position=n,
+                           fold=10 if k.startswith("cash") else 14) for n,k in enumerate(cases, 166)})
+    path.write_text(json.dumps(q))
+    live, sequence = monitor._decision_rate_queue(tmp_path, queue, order)
+    assert sequence[:165] == order and len(sequence) == 177
+    assert live["current"] == cases[0] and live["jobs"]["cash0900/adaptive"]["state"] == "complete"
+    for k in cases:
+        root = monitor.scheduled_artifact_root(k, "decision_rate", live)
+        run = monitor.live_key_for_path(root.relative_to("artifacts"))
+        assert detail.experiment_folds(run) == ((10,) if k in monitor.RATE_CASH else (14,))
+    q["jobs"][cases[1]]["state"] = "trainer_running"
+    path.write_text(json.dumps(q))
+    assert monitor._decision_rate_queue(tmp_path, queue, order) == (queue, order)
+
+
+def test_envelope_is_bound_to_completed_predecessor_when_started(tmp_path,monkeypatch):
+    req=tmp_path/monitor.ENVELOPE_PRIORITY
+    req.parent.mkdir(parents=True)
+    req.write_bytes(b'{"study":"test"}')
+    digest=hashlib.sha256(req.read_bytes()).hexdigest()
+    monkeypatch.setattr(monitor,"ENVELOPE_DIGEST",digest)
+    path=tmp_path/monitor.ENVELOPE_STUDY/"queue-progress.json"
+    path.parent.mkdir(parents=True)
+    order=[["prior","other"]]*165+[[k,"decision_rate"] for k in monitor.RATE_ORDER]
+    queue=dict(jobs={k:{"state":"complete"} for k in monitor.RATE_ORDER})
+    cases=monitor.ENVELOPE_ORDER
+    q=dict(request_sha256=digest,case_order=cases,current=None,state="queued",
+           jobs={k:dict(position=i,state="queued",fold=10 if k in monitor.RATE_CASH else 14)
+                 for i,k in enumerate(cases,178)})
+    path.write_text(json.dumps(q))
+    queue["jobs"][monitor.RATE_ORDER[-1]]["state"]="running"
+    view,jobs=monitor._decision_rate_queue(tmp_path,queue,order,envelope=True)
+    assert len(jobs)==191 and jobs[:177]==order
+    for k in cases:
+        root=monitor.scheduled_artifact_root(k,"decision_envelope",view)
+        run=monitor.live_key_for_path(root.relative_to("artifacts"))
+        assert detail.experiment_folds(run)==((10,) if k.startswith("cash0900/") else (14,))
+    q.update(current=cases[0],state="trainer_running")
+    q["jobs"][cases[0]]["state"]="trainer_running"
+    path.write_text(json.dumps(q))
+    assert monitor._decision_rate_queue(tmp_path,queue,order,envelope=True)==(queue,order)
+    queue["jobs"][monitor.RATE_ORDER[-1]]["state"]="complete"
+    view,jobs=monitor._decision_rate_queue(tmp_path,queue,order,envelope=True)
+    assert view["current"]==cases[0] and view["effective_planned_cases"]==191
+
+
+def test_adaptive_priority_preserves_numbers_and_cash_terminal_fold(tmp_path, monkeypatch):
+    req = tmp_path / monitor.ADAPTIVE_PRIORITY
+    req.parent.mkdir(parents=True)
+    req.write_bytes(b'{"job":"test"}')
+    digest = hashlib.sha256(req.read_bytes()).hexdigest()
+    monkeypatch.setattr(monitor, "ADAPTIVE_DIGEST", digest)
+    order = [["a", "b"]] * 161 + [[monitor.ASYMMETRIC_ORDER[-1], "asymmetric_payoff"]]
+    old = "0900/calendar_append_log_growth"
+    queue = {"current": old, "jobs": {old: {"state": "running", "closed_fit": True}}}
+    previous = tmp_path / monitor.scheduled_artifact_root(old, "walk_forward_append", queue)
+    previous.mkdir(parents=True)
+    (previous / "progress.json").write_text(json.dumps(
+        dict(state="failed", failure=dict(message="143"), fold=dict(id=9))))
+    path = tmp_path / monitor.ADAPTIVE_STUDY / "queue-progress.json"
+    path.parent.mkdir(parents=True)
+    cases = monitor.ADAPTIVE_ORDER
+    q = dict(request_sha256=digest, case_order=cases, current=cases[0], state="trainer_running",
+             jobs={k: dict(state="trainer_running" if i == 163 else "queued", position=i,
+                           fold=10 if i == 165 else 14) for i, k in enumerate(cases, 163)})
+    path.write_text(json.dumps(q))
+    new, sequence = monitor._adaptive_priority(tmp_path, queue, order)
+    assert sequence[:162] == order and sequence[162:] == [[k, "adaptive"] for k in cases]
+    assert new["current"] == cases[0] and new["jobs"][old]["state"] == "paused"
+    assert queue["jobs"][old]["state"] == "running"
+    for case in cases:
+        root = monitor.scheduled_artifact_root(case, "adaptive", new)
+        key = monitor.live_key_for_path(str(root.relative_to("artifacts")))
+        cash = case == "cash0900/adaptive"
+        assert key == ("0900-adaptive_cash" if cash else case.replace("/", "-"))
+        assert detail.LEGACY_RUN_KEY.fullmatch(key)
+        assert detail.experiment_folds(key) == ((10,) if cash else (14,))
+    q["jobs"][cases[-1]]["fold"] = 14
+    path.write_text(json.dumps(q))
+    assert monitor._adaptive_priority(tmp_path, queue, order) == (queue, order)
+
+
+def test_comparison_retry_bounds_only_unchanged_incomplete_folds(tmp_path):
+    run = "control-0845"
+    rows = []
+    for i in range(1, 11):
+        path = detail.record_file(tmp_path, run, i)
+        path.write_text(json.dumps({"revision": str(i)}))
+        os.utime(path, (i, i))
+        rows.append(dict(fold=i, revision=str(i), reusable=False, summary={"state": "complete"},
+                         local_identity=list(detail._file_token(path))))
+    previous = {"runs": {run: {"folds": rows}}}
+    assert collector._known_records(tmp_path, previous) == {run: {str(i): str(i) for i in range(6, 10)}}
+    # A damaged record cannot be retained just because its retry was deferred.
+    detail.record_file(tmp_path, run, 8).write_text("changed")
+    assert "8" not in collector._known_records(tmp_path, previous)[run]
+    for row in rows[:5]:
+        row["reusable"] = True
+    assert set(collector._known_records(tmp_path, previous)[run]) == set("12345")
+
+
 def test_asymmetric_jobs_follow_tail_and_reject_unbound_directional_stats(tmp_path):
     root = tmp_path / monitor.ASYMMETRIC_STUDY
     period = root / "research/2025"
@@ -483,6 +596,52 @@ def test_fold_curve_keeps_actual_validation_and_ignores_incomplete_append(tmp_pa
         '{"epoch":3,"schema_version":1,"train_loss":0.12,"val_mean":0.08}', encoding="utf-8",
     )
     assert detail._loss_curve(curve) == ([[1, 2], [0.2, 0.15], [0.1, None], [None, None]], [])
+
+
+def test_unpublished_dual_clock_does_not_block_cash_fold_collection(tmp_path):
+    pending = monitor.CLOCK_FORWARD_ORDER[0]
+    inputs = dict(order=[[pending, "clock_forward"], ["cash0900/adaptive", "adaptive"]],
+                  controls={}, runs={}, queue={"jobs": {}}, recovery={})
+    studies = detail.collect_experiments(tmp_path, inputs, {})
+    assert studies[pending.replace("/", "-")]["folds"] == []
+    assert studies[detail.ADAPTIVE_CASH_DETAIL]["folds"][0]["fold"] == 10
+
+
+def test_cash_uses_matched_tx_dates_without_stitched_capital_or_future_rows(monkeypatch, tmp_path):
+    from stockagent.backtest import report
+    from scripts.refresh_tw_futures_continuous_tx_reports import summarize
+
+    root = tmp_path / monitor.ADAPTIVE_STUDY / "cash0900/adaptive"
+    write_json(root / "run_manifest.json", {"selected_fold_ids": [10], "execution_mode": "tw_day_trade"})
+    path = root / "fold_10/test_backtest.npz"
+    path.parent.mkdir()
+    ledger = np.datetime64("2026-01-02") + np.arange(183)
+    decisions = np.delete(ledger, 10)
+    dates = decisions[:181]
+    returns = np.zeros(len(ledger))
+    returns[[10, 11, -1]] = [.01, .03, -.9]
+    marker = dict(fold_id=10, test_rows=181, test_date_start=str(dates[0]), test_date_end=str(dates[-1]))
+
+    def packet(nav):
+        np.savez(path, dates=dates, strategy_returns=np.zeros(181), turnovers=np.zeros(181),
+                 carry_initial_capital=10_000_000, carry_segment_initial_nav=np.array([nav]))
+        monkeypatch.setattr(detail, "ADAPTIVE_CASH_PACKET_SHA", hashlib.sha256(path.read_bytes()).hexdigest())
+
+    class Plan:
+        def independent(self, fold):
+            assert fold == 14
+            return dict(dates=ledger, decision_dates=decisions, benchmark_log_returns=returns)
+
+    tx = detail.ContinuousTxComparison(tmp_path)
+    tx.reporting = None, report, summarize, lambda _: Plan()
+    packet(10_000_000)
+    result = tx.compare(root, "0900", marker, (10,), include_days=True)
+    assert len(result["days"]) == 181
+    assert result["nav"][2][9] == 1
+    assert result["nav"][2][10] == result["nav"][2][-1] == pytest.approx(np.exp(.04))
+    packet(50_000_000)
+    with pytest.raises(ValueError, match="reset capital"):
+        tx.compare(root, "0900", marker, (10,))
 
 
 def test_continuous_tx_comparison_uses_matched_account_rows_and_first_year(monkeypatch, tmp_path):

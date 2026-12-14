@@ -214,6 +214,22 @@ def _project_temporal_basis_model_config(
     """Keep disabled model branches compatible with pre-feature checkpoints."""
 
     projected = dict(values)
+    if projected.get("decision_rate_mode", "off") == "off":
+        projected.pop("decision_rate_mode", None)
+    else:
+        from stockagent.models.decision_rate import ABI, PROFILES, SPAN
+        projected["decision_rate_contract"] = {
+            "abi": ABI, "profile": list(PROFILES[projected["decision_rate_mode"]]),
+        }
+        if projected["decision_rate_mode"] in SPAN:
+            from stockagent.models.causal_envelope import CONTRACT
+            projected["decision_rate_contract"].update(CONTRACT, horizon=SPAN[projected["decision_rate_mode"]])
+    if projected.get("adaptive_market_manifest_path") is None:
+        projected.pop("adaptive_market_manifest_path", None)
+        projected.pop("adaptive_market_manifest_sha256", None)
+    else:
+        from stockagent.data.adaptive_market import CONTRACT as ADAPTIVE_CONTRACT
+        projected["adaptive_information_contract"] = ADAPTIVE_CONTRACT
     if projected.get("futures_margin_price_manifest_path") is None:
         projected.pop("futures_margin_price_manifest_path",None)
         projected.pop("futures_margin_price_manifest_sha256",None)

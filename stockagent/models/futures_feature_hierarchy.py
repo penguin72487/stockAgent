@@ -19,12 +19,15 @@ def exclude_verified_hierarchy_buffers(module):
     from stockagent.models.futures_horizon_policy import FuturesSessionOpportunity
     from stockagent.models.futures_one_lot_value import FuturesOneLotValuePolicy
     from stockagent.models.futures_margin_price import FuturesMarginPricePolicy
+    from stockagent.models.adaptive_market import AdaptiveMarketPolicy
     sources = []
     names = set()
     for prefix, child in module.named_modules():
-        if isinstance(child, (FuturesFeatureHierarchy, PreferredIssuerRoute, FuturesSessionOpportunity, FuturesOneLotValuePolicy, FuturesMarginPricePolicy)):
+        if isinstance(child, (FuturesFeatureHierarchy, PreferredIssuerRoute, FuturesSessionOpportunity, FuturesOneLotValuePolicy, FuturesMarginPricePolicy, AdaptiveMarketPolicy)):
             members = dict(child.named_buffers(recurse=False))
             expected = set(ARRAYS) if isinstance(child, FuturesFeatureHierarchy) else {"preferred"}
+            if isinstance(child, AdaptiveMarketPolicy):
+                expected = {"values", "common"} | ({"slots"} if child.futures else set())
             if isinstance(child, FuturesSessionOpportunity):
                 expected = {"forecasts"}
             if isinstance(child, (FuturesOneLotValuePolicy,FuturesMarginPricePolicy)):

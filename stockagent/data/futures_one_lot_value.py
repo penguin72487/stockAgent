@@ -45,7 +45,10 @@ def load_source(path,digest):
 
 
 def verify_native_account(panel,config,snapshot_sha=None):
-    f=config.training.financial_transformer
+    f = getattr(getattr(config, "training", None), "financial_transformer", None)
+    if getattr(f, "adaptive_market_manifest_path", None):
+        from stockagent.data.adaptive_market import verify_snapshot
+        return verify_snapshot(panel, config, snapshot_sha)
     path=getattr(f,"futures_one_lot_manifest_path",None)
     margin_path=getattr(f,"futures_margin_price_manifest_path",None)
     if margin_path:

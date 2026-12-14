@@ -1016,7 +1016,10 @@ def _build_panel_rank_coordinated(build_panel, config, active_strategy: str, *, 
         # and attempts a guarded cache write. Only its disposable copy is optional.
         kwargs["allow_cache_write_deferred"] = True
     def attach_features(panel):
-        financial = getattr(config.training, "financial_transformer", None)
+        financial = getattr(getattr(config, "training", None), "financial_transformer", None)
+        if getattr(financial, "adaptive_market_manifest_path", None):
+            from stockagent.data.adaptive_market import attach_panel
+            return attach_panel(panel, config)
         if (getattr(financial,"futures_one_lot_manifest_path",None)
                 or getattr(financial,"futures_margin_price_manifest_path",None)):
             from stockagent.data.futures_one_lot_value import calendar_only_panel

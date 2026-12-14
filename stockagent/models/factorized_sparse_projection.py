@@ -194,7 +194,7 @@ def fixed_row_csr_projection(matrix, weight):
     return _FixedRowCSRProjection.apply(matrix, weight)
 
 
-def project_factorized_sparse_rows(model, slab):
+def project_factorized_sparse_rows(model, slab, *, before_activation=False):
     candle = model.candle_encoder
     store = model.__dict__.get("_factorized_sparse_row_store")
     if store is None:
@@ -228,7 +228,7 @@ def project_factorized_sparse_rows(model, slab):
                 projected = projected + projection.bias.float()
             outputs.append(projected)
         projected = torch.cat(outputs, dim=0).reshape(len(slab.rows), slab.size(1), -1)
-        result = candle._finish_embedding(candle._activate_projected(projected))
+        result = projected if before_activation else candle._finish_embedding(candle._activate_projected(projected))
     if (slab.device.type == "cuda" and store.misses != misses_before
             and store.host_hits == host_hits_before):
         # Cold construction and CSR backward use differently sized transient

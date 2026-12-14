@@ -175,7 +175,8 @@ def assess_progress(
         if archive is not None:
             # A prior head can be the original commit during the first target poll.
             same_baseline = baseline is not None and (
-                archive is baseline or (origin != active and digest(archive) == digest(baseline))
+                archive is baseline
+                or (origin != active and digest(archive) == digest(baseline))
             )
             expected = origin if same_baseline else active
             _check(

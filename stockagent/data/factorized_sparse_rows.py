@@ -194,8 +194,13 @@ class FactorizedSparseRowStore:
                           getattr(candle,"causal_feature_active_mask",None)))
 
     def validate(self, source, candle):
+        if candle.candle_query.device != self.device:
+            raise RuntimeError("sparse source/normalizer changed; create a new fold-owned cache")
+        self.validate_preprocessing(source, candle)
+
+    def validate_preprocessing(self, source, candle):
+        """Check immutable transformations for both compute and host-only history stores."""
         if (source.content_fingerprint["sha256"] != self.source_identity
-                or candle.candle_query.device != self.device
                 or float(candle.input_norm.eps) != self.eps
                 or bool(candle.causal_feature_rms_normalization) != self.normalize):
             raise RuntimeError("sparse source/normalizer changed; create a new fold-owned cache")

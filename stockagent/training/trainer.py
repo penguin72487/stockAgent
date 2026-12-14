@@ -20758,6 +20758,7 @@ def _wrap_distributed_data_parallel_model(
     financial = getattr(config.training, "financial_transformer", None)
     from stockagent.data.tw_futures_issuer_route import ROUTED_SCORE_MODES
     if (getattr(financial, "futures_hierarchy_mode", "off") != "off"
+            or getattr(financial, "adaptive_market_manifest_path", None) is not None
             or getattr(financial, "futures_horizon_manifest_path", None) is not None
             or getattr(financial, "futures_one_lot_manifest_path", None) is not None
             or getattr(financial, "futures_margin_price_manifest_path", None) is not None

@@ -1461,6 +1461,56 @@ def _load_minute_daily_feature_context(
     )
 
 
+def _minute_short_rule_frames(
+    path: Path, required: tuple[str, ...], symbols: pl.Series, dates: np.ndarray,
+):
+    """Prune only rule decoding. Never skip a source member's identity checks."""
+    from stockagent.data.partitioned_parquet import (
+        ParquetSource, is_partition_manifest, resolve_source,
+    )
+
+    first = dates[0].astype("datetime64[D]")
+    last = dates[-1].astype("datetime64[D]")
+    keep = pl.col("date").is_between(
+        pl.lit(first.astype(object)), pl.lit(last.astype(object)), closed="both",
+    ) & pl.col("symbol").is_in(symbols.implode())
+    if not is_partition_manifest(resolve_source(path)):
+        yield scan_source_parquet(path).select(required).filter(keep).collect()
+        return
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    # Keep the original logical name, including its working-reference fence.
+    snapshot = ParquetSource(path)
+    try:
+        if (snapshot.manifest is None or snapshot.manifest["period"] != "rows"
+                or not pa.types.is_date32(snapshot.schema.field("date").type)):
+            for batch in snapshot.iter_batches(columns=list(required), use_threads=False):
+                yield pl.from_arrow(batch).filter(keep)
+            return
+        for member, footer in zip(snapshot.members, snapshot.member_footers, strict=True):
+            with pq.ParquetFile(member, memory_map=True, metadata=footer) as parquet:
+                # The provider partitions by row count. A day can straddle
+                # multiple files. Check actual dates, even on unsorted input.
+                clock = parquet.read(columns=["date"], use_threads=False).column(0)
+                if len(clock) != footer.num_rows:
+                    raise ValueError("minute short-rule date row count mismatch")
+                day = clock.to_numpy()
+                if not np.any((day >= first) & (day <= last)):
+                    continue
+                rows = 0
+                for batch in parquet.iter_batches(
+                    batch_size=65536, columns=list(required), use_threads=False,
+                ):
+                    rows += batch.num_rows
+                    yield pl.from_arrow(batch).filter(keep)
+                if rows != footer.num_rows:
+                    raise ValueError("minute short-rule projection row count mismatch")
+    finally:
+        snapshot.verify()
+
+
 def _load_minute_short_rules(
     path: str | Path,
     *,
@@ -1487,88 +1537,56 @@ def _load_minute_short_rules(
         "_twpub_margin_short_evidence_next_session",
         "_twpub_short_capacity_shares_next_session",
     )
-    frame = (
-        scan_source_parquet(resolved)
-        .select(required)
-        .filter(
-            pl.col("date").is_between(
-                pl.lit(dates[0].astype("datetime64[D]").astype(object)),
-                pl.lit(dates[-1].astype("datetime64[D]").astype(object)),
-                closed="both",
-            )
-            & pl.col("symbol").is_in(pl.Series(symbols).implode())
-        )
-        .collect()
-    )
-    if frame.is_empty():
-        raise RuntimeError("tw_minute short-rule parquet has no overlapping rows")
+    from contextlib import closing
 
-    date_values = frame["date"].to_numpy().astype("datetime64[D]")
-    symbol_values = frame["symbol"].cast(pl.String).to_numpy()
-    symbol_array = np.asarray(symbols, dtype=object)
-    date_indices = np.searchsorted(dates, date_values)
-    symbol_indices = np.searchsorted(symbol_array, symbol_values)
-    aligned = (
-        (date_indices >= 0)
-        & (date_indices < dates.size)
-        & (symbol_indices >= 0)
-        & (symbol_indices < symbol_array.size)
-    )
-    aligned &= dates[np.clip(date_indices, 0, dates.size - 1)] == date_values
-    aligned &= (
-        symbol_array[np.clip(symbol_indices, 0, symbol_array.size - 1)] == symbol_values
-    )
-    date_indices = date_indices[aligned]
-    symbol_indices = symbol_indices[aligned]
-    flat = date_indices * symbol_array.size + symbol_indices
-    if np.unique(flat).size != flat.size:
-        raise RuntimeError(
-            "tw_minute short-rule parquet has duplicate date-symbol rows"
-        )
-
-    shape = (int(dates.size), int(symbol_array.size))
-    eligible = np.zeros(shape, dtype=np.bool_)
-    sell_first = np.zeros(shape, dtype=np.bool_)
-    evidence = np.zeros(shape, dtype=np.bool_)
+    if (not symbols or tuple(sorted(set(symbols))) != symbols or dates.ndim != 1
+            or not dates.size or np.isnat(dates).any() or np.any(dates[1:] <= dates[:-1])):
+        raise ValueError("minute short-rule axes must be nonempty, unique and sorted")
+    symbol_axis = pl.Series("symbol", symbols, dtype=pl.String)
+    shape = (int(dates.size), len(symbols))
+    seen = np.zeros(shape, dtype=np.bool_)
+    short_open = np.zeros(shape, dtype=np.bool_)
     source_capacity = np.zeros(shape, dtype=np.int64)
+    overlap = False
+    with closing(_minute_short_rule_frames(resolved, required, symbol_axis, dates)) as frames:
+        for frame in frames:
+            if frame.is_empty():
+                continue
+            overlap = True
+            date_values = frame["date"].to_numpy().astype("datetime64[D]")
+            date_indices = np.searchsorted(dates, date_values)
+            aligned = dates[np.minimum(date_indices, dates.size - 1)] == date_values
+            # Preserve strict conversion for every matching symbol in the
+            # date range, even when this batch falls between two sessions.
+            names = frame["symbol"].cast(pl.String)
+            indices = symbol_axis.search_sorted(names)
+            if indices.max() >= len(symbols) or not symbol_axis.gather(indices).equals(names):
+                raise RuntimeError("minute short-rule symbol alignment failed")
+            row = date_indices[aligned]
+            col = indices.to_numpy()[aligned]
+            flat = row * len(symbols) + col
+            if np.unique(flat).size != flat.size or seen[row, col].any():
+                raise RuntimeError("tw_minute short-rule parquet has duplicate date-symbol rows")
+            seen[row, col] = True
 
-    def numeric(name: str) -> np.ndarray:
-        return frame[name].cast(pl.Float64).fill_null(float("nan")).to_numpy()[aligned]
+            eligible, direction, evidence, shares = (
+                frame[name].cast(pl.Float64).fill_null(float("nan")).to_numpy()[aligned]
+                for name in required[2:]
+            )
+            short_open[row, col] = (
+                np.isfinite(eligible) & (eligible > 0) & np.isfinite(direction) & (direction > 0)
+            )
+            # float(int64.max) rounds up to 2**63, which cannot be cast to int64.
+            valid = (np.isfinite(evidence) & (evidence > 0) & np.isfinite(shares)
+                     & (shares > 0) & (shares == np.floor(shares)) & (shares < float(2**63)))
+            source_capacity[row[valid], col[valid]] = shares[valid].astype(np.int64, copy=False)
 
-    eligible_values = numeric("_twpub_day_trade_eligible")
-    direction_values = numeric("_twpub_day_trade_short_open")
-    evidence_values = numeric("_twpub_margin_short_evidence_next_session")
-    capacity_values = numeric("_twpub_short_capacity_shares_next_session")
-    eligible[date_indices, symbol_indices] = np.isfinite(eligible_values) & (
-        eligible_values > 0.0
-    )
-    sell_first[date_indices, symbol_indices] = np.isfinite(direction_values) & (
-        direction_values > 0.0
-    )
-    valid_capacity = (
-        np.isfinite(evidence_values)
-        & (evidence_values > 0.0)
-        & np.isfinite(capacity_values)
-        & (capacity_values > 0.0)
-        & (capacity_values == np.floor(capacity_values))
-        & (capacity_values <= float(np.iinfo(np.int64).max))
-    )
-    evidence[date_indices, symbol_indices] = valid_capacity
-    source_capacity[date_indices[valid_capacity], symbol_indices[valid_capacity]] = (
-        capacity_values[valid_capacity].astype(np.int64, copy=False)
-    )
-
-    next_session_evidence = np.zeros_like(evidence)
-    next_session_capacity = np.zeros_like(source_capacity)
-    if dates.size > 1:
-        next_session_evidence[1:] = evidence[:-1]
-        next_session_capacity[1:] = source_capacity[:-1]
-    short_open = eligible & sell_first & next_session_evidence
-    short_capacity = np.where(
-        short_open,
-        next_session_capacity,
-        np.zeros_like(next_session_capacity),
-    )
+    if not overlap:
+        raise RuntimeError("tw_minute short-rule parquet has no overlapping rows")
+    short_open[0] = False
+    short_open[1:] &= source_capacity[:-1] > 0
+    short_capacity = np.zeros_like(source_capacity)
+    np.copyto(short_capacity[1:], source_capacity[:-1], where=short_open[1:])
     if not bool(short_open.any()):
         raise RuntimeError(
             "tw_minute short rules contain no point-in-time eligible capacity"

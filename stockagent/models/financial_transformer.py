@@ -1600,6 +1600,8 @@ class FinancialTransformerModel(TransformerBasePortfolioModel):
             if mask is None:raise ValueError("factorized streaming requires the ordinary executable mask")
             return forward_factorized_slab(self,feature_slab,mask,temperature=temperature,
                 return_aux=return_aux,symbol_indices=symbol_indices,portfolio_context=portfolio_context)
+        if hasattr(self, "decision_rate"):
+            raise ValueError("decision-rate research requires a complete factorized slab")
         return super().forward_from_panel_slab(feature_slab,mask,temperature=temperature,
             return_aux=return_aux,symbol_indices=symbol_indices,portfolio_context=portfolio_context)
 
@@ -1808,6 +1810,8 @@ class FinancialTransformerModel(TransformerBasePortfolioModel):
         portfolio_context: dict[str, torch.Tensor] | None = None,
         materialize_candle_aux: bool = True,
     ):
+        if hasattr(self, "decision_rate"):
+            raise ValueError("decision-rate research requires a complete factorized slab")
         # Per-call, inference-only selection: never change a shared model flag,
         # its state_dict, training gradients or the default explainability ABI.
         if not materialize_candle_aux and (self.training or not torch.is_inference_mode_enabled()):
