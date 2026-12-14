@@ -5783,29 +5783,36 @@ def scheduled_archive_idle_reason(kind, plan):
 
 
 def schedules(*, now=None, continuous_migration=False) -> list[dict]:
-    """Two bounded local queries per observer cycle; never called by HTTP."""
+    """Two routine local queries and at most one short tail retry per observer cycle."""
     try:
-        result = subprocess.run(["systemctl", "list-timers", "--all", "--output=json", "--no-pager"],
+        result = subprocess.run(["systemctl", "list-timers", "--all", "--output=json", "--no-pager", *TIMERS],
                                 capture_output=True, text=True, timeout=3, check=True)
         values = json.loads(result.stdout)
         if not isinstance(values, list):
             raise ValueError("timer_list_not_array")
+        timer_list_known = True
     except (OSError, ValueError, subprocess.SubprocessError):
         values = []
+        timer_list_known = False
     indexed = {row.get("unit"): row for row in values if isinstance(row, dict)}
     states = {}
-    try:
-        units = [unit for timer in TIMERS for unit in (timer, timer.removesuffix(".timer") + ".service")]
-        units.extend(CONTINUOUS)
-        result = subprocess.run(["systemctl", "show", *units, "-p", "Id", "-p", "ActiveState", "-p", "SubState",
-                                 "-p", "LoadState", "-p", "Result", "-p", "ExecMainStatus", "-p", "MainPID",
-                                 "-p", "ExecCondition", "-p", "ExecStart", "--no-pager"],
-                                # 139 enrolled unit blocks took 2.37 seconds
-                                # locally. A 3-second deadline intermittently
-                                # erased every owner under ordinary load.
-                                # This remains bounded inside the minute tick.
-                                capture_output=True, text=True, timeout=8, check=True)
-        for block in result.stdout.strip().split("\n\n"):
+    units = list(CONTINUOUS)
+    units.extend(unit for timer in TIMERS for unit in (timer, timer.removesuffix(".timer") + ".service"))
+    for timeout in (8, 3):
+        truncated = False
+        try:
+            output = subprocess.run(
+                ["systemctl", "show", *units, "-p", "Id", "-p", "ActiveState", "-p", "SubState",
+                 "-p", "LoadState", "-p", "Result", "-p", "ExecMainStatus", "-p", "MainPID",
+                 "-p", "ExecCondition", "-p", "ExecStart", "--no-pager"],
+                capture_output=True, text=True, timeout=timeout, check=True).stdout
+        except subprocess.TimeoutExpired as error:
+            from stockagent.data_sync.storage_automation import completed_systemd_blocks
+            output = completed_systemd_blocks(error)
+            truncated = True
+        except (OSError, ValueError, subprocess.SubprocessError):
+            break
+        for block in output.strip().split("\n\n"):
             fields = {}
             for line in block.splitlines():
                 if '=' not in line:
@@ -5817,15 +5824,22 @@ def schedules(*, now=None, continuous_migration=False) -> list[dict]:
                     fields[key] = val
             if fields.get("Id") in units:
                 states[fields["Id"]] = fields
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pass
+        # A busy PID 1 can return most of the list just before the deadline.
+        # Query only missing units. Never re-read or overwrite completed rows.
+        units = [name for name in units if name not in states]
+        if not truncated or not states or not 0 < len(units) <= 32:
+            break
     priority_end = None
     if any(_is_storage_priority_condition(fields) for fields in states.values()):
         try:
             priority_end = _storage_priority_window_end(time.time() if now is None else now)
         except (OSError, ValueError, TypeError, KeyError, RuntimeError):
             pass  # An unknown calendar cannot prove an earliest restart.
-    plan = [{"id": kind, "registered": unit in indexed,
+    # The direct observation can still prove registration after a list timeout.
+    # Never infer a future timer clock from the service's active state.
+    plan = [{"id": kind, "registered": unit in indexed or (
+                 not timer_list_known and states.get(unit, {}).get("LoadState") == "loaded"
+                 and states[unit].get("ActiveState") == "active"),
              "mode": "timer",
              "timer_active": states[unit].get("ActiveState") == "active" if unit in states else None,
              "owner_running": _owner_is_working(states.get(unit.removesuffix(".timer") + ".service", {})),

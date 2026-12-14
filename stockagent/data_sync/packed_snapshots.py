@@ -943,6 +943,30 @@ def _resume_finmind_census_entries(source, ordered, entries, staging_rules, part
         yield entry
 
 
+def _same_routed_finmind_receipt(source: Path, entry: _SourceEntry) -> bool:
+    """Reuse only a previously parsed and hashed receipt in the sealed census.
+
+    A replacement is an ordinary miss, not a reason to discard a whole
+    checkpoint. An unreadable or redirected source must still fail closed.
+    The observed generation belongs to the opened descriptor, even if the
+    collector next replaces the name. Pack writes always read their input.
+    """
+    if (source.name != 'data_finmind' or entry.kind != 'file' or not entry.atomic_json_control
+            or entry.read_path is not None or entry.partitioned_head or entry.virtual_base_member
+            or not entry.path.startswith(_ATOMIC_RECEIPT_PREFIXES['data_finmind'])
+            or not entry.path.endswith('.json') or not entry.source_stat
+            or not 0 < entry.size <= 64*1024**2
+            or not isinstance(entry.sha256, str) or not re.fullmatch('[a-f0-9]{64}', entry.sha256)):
+        return False
+    fd = open_readonly_no_symlinks(_entry_read_path(source, entry))
+    try:
+        info = os.fstat(fd)
+        return (stat.S_ISREG(info.st_mode) and info.st_size == entry.size
+                and stat.S_IMODE(info.st_mode) == entry.mode and _source_stat(info) == entry.source_stat)
+    finally:
+        os.close(fd)
+
+
 def _read_atomic_json_control(source: Path, entry: _SourceEntry) -> bytes:
     """Observe one complete JSON from its stable FD, not a global-time snapshot.
 
@@ -3755,6 +3779,7 @@ def publish_packed_snapshot(
         small_pack_work = None
         source_seals = None
         source_hash_reused_files = source_hash_reused_bytes = 0
+        routed_receipts_reused = 0
         last_progress = 0.0
         batch_E_growth = None
         def report(stage, *, force=False, phase_completed=None, phase_total=None, item=None, D_copied=None):
@@ -3782,6 +3807,7 @@ def publish_packed_snapshot(
                           **({'producer_seal_reused_files': source_seals.reused_members,
                               'producer_seal_reused_bytes': source_seals.reused_bytes}
                              if source_seals is not None else {}),
+                          **({'routed_receipts_reused': routed_receipts_reused} if routed_receipts_reused else {}),
                           **({'source_hash_reused_files': source_hash_reused_files,
                               'source_hash_reused_bytes': source_hash_reused_bytes}
                              if cache_routed_hashes or verified_file_overrides else {}),
@@ -3842,14 +3868,21 @@ def publish_packed_snapshot(
         resume_hashes = cache_routed_hashes and before.get('routed_source_hashes') is True
 
         def verified_sha(entry):
-            nonlocal source_hash_reused_files, source_hash_reused_bytes
+            nonlocal source_hash_reused_files, source_hash_reused_bytes, routed_receipts_reused
             digest = None
+            observed_receipt = False
             if resume_hashes:
                 # Cached rows prove source bytes. Storage must be resolved
                 # anew from the pinned D head and the current sealed objects.
                 entry.storage = None
                 if entry.read_path is None and not entry.atomic_json_control:
                     digest = entry.sha256
+                elif (dataset == 'finmind-free' and private_atomic_json_controls
+                        and private_partitioned_heads and entry.atomic_json_control
+                        and not before.get('resume_legacy_finmind_census')
+                        and _same_routed_finmind_receipt(source, entry)):
+                    digest = entry.sha256
+                    observed_receipt = True
                 entry.sha256 = None
             if verified_file_overrides and (proof := verified_file_overrides.get(entry.path)):
                 generation = tuple(proof['generation'])
@@ -3862,7 +3895,10 @@ def publish_packed_snapshot(
                 digest = proof['sha256']
             if digest is None:
                 return False
-            _ensure_source_stat(_entry_read_path(source, entry), entry)
+            if observed_receipt:
+                routed_receipts_reused += 1
+            else:
+                _ensure_source_stat(_entry_read_path(source, entry), entry)
             entry.sha256 = digest
             source_hash_reused_files += 1
             source_hash_reused_bytes += entry.size

@@ -285,6 +285,11 @@ def test_canonical_v3_resolve_verify_read_restore_and_incremental_publish(alias_
     found = packed.read_packed_files(cold, current, names=['one/a', 'two/b'],
                                      maximum_bytes=128, maximum_object_bytes=1024**2)
     assert found == {'one/a': b'content', 'two/b': b'content'}
+    from stockagent.data_sync.packed_batch_reader import read_packed_batches
+    assert read_packed_batches(
+        cold, current, names=found, maximum_bytes=128, maximum_object_bytes=1024**2,
+        batch_object_bytes=1024**2, single_scan=True,
+    ) == found
     restored = packed.fetch_packed_snapshot(cold, tmp_path/'restored', current)
     assert (restored/'one/a').read_bytes() == (restored/'two/b').read_bytes() == b'content'
     assert (restored/'two/link').is_symlink()

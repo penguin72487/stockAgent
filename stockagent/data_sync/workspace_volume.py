@@ -7,8 +7,10 @@ and actual mount must agree. Missing storage never creates a C fallback.
 from __future__ import annotations
 
 import base64
+from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
+from copy import deepcopy
 import json
 import logging
 import os
@@ -16,6 +18,7 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import threading
 import time
 
 from stockagent.data_sync.desync_snapshots import SnapshotError
@@ -119,9 +122,65 @@ def _readonly_native(script, *, request, timeout=None):
             time.sleep(.1*(attempt+1))
 
 
+def _reset_identity_queue():
+    global _identity_lock, _measurement_turn, _pending_reads
+    _identity_lock = threading.Lock()
+    _measurement_turn = threading.Lock()
+    _pending_reads = {}
+
+
+_reset_identity_queue()
+if hasattr(os, 'register_at_fork'):
+    os.register_at_fork(after_in_child=_reset_identity_queue)
+
+
 def native_identity(c=None):
+    """Batch concurrent readers only *before* the next physical observation.
+
+    Every reserve_write posts its own lease first. Requests arriving during a
+    measurement must wait for the following one. No result survives a turn.
+    """
+    c = dict(c or configuration())
+    key = tuple(c.get(k) for k in ('distribution', 'volume_id', 'disk_unique_id', 'install_location'))
+    with _identity_lock:
+        future = _pending_reads.get(key)
+        leader = future is None
+        if leader:
+            future = _pending_reads[key] = Future()
+    if not leader:
+        return deepcopy(future.result(timeout=90))
+    acquired = False
+    try:
+        acquired = _measurement_turn.acquire(blocking=False)
+        if acquired and threading.active_count() > 1:
+            # A burst of independent symbol writers often posts within a few
+            # milliseconds. Avoid paying for two consecutive Windows startups.
+            time.sleep(.005)
+        elif not acquired:
+            acquired = _measurement_turn.acquire(timeout=25)
+        # Seal the waiting group before any I/O, including the fallback. A
+        # follower can never join an already sampled generation.
+        with _identity_lock:
+            del _pending_reads[key]
+        if not acquired:
+            raise WorkspaceMountProbeTimeout('Windows E measurement queue', 25)
+        result = _read_native_identity(c)
+        future.set_result(deepcopy(result))
+        return result
+    except BaseException as error:
+        with _identity_lock:
+            if _pending_reads.get(key) is future:
+                del _pending_reads[key]
+        if not future.done():
+            future.set_exception(error)
+        raise
+    finally:
+        if acquired:
+            _measurement_turn.release()
+
+
+def _read_native_identity(c):
     global _NATIVE_PROBE_RETRY_AT
-    c = c or configuration()
     from stockagent.data_sync.workspace_native_probe import read_identity
     value = None
     if time.monotonic() >= _NATIVE_PROBE_RETRY_AT:

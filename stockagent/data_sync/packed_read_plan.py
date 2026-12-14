@@ -32,6 +32,26 @@ class ReadPlan:
     batches: tuple[ReadBatch, ...]
 
 
+def _byte_count(value):
+    if type(value) is not int or value < 0:
+        raise SnapshotError("invalid packed byte count")
+    return value
+
+
+def _member_objects(manifest, row):
+    """Use the same physical dependencies for planning and verified extraction."""
+    if manifest["schema_version"] == 4:
+        from stockagent.data_sync.packed_sqlite_delta import object_ids
+
+        ids = set(object_ids(row))
+    else:
+        ids = {
+            digest
+            for digest, _ in packed._storage_extents(row["storage"], row["size"])
+        }
+    return tuple(sorted(ids))
+
+
 def _clusters(rows, maximum_bytes):
     # Prefer a single checksum pass for a complete shared object set. If
     # that set cannot fit, split by member, never inside an original.
@@ -143,10 +163,10 @@ def plan_packed_reads(
             root, entry["relpath"], "inventory relpath"
         )
         generation = _signature(inventory)
-        if generation[3] != entry["bytes"]:
+        if generation[3] != _byte_count(entry["bytes"]):
             raise SnapshotError("inventory size differs from fixed manifest")
         sizes = {
-            item["sha256"]: item["bytes"] for item in manifest["archive"]["objects"]
+            item["sha256"]: _byte_count(item["bytes"]) for item in manifest["archive"]["objects"]
         }
         rows = []
         with packed._open_inventory(
@@ -155,16 +175,9 @@ def plan_packed_reads(
             for row in selected:
                 if row["kind"] != "file":
                     raise SnapshotError("packed read plan requires regular files")
-                if manifest["schema_version"] == 4:
-                    from stockagent.data_sync.packed_sqlite_delta import object_ids
-
-                    ids = set(object_ids(row))
-                else:
-                    ids = {
-                        d
-                        for d, _ in packed._storage_extents(row["storage"], row["size"])
-                    }
-                rows.append((row["path"], row["size"], tuple(sorted(ids))))
+                rows.append(
+                    (row["path"], _byte_count(row["size"]), _member_objects(manifest, row))
+                )
         if len(rows) != len(wanted) or {r[0] for r in rows} != wanted:
             raise SnapshotError("requested member missing or ambiguous")
         result = _group(rows, sizes, maximum_bytes, maximum_object_bytes)

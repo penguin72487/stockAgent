@@ -86,6 +86,66 @@ def test_background_E_writer_keeps_next_batch_available(monkeypatch):
     assert volume.catalog_write_reserve(c) == 96 * 1024**3
 
 
+@pytest.mark.parametrize("failure", [False, True])
+def test_only_waiting_leases_share_next_capacity_measurement(monkeypatch, failure):
+    from concurrent.futures import ThreadPoolExecutor, Future
+    from threading import Event
+
+    started, joined, release = Event(), Event(), Event()
+    measurements = []
+
+    class ObservedFuture(Future):
+        def result(self, timeout=None):
+            joined.set()
+            return super().result(timeout)
+
+    def observe(c):
+        measurements.append(c['distribution'])
+        if len(measurements) == 1:
+            started.set()
+            assert release.wait(5)
+        if failure and len(measurements) == 2:
+            raise SnapshotError('changed')
+        return {'free_bytes': 100-len(measurements), 'registration': {'version': 2}}
+
+    monkeypatch.setattr(volume, 'Future', ObservedFuture)
+    monkeypatch.setattr(volume, '_read_native_identity', observe)
+    config = volume.configuration()
+    with ThreadPoolExecutor(3) as pool:
+        first = pool.submit(volume.native_identity, config)
+        assert started.wait(5)
+        remaining = [pool.submit(volume.native_identity, config) for _ in range(2)]
+        try:
+            assert joined.wait(5)
+        finally:
+            release.set()
+        assert first.result()['free_bytes'] == 99
+        if failure:
+            for reader in remaining:
+                with pytest.raises(SnapshotError, match='changed'):
+                    reader.result()
+        else:
+            a, b = [reader.result() for reader in remaining]
+            assert a['free_bytes'] == b['free_bytes'] == 98
+            a['registration'].clear()
+            assert b['registration'] == {'version': 2}
+    assert volume.native_identity(config)['free_bytes'] == 97
+    assert not volume._pending_reads
+
+
+def test_interrupted_capacity_turn_cannot_strand_the_following_writer(monkeypatch):
+    monkeypatch.setattr(volume.threading, "active_count", lambda: 2)
+    def cancelled(_):
+        raise InterruptedError
+    monkeypatch.setattr(volume.time, "sleep", cancelled)
+    with pytest.raises(InterruptedError):
+        volume.native_identity(volume.configuration())
+    assert not volume._pending_reads and not volume._measurement_turn.locked()
+    monkeypatch.setattr(volume.time, "sleep", lambda _: None)
+    monkeypatch.setattr(volume, "_read_native_identity", lambda _: {"free_bytes":42})
+    assert volume.native_identity(volume.configuration())["free_bytes"]==42
+
+
 def test_missing_accelerator_retries_legacy_guard_without_reusing_capacity(monkeypatch):
     c = volume.configuration()
     calls = []

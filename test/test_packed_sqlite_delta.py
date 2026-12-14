@@ -110,6 +110,12 @@ def test_sqlite_frames_restore_legacy_new_and_later_versions_without_an_intermed
         maximum_bytes=1000,
         maximum_object_bytes=3 * d.BLOCK,
     ) == {"snapshot.json": b"fixed"}
+    from stockagent.data_sync.packed_batch_reader import read_packed_batches
+    assert read_packed_batches(
+        root, cur, names=["snapshot.json", db.name],
+        maximum_bytes=32 * d.BLOCK, maximum_object_bytes=32 * d.BLOCK,
+        batch_object_bytes=32 * d.BLOCK, single_scan=True,
+    ) == {"snapshot.json": b"fixed", db.name: observed}
     assert (
         p.sha256_file(p.fetch_packed_snapshot(root, tmp_path / "hot", old) / db.name)
         == original

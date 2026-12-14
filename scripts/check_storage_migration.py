@@ -2,7 +2,9 @@
 """Check the same minute-level storage evidence that the data monitor shows."""
 import argparse
 from collections import Counter
+from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -265,9 +267,25 @@ def _check_turnover(capacity, receipt, now):
             target = receipt.get(field)
             if type(target) is int and 0 < target < 2**63:
                 required = max(required,target)
+    result = {'state':'unknown', 'next_batch_shortfall_bytes':max(0,required-free)}
+    if current and receipt.get('D_source_planning_basis') in ('resumed_D_sealed_batch','two_measured_sealed_batches'):
+        from stockagent.data_sync.archive_schedule import source_write_budget, RESUMABLE_SOURCE_PUBLICATIONS
+        size = receipt.get('D_source_exemplar_bytes')
+        floor = receipt.get('D_source_reserve_bytes')
+        wave = receipt.get('D_source_wave_bytes')
+        dataset = receipt.get('D_source_dataset')
+        if (type(size) is int and 0 < size < 2**62 and type(wave) is int and size <= wave <= 2*size
+                and type(floor) is int and floor == capacity.get('reserve_bytes') and floor > 0
+                and isinstance(dataset,str) and dataset in RESUMABLE_SOURCE_PUBLICATIONS
+                and required == receipt.get('D_source_target_bytes') == floor+wave):
+            # Count actual filesystem rounding for one matching object. This
+            # never replaces the writer's fresh admission with a forecast.
+            allocation = source_write_budget(dataset,size)
+            result.update(forecast_dataset=dataset, previous_pack_allocation_bytes=allocation,
+                          one_similar_pack_shortfall_bytes=max(0, floor+allocation-free),
+                          forecast_only=True)
     if free >= required:
-        return {'state':'ready', 'next_batch_shortfall_bytes':0}
-    result = {'state':'unknown', 'next_batch_shortfall_bytes':required-free}
+        return dict(result, state='ready')
     if not current:
         return dict(result, reason='D_recovery_evidence_unavailable')
     floor, maximum = receipt.get('D_codec_work_floor_bytes'), receipt.get('D_codec_max_object_bytes')
@@ -446,6 +464,41 @@ def inspect_automation(report):
     return result
 
 
+def retirement_forecast(previous, report, *, now):
+    """Project net queue drain only. Pins and future arrivals are not timed."""
+    from stockagent.data_sync.storage_migration_health import CONTRACT, MAX_SAMPLE_AGE
+    def sample(value):
+        if not isinstance(value,dict) or value.get('contract') != CONTRACT:
+            raise ValueError
+        item = value['automation']['retirement']
+        stamp, total = item['queue_observed_at_epoch'], item['remaining_in_queue']
+        reasons = item['recorded_wait_by_reason']
+        if (item.get('state') not in ('waiting','ready') or type(stamp) not in (int,float)
+                or not math.isfinite(stamp) or type(total) is not int or not 0 <= total < 2**31
+                or not isinstance(reasons,dict) or any(type(n) is not int or n<0 for n in reasons.values())
+                or sum(reasons.values()) != total):
+            raise ValueError
+        return stamp, total, reasons.get('retirement_pinned',0)
+
+    try:
+        start, old, old_pins = sample(previous)
+        end, current, pins = sample(report)
+    except (TypeError, ValueError, KeyError, OverflowError):
+        return {'state':'unknown', 'reason':'missing_or_inconsistent_queue_evidence'}
+    seconds = end-start
+    if not -5 <= now-end <= MAX_SAMPLE_AGE or not 1800 <= seconds <= 7*86400:
+        return {'state':'unknown', 'reason':'stale_or_incomparable_queue_clocks'}
+    result = dict(scope='retirement_excluding_pins', elapsed_seconds=round(seconds),
+                  net_decrease=old-current, pinned=pins, remaining_excluding_pins=current-pins)
+    if old_pins != pins or old <= current or current == pins:
+        return dict(result, state='unestimated', reason='changed_pins_or_no_net_drain')
+    duration = math.ceil((current-pins)*seconds/(old-current))
+    if duration > 366*86400:
+        return dict(result, state='unestimated', reason='insufficient_rate')
+    return dict(result, state='conditional', net_per_hour=round(3600*(old-current)/seconds,3),
+                estimated_at_utc=datetime.fromtimestamp(end+duration,timezone.utc).isoformat())
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--snapshot', type=Path, default=ROOT/'artifacts/live/data_monitor/storage_status.json')
@@ -454,11 +507,15 @@ def main(argv=None):
     parser.add_argument('--live', action='store_true', help='also measure C/D/E and report current host service failures')
     parser.add_argument('--check-automation', action='store_true',
                         help='check live local workflow, poller, rollback budget, installed objects and reader cutover')
+    parser.add_argument('--compare-report', type=Path,
+                        help='compare an earlier live automation JSON for a conditional unpinned queue ETA')
     parser.add_argument('--service-namespace', action='store_true',
                         help='run read-only live probes in the WSL systemd mount view (requires root)')
     parser.add_argument('--c-next-growth-bytes', type=int,
                         help='optional measured peak writing budget for the C advisory only')
     args = parser.parse_args(argv)
+    if args.compare_report and not args.check_automation:
+        parser.error('--compare-report requires --check-automation')
     if args.check_automation and not args.live:
         parser.error('--check-automation requires --live')
     if args.c_next_growth_bytes is not None and (not args.live or not 0 <= args.c_next_growth_bytes < 2**62):
@@ -475,6 +532,8 @@ def main(argv=None):
                 command.append('--require-complete')
             if args.check_automation:
                 command.append('--check-automation')
+            if args.compare_report:
+                command += ['--compare-report', str(args.compare_report.absolute())]
             if args.c_next_growth_bytes is not None:
                 command += ['--c-next-growth-bytes', str(args.c_next_growth_bytes)]
             os.execvp(command[0], command)
@@ -503,14 +562,32 @@ def main(argv=None):
                                        for volume in ('C', 'E', 'D')}
     if args.check_automation:
         report['automation'] = inspect_automation(report)
+    if args.compare_report:
+        from stockagent.data_sync.packed_object_placement import regular_document
+        try:
+            if not stat.S_ISREG(args.compare_report.lstat().st_mode):
+                raise ValueError('prior report must be a regular file')
+            previous = regular_document(args.compare_report, limit=1024**2)
+        except (OSError, ValueError, SnapshotError):
+            previous = None
+        report['retirement_forecast'] = retirement_forecast(previous,report,now=time.time())
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
         print(f"{report['state']}  {report.get('observed_at_utc') or '無收據時間'}")
         if report.get('reason'):
             print(report['reason'])
+        forecast = report.get('retirement_forecast',{})
+        if forecast.get('state') == 'conditional':
+            print(f"舊世代每小時淨減 {forecast['net_per_hour']} 筆，依同速估計未固定部分至 "
+                  f"{forecast['estimated_at_utc']}，另有 {forecast['pinned']} 筆固定引用待處理")
+        elif forecast:
+            print(f"舊世代未估時  {forecast['reason']}")
         for name, probe in report.get('automation',{}).items():
             print(f"  {name}  {probe['state']}  {probe.get('reason') or probe.get('phase') or ''}")
+            if probe.get('forecast_only'):
+                print(f"    {probe['forecast_dataset']} 按上一包配置 {probe['previous_pack_allocation_bytes']/2**30:.3f} GiB "
+                      f"試算，單包尚差 {probe['one_similar_pack_shortfall_bytes']/2**30:.3f} GiB，實際提交時重新核定")
             for source, item in probe.get('missing_baselines',{}).items():
                 print(f"    {source}  {item['state']}  {item.get('last_error_type') or ''}")
             if name == 'retirement' and 'current_locks' in probe:
@@ -525,7 +602,7 @@ def main(argv=None):
             if available is not None and floor is not None:
                 target = report.get(volume+'_next_batch_target_bytes')
                 reserved = report.get('E_reserved_growth_bytes') if volume == 'E' else 0
-                gap = (f'下一批尚差 {max(0, max(target, floor) + reserved - available)/2**30:.3f} GiB'
+                gap = (f'距週轉目標 {max(0, max(target, floor) + reserved - available)/2**30:.3f} GiB'
                        if type(target) is int and type(reserved) is int else '尚無完整的下一批用量估算')
                 print(f'{volume} 槽可用 {available/2**30:.3f} GiB，保留 {floor/2**30:.3f} GiB，{gap}')
         visible = report.get('checks', []) + [row for row in report.get('services', []) if row['state'] != 'ready']
@@ -541,7 +618,7 @@ def main(argv=None):
                     print(f"{volume} 槽即時量測  {observation.get('reason') or observation.get('error_type', 'unknown')}")
                 else:
                     shortfall = observation.get('next_batch_shortfall_bytes', 0)
-                    scope = '保留量' if observation.get('next_batch_target_basis') == 'reserve_only' else '下一批'
+                    scope = '保留量' if observation.get('next_batch_target_basis') == 'reserve_only' else '週轉目標'
                     print(f"{volume} 槽即時量測  {available/2**30:.3f} GiB，保留 {reserve/2**30:.3f} GiB，"
                           f"{scope}尚差 {shortfall/2**30:.3f} GiB")
                     if warning := observation.get('early_warning'):

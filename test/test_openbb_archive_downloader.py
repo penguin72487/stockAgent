@@ -10339,6 +10339,31 @@ def test_manifest_repair_queue_is_opt_in_and_reparks_after_same_failure(
         manifest.close()
 
 
+def test_supervised_repair_reopens_only_due_current_congress_reports(tmp_path):
+    manifest = Manifest(tmp_path / "_state" / "openbb_archive.sqlite3")
+    context = _context(tmp_path)
+    try:
+        tasks = [make_task(context, "uscongress.bill_info", f"118/hr/{i}",
+                           {"congress":118, "bill_type":"hr", "bill_number":i}, ("congress_gov",))
+                 for i in range(1, 37)]
+        manifest.upsert_tasks(tasks, plan_token="pass")
+        with manifest.connection:
+            manifest.connection.execute(
+                "UPDATE tasks SET status='repair', selected_provider='congress_gov', "
+                "error='congress_gov: HTTPError: HTTP Error 500: failed', "
+                "updated_at='2020-01-01T01:00:00+00:00'")
+            manifest.connection.execute("UPDATE tasks SET updated_at=datetime('now') WHERE task_id=?", (tasks[0].task_id,))
+            manifest.connection.execute("UPDATE tasks SET error='congress_gov: denied entry 500' WHERE task_id=?", (tasks[1].task_id,))
+            manifest.connection.execute("UPDATE tasks SET plan_token='prior' WHERE task_id=?", (tasks[2].task_id,))
+        manifest.prepare_run(retry_failed=True,retry_due_congress_repairs=True,retry_empty=False,
+                             refresh=False,repair_legacy=False,verify_successful_shards=False,plan_token="pass")
+        rows = dict(manifest.connection.execute("SELECT task_id,status FROM tasks"))
+        assert all(rows[task.task_id] == "repair" for task in tasks[:3])
+        assert list(rows.values()).count("pending") == 32
+    finally:
+        manifest.close()
+
+
 def test_manifest_migrates_legacy_congress_http_500_into_repair_queue(
     tmp_path: Path,
 ) -> None:

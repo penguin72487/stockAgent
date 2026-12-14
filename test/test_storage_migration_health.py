@@ -444,6 +444,38 @@ def test_turnover_does_not_admit_a_permanent_install_on_a_temporary_grant():
     assert cli._check_turnover(dict(capacity,available_bytes=80),receipt,NOW+181)['state']=='unknown'
 
 
+def test_one_pack_can_fit_while_the_two_pack_funding_target_is_waiting():
+    from stockagent.data_sync import archive_capacity_recovery as funding
+    unit=65536
+    receipt=dict(contract=funding.CONTRACT, observed_at_epoch=NOW, source_objects_deleted=0,
+                 D_codec_max_object_bytes=8*unit, D_codec_work_floor_bytes=16*unit,
+                 D_source_dataset='finmind-free', D_source_reserve_bytes=32*unit,
+                 D_source_exemplar_bytes=7*unit+1, D_source_wave_bytes=14*unit+2,
+                 D_source_target_bytes=46*unit+2, D_source_planning_basis='resumed_D_sealed_batch')
+    capacity=dict(available_bytes=40*unit, reserve_bytes=32*unit,next_batch_required_bytes=46*unit+2)
+    one=cli._check_turnover(capacity,receipt,NOW)
+    assert one['state']=='waiting' and one['forecast_only']
+    assert one['one_similar_pack_shortfall_bytes']==0
+    assert cli._check_turnover(dict(capacity, available_bytes=40*unit-1),receipt,NOW)['one_similar_pack_shortfall_bytes']==1
+    for change in ({'D_source_planning_basis':'current_sealed_object'}, {'D_source_target_bytes':47*unit},
+                   {'D_source_dataset':'unknown'}, {'observed_at_epoch':NOW-181}):
+        assert 'forecast_only' not in cli._check_turnover(capacity,dict(receipt,**change),NOW)
+
+
+def test_retirement_forecast_excludes_pins_and_refuses_stale_or_growing_queues():
+    def report(time, n, pinned=7):
+        return dict(contract=health.CONTRACT,automation={'retirement': dict(state='waiting',
+            remaining_in_queue=n, queue_observed_at_epoch=time,
+            recorded_wait_by_reason=dict(retirement_pinned=pinned,waiting=n-pinned))})
+    first=report(NOW-3600,22)
+    forecast=cli.retirement_forecast(first,report(NOW,17),now=NOW)
+    assert forecast['net_per_hour']==5 and forecast['remaining_excluding_pins']==10
+    assert datetime.fromisoformat(forecast['estimated_at_utc']).timestamp()==NOW+7200
+    for current in [report(NOW,17,8), report(NOW,25), report(NOW,22), report(NOW,7),
+                    report(NOW-360,17),report(NOW-3300,17),{},None]:
+        assert 'estimated_at_utc' not in cli.retirement_forecast(first,current,now=NOW)
+
+
 def test_checker_correlates_pending_install_not_prior_attempt(tmp_path,monkeypatch):
     from stockagent.data_sync import packing_checkpoint
     operation = tmp_path/'operations'/'one'

@@ -1153,6 +1153,20 @@ def test_resumed_source_plans_space_during_routing_only_from_an_observed_predece
         return recovery.upcoming_source_relief(progress,obs,free=40*gib,wave=8*gib,now=clock)
     assert plan(current)['D_source_shortfall_bytes']==6*gib
     assert plan(current)['D_source_planning_basis']=='resumed_D_sealed_batch'
+    pre = {k: v for k,v in current.items() if not k.startswith('logical_bytes_')}
+    assert plan(pre) is None
+    for stage in recovery._SOURCE_PREPARATION:
+        early = dict(pre, stage=stage)
+        assert plan(early)['D_source_exemplar_bytes']==7*gib
+        assert plan(early)['D_source_shortfall_bytes']==6*gib
+        assert plan(dict(early, logical_bytes_processed=0, logical_bytes_total=None))['D_source_shortfall_bytes']==6*gib
+        assert plan(dict(early, logical_bytes_processed=-1, logical_bytes_total=None)) is None
+        assert plan(early, now+61) is None
+        assert plan(dict(early, batch_D_encoded_bytes=1)) is None
+        assert plan(dict(early, logical_bytes_processed=0)) is None
+        assert plan(dict(early, logical_bytes_processed=0, logical_bytes_total=gib)) is None
+        assert plan(dict(early, resumed_D_seal=None)) is None
+    assert plan(dict(pre,stage='waiting_D_source_capacity')) is None
     assert plan(current,now+70) is None
     assert plan({**current,'resumed_D_seal':{**prior,'bytes':8*gib}}) is None
     assert plan({**current,'attempt_id':'d'*32}) is None

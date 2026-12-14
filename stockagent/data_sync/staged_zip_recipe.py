@@ -258,25 +258,47 @@ def build(path, recipe_path, members, payloads, *, expected_sha, expected_bytes)
             'methods': dict(modes)}
 
 
-def read_recipe(stream, *, payloads=None, sink=None):
+def read_recipe(stream, *, payloads=None, sink=None, on_witness=None, block_bytes=None):
     """Prove one replay or discover witnesses without opening their D packs."""
     if _read_exact(stream, len(MAGIC)) != MAGIC:
         raise SnapshotError('legacy ZIP recipe format differs')
     required = set()
     digest = hashlib.sha256()
     count = 0
+    if block_bytes is not None and (type(block_bytes) is not int or not 0 < block_bytes <= MAX_PART_BYTES):
+        raise SnapshotError('invalid ZIP recipe block bound')
+
+    def framing(size):
+        nonlocal count
+        if block_bytes is None:
+            return _read_exact(stream, size)
+        if not 0 <= size <= MAX_PART_BYTES:
+            raise SnapshotError('ZIP recipe part exceeds its admitted size')
+        # Windowed callers always write to a private discardable sink.
+        while size:
+            block = _read_exact(stream, min(size, block_bytes))
+            if payloads is not None:
+                digest.update(block)
+                count += len(block)
+                if sink is not None:
+                    sink.write(block)
+            size -= len(block)
+        return b''
+
     while True:
         method, framing_bytes, body_bytes, raw_sha = FRAME.unpack(_read_exact(stream, FRAME.size))
-        prefix = _read_exact(stream, framing_bytes)
+        prefix = framing(framing_bytes)
         if method == END:
             if body_bytes or raw_sha != ZERO_SHA or stream.read(1):
                 raise SnapshotError('legacy ZIP recipe final frame differs')
             body = b''
         elif method == INLINE:
-            body = _read_exact(stream, body_bytes)
+            body = framing(body_bytes)
         elif method in (STORED, DEFLATED_COPY, DEFLATED_REENCODE):
             key = raw_sha.hex()
             required.add(key)
+            if on_witness is not None:
+                on_witness(key)
             if payloads is None:
                 body = b''
             else:
@@ -289,6 +311,7 @@ def read_recipe(stream, *, payloads=None, sink=None):
                     body = _deflate(witness.original)
                 else:
                     raise SnapshotError('legacy ZIP recipe donor compression differs')
+                del witness
                 if len(body) != body_bytes:
                     raise SnapshotError('legacy ZIP recipe donor length differs')
         else:
@@ -300,6 +323,7 @@ def read_recipe(stream, *, payloads=None, sink=None):
             if sink is not None:
                 sink.write(prefix)
                 sink.write(body)
+        del prefix, body
         if method == END:
             break
     return {'sha256': digest.hexdigest(), 'bytes': count, 'witnesses': required}

@@ -7153,6 +7153,46 @@ def test_full_schedule_uses_two_queries_and_includes_continuous_owner(monkeypatc
     assert 'completion_at_utc' not in json.dumps(plan)
 
 
+def test_truncated_schedule_keeps_only_fully_observed_owners(monkeypatch):
+    def query(args, **kwargs):
+        if "list-timers" in args:
+            assert set(ops.TIMERS).issubset(args)
+            raise ops.subprocess.TimeoutExpired(args, 3)
+        assert args[2]=="stockagent-storage-lifecycle.service"
+        raise ops.subprocess.TimeoutExpired(args, 8, output=(
+            b"Id=stockagent-storage-lifecycle.service\nLoadState=loaded\nActiveState=active\nMainPID=1234\n\n"
+            b"Id=stockagent-wsl-retirement-queue.timer\nLoadState=loaded\nActiveState=active\n\n"
+            b"Id=stockagent-storage-monitor.service\nLoadState=loaded\nActiveState=active\nMainPID=12"))
+    monkeypatch.setattr(ops.subprocess,"run",query)
+    plan = {row["id"]:row for row in ops.schedules()}
+    task = plan[ops.TIMERS['stockagent-wsl-retirement-queue.timer'][0]]
+    assert task['registered'] and task['timer_active'] and task['next_check_at_utc'] is None
+    assert plan["lakehouse"]["owner_running"] is True
+    assert plan["lakehouse"]["owner_pid"] == 1234
+    assert plan["cold_metadata_observation"]["owner_state"] == "unknown"
+    assert plan["cold_metadata_observation"]["owner_pid"] is None
+
+
+def test_truncated_schedule_retries_only_small_unobserved_tail(monkeypatch):
+    from types import SimpleNamespace
+    calls = []
+    def query(args, **kwargs):
+        if 'list-timers' in args:
+            return SimpleNamespace(stdout='[]')
+        requested = args[2:args.index('-p')]
+        calls.append(requested)
+        if len(calls) == 1:
+            raise ops.subprocess.TimeoutExpired(args, 8, output=(
+                b'Id=first.service\nLoadState=loaded\nActiveState=active\nMainPID=20\n\nId=sec'))
+        return SimpleNamespace(stdout='Id=second.service\nLoadState=loaded\nActiveState=inactive\nMainPID=0\n')
+    monkeypatch.setattr(ops, 'TIMERS', {})
+    monkeypatch.setattr(ops, 'CONTINUOUS', {'first.service':('first','A'), 'second.service':('second','B')})
+    monkeypatch.setattr(ops.subprocess, 'run', query)
+    a,b = ops.schedules()
+    assert calls == [['first.service','second.service'],['second.service']]
+    assert a['owner_pid'] == 20 and b['owner_state'] == 'inactive'
+
+
 def test_start_conditions_and_zero_main_pid_are_not_running_data_work():
     assert ops._owner_is_working({'ActiveState':'activating','SubState':'condition','MainPID':'0'}) is False
     assert ops._owner_is_working({'ActiveState':'active','SubState':'exited','MainPID':'0'}) is False

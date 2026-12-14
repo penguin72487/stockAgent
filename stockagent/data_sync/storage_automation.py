@@ -107,6 +107,14 @@ def failed_local_owners():
         return sorted(names)
 
 
+def completed_systemd_blocks(error):
+    """A timeout may leave the last unit (even a property value) truncated."""
+    output = error.stdout or b""
+    if isinstance(output, bytes):
+        output = output.decode(errors="replace")
+    return output.rpartition("\n\n")[0]
+
+
 def systemd_unit_properties(units, *, properties=None, timeout=10):
     units = set(units)
     if not units:
@@ -117,15 +125,16 @@ def systemd_unit_properties(units, *, properties=None, timeout=10):
                       "NextElapseUSecRealtime", "NextElapseUSecMonotonic")
     properties = tuple(dict.fromkeys(('Id', *properties)))
     try:
-        output = subprocess.run(["systemctl", "show", *sorted(units), "--property=" + ",".join(properties), "--no-pager"],
+        # Long-lived coordinators must not disappear behind low-priority
+        # one-shots at the end of a slow systemd response.
+        first = {'stockagent-storage-lifecycle.service', 'stockagent-storage-monitor.service'}
+        ordered = sorted(units, key=lambda name: (name not in first, name))
+        output = subprocess.run(["systemctl", "show", *ordered, "--property=" + ",".join(properties), "--no-pager"],
                                 text=True, capture_output=True, timeout=timeout).stdout
     except subprocess.TimeoutExpired as error:
         # systemctl emits a blank line between units. A partial last record
         # is unusable, but a slow unit cannot invalidate a completed one.
-        output = error.stdout or b""
-        if isinstance(output, bytes):
-            output = output.decode(errors="replace")
-        output = output.rpartition("\n\n")[0]
+        output = completed_systemd_blocks(error)
     except OSError:
         return {}
     observed = {}

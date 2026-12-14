@@ -359,6 +359,23 @@ def source_publication_requirement(progress, *, free, wave, now, publication=Non
             **({'D_source_planning_basis':'pending_sealed_object'} if identified else {})}
 
 
+# The private publisher can hold its read lease for hours during routing.
+# Start funding the *previously observed* size while that lease is still free.
+# A real write request always takes precedence over this advisory lookahead.
+_SOURCE_PREPARATION = frozenset({
+    'preparing_source', 'freezing_mutable_controls', 'validating_frozen_controls',
+    'reading_cached_source_census', 'censusing_source', 'saving_cached_source_census',
+    'waiting_D_publication_turn', 'loading_previous_inventory', 'validating_previous_inventory',
+    'loading_sealed_pack_hints',
+})
+
+
+def _resuming_before_write(publication):
+    stage = publication.get('stage')
+    return (isinstance(stage, str) and (stage in _SOURCE_PREPARATION or stage == 'routing_and_hashing')
+            and 'batch_D_encoded_bytes' not in publication)
+
+
 def _live_source_publication(*, include_sealed_waits=False):
     from scripts.run_private_subset_reuse_queue import LIFECYCLE, _current_operation
     from stockagent.data_sync.archive_schedule import RESUMABLE_SOURCE_PUBLICATIONS
@@ -384,7 +401,7 @@ def _live_source_publication(*, include_sealed_waits=False):
         from stockagent.data_sync import stream_repack, workspace_volume
         from stockagent.data_sync.packing_checkpoint import bind_interrupted_catalog_seal, catalog_seal_evidence, catalog_seal_waiting
 
-        if publication and publication.get('stage') == 'routing_and_hashing':
+        if publication and _resuming_before_write(publication):
             row = progress['datasets'][name]
             seal = row.get('installed_D_seal') or {}
             if (isinstance(seal, dict) and seal.get('attempt_id') and not row.get('freshness_refresh')
@@ -441,10 +458,9 @@ def upcoming_source_relief(progress, publication, *, free, wave, now):
         return None
     try:
         observed = datetime.fromisoformat(publication['observed_at_utc']).timestamp()
-        done,total = publication['logical_bytes_processed'],publication['logical_bytes_total']
     except (KeyError,ValueError,TypeError,OverflowError):
         return None
-    if stage == 'routing_and_hashing':
+    if _resuming_before_write(publication):
         # The previous physical install survived the interruption. Fund the
         # next writes while this attempt is reading; take no future writer lease.
         seal = publication.get('resumed_D_seal')
@@ -456,7 +472,7 @@ def upcoming_source_relief(progress, publication, *, free, wave, now):
             return None
         size = seal.get('bytes')
         basis = 'resumed_D_sealed_batch'
-    elif stage in {'packing_changed_small_files','installing_sealed_source_batch'}:
+    elif isinstance(stage, str) and stage in {'packing_changed_small_files','installing_sealed_source_batch'}:
         prior = publication.get('prior_sealed_install')
         if not isinstance(prior,dict):
             return None
@@ -470,17 +486,29 @@ def upcoming_source_relief(progress, publication, *, free, wave, now):
         basis = 'two_measured_sealed_batches'
     else:
         return None
-    if (not -5<=now-observed<=60 or not all(type(n) is int for n in (done,total,size))
-            or not 0<=done<total or not 0<size<2**62 or type(wave) is not int or wave<=0):
+    if (not -5<=now-observed<=60 or type(size) is not int or not 0<size<2**62
+            or type(wave) is not int or wave<=0):
         return None
     # Keep at most the next two observed sealed batches funded. A tranche
     # is capped by remaining logical work and the existing maintenance size.
-    planned = min(2*size, max(2*wave,size), total-done)
+    planned = min(2*size, max(2*wave,size))
+    done, total = publication.get('logical_bytes_processed'), publication.get('logical_bytes_total')
+    # The census reports an explicit unknown total until its last name is
+    # observed. Its processed count describes the scan, not written payload.
+    if stage in _SOURCE_PREPARATION and total is None:
+        if 'logical_bytes_processed' in publication or 'logical_bytes_total' in publication:
+            if 'logical_bytes_total' not in publication or type(done) is not int or not 0 <= done < 2**63:
+                return None
+    else:
+        if type(done) is not int or type(total) is not int or not 0 <= done < total:
+            return None
+        planned = min(planned, total-done)
     reserve = _source_cold_minimum(tiers.AUTHORITY)
     target = reserve + planned
     if free>=target:
         return None
     return {'D_free_bytes':free,'D_source_dataset':dataset,'D_source_wave_bytes':planned,
+            'D_source_exemplar_bytes':size,
             'D_source_reserve_bytes':reserve,'D_source_target_bytes':target,'D_source_shortfall_bytes':target-free,
             'runway_shortfall_bytes':min(wave,target-free),'D_source_planning_basis':basis}
 

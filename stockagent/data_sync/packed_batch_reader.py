@@ -19,6 +19,7 @@ def read_packed_batches(
     maximum_bytes: int,
     maximum_object_bytes: int,
     batch_object_bytes: int,
+    single_scan: bool = False,
 ) -> dict[str, bytes]:
     """Return the complete selection only after all batches have verified.
 
@@ -29,11 +30,14 @@ def read_packed_batches(
     re-resolve a pointer, trust an external plan or expose streaming results.
 
     Use read_packed_files directly when the request already fits one call.
-    Each batch revalidates the full inventory. The caps cover original and
-    encoded payloads. They do not bound process RSS or physical I/O.
+    By default each batch revalidates the full inventory. With single_scan
+    validate the full inventory once, pin only this call's selection and
+    recheck the fixed generation on each lease and before returning. The
+    caps cover payloads, not process RSS or physical I/O.
     """
     if (
-        type(maximum_object_bytes) is not int
+        type(single_scan) is not bool
+        or type(maximum_object_bytes) is not int
         or type(batch_object_bytes) is not int
         or not 0 < batch_object_bytes <= maximum_object_bytes <= 4 * 1024**3
     ):
@@ -41,6 +45,17 @@ def read_packed_batches(
     if isinstance(names, (str, bytes)):
         raise SnapshotError("expected an iterable of packed member names")
     requested = tuple(islice(names, 4097))
+    if single_scan:
+        from stockagent.data_sync.packed_read_session import read_verified
+
+        return read_verified(
+            sync_root,
+            resolved,
+            names=requested,
+            maximum_bytes=maximum_bytes,
+            maximum_object_bytes=maximum_object_bytes,
+            batch_object_bytes=batch_object_bytes,
+        )
     plan = plan_packed_reads(
         sync_root,
         resolved,

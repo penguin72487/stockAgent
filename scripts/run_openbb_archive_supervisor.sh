@@ -286,6 +286,12 @@ if [[ "${OPENBB_SUPERVISOR_TQDM:-0}" == "1" ]]; then
 fi
 while true; do
   round=$((round + 1))
+  repair_args=()
+  # One bounded repair pass per scheduled launch. Internal restarts and
+  # capacity waits must not continuously reopen upstream failures.
+  if (( round == 1 )); then
+    repair_args+=(--retry-due-congress-repairs)
+  fi
   round_queue_stamp="$(priority_queue_stamp)"
   echo "[openbb-supervisor] round=$round start=$(date --iso-8601=seconds)"
   set +e
@@ -294,6 +300,7 @@ while true; do
   # different output directory or plan than the downloader actually uses.
   ./scripts/run_openbb_archive_download.sh \
     "$@" \
+    "${repair_args[@]}" \
     --output-dir "$output_dir" \
     --end-date "$archive_end_date" \
     --resume-existing-plan \
