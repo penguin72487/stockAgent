@@ -75,6 +75,8 @@ def test_preserving_controller_full_cutover_never_changes_original_orders_or_fil
     monkeypatch.setattr(controller, "owner", lambda s: deepcopy(owners[s]))
     monkeypatch.setattr(controller, "wait_for_stopped_engine", lambda: None)
     monkeypatch.setattr(releases, "native_owner_pid", lambda *a, **kw: int(owners[controller.SERVICES[1]]["MainPID"]))
+    monkeypatch.setattr(controller, "_writer_observation",
+                        lambda: ((101, 541), "T" if "kill" in events else "S"))
     monkeypatch.setattr(releases, "verify_owner_namespace", lambda *a, **kw: {"verified": True, "role": kw.get("role")})
     events = []
     @contextmanager
@@ -87,6 +89,7 @@ def test_preserving_controller_full_cutover_never_changes_original_orders_or_fil
     monkeypatch.setattr(controller, "read_service_ack_pair", lambda *a, **kw: (
         controller.read_object(paths[2]), controller.read_object(paths[1]), {"matched": True}))
     def install(*args, **kwargs):
+        assert kwargs["expected_previous"] == previous
         events.append("install")
         assert owners[controller.SERVICES[1]]["ActiveState"] == "inactive"
         return {"verified": True}

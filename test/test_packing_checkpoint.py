@@ -349,6 +349,62 @@ def test_incremental_retry_reopens_E_census_and_installs_exact_seal(tmp_path, mo
     assert packed.verify_packed_snapshot(cold, result, reconstruct_all=True)['independently_reconstructed_files'] == 5
 
 
+def test_finmind_volatile_retry_reuses_only_matching_stable_json_descriptors(tmp_path, monkeypatch):
+    from stockagent.data_sync import packed_metadata
+
+    source, primary = tmp_path/'data_finmind', tmp_path/'cold'
+    receipts = source/'complement/receipts'
+    receipts.mkdir(parents=True)
+    stable, replaced = receipts/'stable.json', receipts/'replaced.json'
+    stable.write_bytes(b'{"rows":1}')
+    replaced.write_bytes(b'{"rows":2}')
+    packed.initialize_packed_layout(primary, node_id='test')
+    cold = migration.private_history_root(primary, {'private_history': {
+        'enabled':True, 'relative_root':'.local-state/private-history', 'shared_export':False,
+        'nas_export':False, 'source_retirement':False}})
+    kwargs = dict(node_id='test', private_observation_cohort=True, private_atomic_json_controls=True,
+                  private_partitioned_heads=True, pack_buckets=1)
+    packed.publish_packed_snapshot(cold, 'finmind-free', source, **kwargs)
+    (source/'added').write_bytes(b'new data')
+    monkeypatch.setattr(packed, 'METADATA_MEMORY_ROWS', 1)
+    monkeypatch.setattr(packed, 'local_migration_metadata_ram_ready', lambda _: True)
+    monkeypatch.setattr(packed_metadata, '_metadata_scratch_location', lambda: (tmp_path, 0, False))
+    events = []
+    monkeypatch.setattr(packed, '_finmind_index_budgets', lambda: (2*1024**2, 2*1024**2))
+    def publish():
+        with SourceCensusCheckpoint(tmp_path/'memory', lambda _, size: nullcontext(size),
+                                    volatile_scope='same-operation') as memory:
+            with SourceCensusCheckpoint(tmp_path/'checkpoint', lambda _, size: nullcontext(size),
+                                        memory_checkpoint=memory) as checkpoint:
+                return packed.publish_packed_snapshot(cold, 'finmind-free', source, **kwargs,
+                    local_census_turn=lambda _: nullcontext(), census_checkpoint=checkpoint,
+                    volatile_finmind_metadata=True, progress=events.append)
+
+    def interrupt(*args, **kwargs):
+        raise SnapshotError('interrupted after routing')
+    with monkeypatch.context() as patch:
+        patch.setattr(packed, '_install_immutable_object', interrupt)
+        with pytest.raises(SnapshotError, match='interrupted after routing'):
+            publish()
+    assert any(event['stage'] == 'saving_cached_source_hashes' for event in events)
+    info = replaced.stat()
+    replacement = source/'tmp'
+    replacement.write_bytes(b'{"rows":3}')
+    os.utime(replacement, ns=(info.st_atime_ns, info.st_mtime_ns))
+    replacement.replace(replaced)
+    original = packed._read_atomic_json_control
+    def observe(root, entry):
+        assert not entry.path.endswith('stable.json')
+        return original(root, entry)
+    with monkeypatch.context() as patch:
+        patch.setattr(packed, '_read_atomic_json_control', observe)
+        publish()
+    assert max(event.get('routed_receipts_reused', 0) for event in events) == 1
+    restored = packed.fetch_packed_snapshot(cold, tmp_path/'restored', packed.resolve_latest_packed(cold, 'finmind-free'))
+    assert (restored/'complement/receipts/stable.json').read_bytes() == stable.read_bytes()
+    assert (restored/'complement/receipts/replaced.json').read_bytes() == replaced.read_bytes()
+
+
 def test_finlab_volatile_checkpoint_reuses_source_sha_and_rejects_changed_generation(tmp_path, monkeypatch):
     from stockagent.data_sync import packed_metadata
 

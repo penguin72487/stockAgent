@@ -238,6 +238,88 @@ def test_frozen_release_verifies_without_git_and_rejects_source_change(tmp_path)
         verify_source_release(receipt, tmp_path)
 
 
+@pytest.mark.parametrize("count", [1, 8, 9, 65])
+def test_frozen_member_fifo_swap_cannot_block_before_type_check(tmp_path, monkeypatch, count):
+    import os
+    import threading
+
+    files = {f"member_{i}.py": b"origin" for i in range(count)}
+    receipt = _release(tmp_path, files)
+    name = next(reversed(files))
+    member = tmp_path / name
+    original = os.open
+    reached = []
+
+    def substitute(path, flags, *args, **kwargs):
+        if path == member:
+            reached.append(threading.current_thread() is threading.main_thread())
+            # Never let the regression test itself hang on a blocking implementation.
+            if not flags & os.O_NONBLOCK:
+                pytest.fail("blocking source open before type check")
+            assert flags & os.O_NOFOLLOW
+            member.unlink()
+            os.mkfifo(member)
+        return original(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", substitute)
+    with pytest.raises(ValueError) as caught:
+        verify_source_release(receipt, tmp_path)
+    assert str(caught.value) == f"source is not a regular file: {name}"
+    assert reached == [count <= 8]
+
+
+def test_stable_regular_hash_keeps_blocking_stream(tmp_path, monkeypatch):
+    import hashlib
+    import os
+    from stockagent.runtime_identity import stable_source_sha256
+
+    original = hashlib.file_digest
+    calls = []
+
+    def check(stream, algorithm):
+        if not os.get_blocking(stream.fileno()):
+            pytest.fail("nonblocking regular digest stream")
+        calls.append(algorithm)
+        return original(stream, algorithm)
+
+    monkeypatch.setattr(hashlib, "file_digest", check)
+    for value in (b"", b"content", bytes(range(256)) * 1025):
+        (tmp_path / "regular").write_bytes(value)
+        assert stable_source_sha256(tmp_path, "regular") == hashlib.sha256(value).hexdigest()
+    assert calls == ["sha256"] * 3
+
+
+@pytest.mark.parametrize("field", ["st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns"])
+def test_stable_source_rejects_each_changed_post_hash_field(tmp_path, monkeypatch, field):
+    import hashlib
+    from types import SimpleNamespace
+    from stockagent.runtime_identity import stable_source_sha256
+
+    member = tmp_path / "regular"
+    member.write_bytes(b"content")
+    stat, digest = Path.stat, hashlib.file_digest
+    finished = False
+
+    def mark(stream, algorithm):
+        nonlocal finished
+        result = digest(stream, algorithm)
+        finished = True
+        return result
+
+    def changed(path, *args, **kwargs):
+        info = stat(path, *args, **kwargs)
+        if finished and path == member:
+            fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+            return SimpleNamespace(**{key: getattr(info, key) + (key == field) for key in fields})
+        return info
+
+    monkeypatch.setattr(hashlib, "file_digest", mark)
+    monkeypatch.setattr(Path, "stat", changed)
+    with pytest.raises(RuntimeError, match="^source changed during observation: regular$"):
+        stable_source_sha256(tmp_path, "regular")
+    assert finished
+
+
 def test_parallel_frozen_verification_keeps_all_member_and_mutation_checks(tmp_path,monkeypatch):
     from stockagent import runtime_identity as runtime
     receipt=_release(tmp_path,{f'stockagent/module_{i:03d}.py':f'value={i}\n'.encode() for i in range(130)})

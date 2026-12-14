@@ -1,5 +1,6 @@
 """Exact service source layout from retained ZIPs. Only synthetic fixtures."""
 
+from contextlib import ExitStack
 import hashlib
 import io
 import json
@@ -14,6 +15,7 @@ import pytest
 
 from stockagent.live import service_code_release as release
 from stockagent.live import service_release_layout as candidate
+from stockagent.live import service_release_restore as restore
 from stockagent.runtime_identity import identity_sha256
 
 pytestmark = pytest.mark.skipif(
@@ -117,6 +119,40 @@ def fixture(tmp_path):
 def unpack(scratch, receipt, bundle, layout, **kwargs):
     pins = dict(receipt_sha256=sha(receipt), layout_sha256=sha(layout))
     return candidate.restore_layout(scratch, receipt, bundle, layout, **(pins | kwargs))
+
+
+def test_scoped_members_check_each_read_and_close_on_failure(fixture, monkeypatch):
+    _, _, receipt, bundle, _ = fixture
+    with pytest.raises(ValueError, match="ZIP member checksum mismatch"):
+        with ExitStack() as lifetime:
+            nodes = candidate._inventory(
+                receipt, bundle, sha(receipt), lifetime=lifetime
+            )
+            member = nodes[ENTRY].body
+            assert isinstance(member, candidate._ZipBody)
+            assert all(
+                isinstance(nodes[key].body, candidate._ZipBody) for key in EXAMPLE
+            )
+            assert member.read() == EXAMPLE[ENTRY]
+            assert nodes[EMPTY].body == b""
+            monkeypatch.setattr(member.archive, "read", lambda _: b"x" * len(member))
+            member.read()
+    assert member.archive.fp is None
+
+
+@pytest.mark.parametrize("size", [candidate._MIB, 2 * candidate._MIB + 4])
+def test_large_source_readback_bounds_reads_and_compares_to_exact_eof(size):
+    class Bounded(io.BytesIO):
+        def read(self, n=-1):
+            assert 0 < n <= candidate._MIB
+            return super().read(n)
+
+    body = b"a" * (size - 4) + b"last"
+    assert candidate._matches(Bounded(body), body)
+    for other in [body[:-1], body + b"x", body[:-1] + b"z", b"x" + body[1:]]:
+        assert not candidate._matches(Bounded(other), body)
+    assert candidate._matches(Bounded(b""), b"")
+    assert not candidate._matches(Bounded(b"x"), b"")
 
 
 def test_restores_every_member_metadata_placeholder_and_empty_directory(fixture):
@@ -508,3 +544,61 @@ def test_directory_change_during_inventory(fixture, monkeypatch):
     monkeypatch.setattr(os, "listdir", changed)
     with pytest.raises(ValueError, match="directory changed"):
         candidate.capture_layout(src, receipt, bundle, receipt_sha256=sha(receipt))
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_scratch_must_stay_private_through_readback(fixture, monkeypatch, published):
+    _, scratch, receipt, bundle, layout = fixture
+    timestamps = candidate._timestamps
+    target = scratch / "source"
+
+    def change_mode(path, nodes):
+        stamps = timestamps(path, nodes)
+        if (path == target) == published:
+            scratch.chmod(0o750)
+        return stamps
+
+    monkeypatch.setattr(candidate, "_timestamps", change_mode)
+    with pytest.raises(ValueError, match="binding changed"):
+        unpack(scratch, receipt, bundle, layout)
+    assert stat.S_IMODE(scratch.stat().st_mode) == 0o750
+    assert target.is_dir() == published
+
+
+def test_reuse_refuses_changed_child_during_destination_fsync(tmp_path, monkeypatch):
+    class Package:
+        keys = ["version"]
+
+        @staticmethod
+        def tree(rid, lifetime):
+            return restore._Tree(
+                {
+                    ".": candidate._Node(None, 0o555),
+                    "release.json": candidate._Node(b"{}", 0o444),
+                },
+                {},
+            )
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(mode=0o700)
+    fd = os.open(scratch, candidate._DIRECTORY)
+    try:
+        args = Package(), (), scratch, fd, 1
+        assert restore._publish(*args) == "created"
+        assert restore._publish(*args) == "reused"
+        leaf = scratch / "releases/version/release.json"
+        original = leaf.stat()
+        sync = os.fsync
+
+        def disturb(other):
+            sync(other)
+            if other == fd:
+                leaf.chmod(0o600)
+
+        monkeypatch.setattr(os, "fsync", disturb)
+        with pytest.raises(ValueError):
+            restore._publish(*args)
+        assert os.path.samestat(original, leaf.stat())
+        assert stat.S_IMODE(leaf.stat().st_mode) == 0o600
+    finally:
+        os.close(fd)

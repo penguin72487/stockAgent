@@ -45,10 +45,18 @@ def test_daily_retry_binds_the_last_cycle_and_terminal_step_without_scanning(tmp
         path = directory / "step_receipts" / name / (step + ".json")
         path.parent.mkdir(parents=True)
         path.write_text(json.dumps(receipt))
+    assert logs.retry_delay(tmp_path, run, now=now-timedelta(seconds=350)) == 250
+    assert logs.retry_delay(tmp_path, run, now=now-timedelta(seconds=401)) is None
+    assert logs.retry_delay(tmp_path, run, now=now) == 0
     with lock.open("a+b") as fd:
         def observe(at=now):
             return logs.deferred_daily_groups(tmp_path, run, fd.fileno(), now=at)
         assert observe() == ("coinmetrics_community",)
+        record.write_text(line.replace("coinmetrics_community", step))
+        assert observe() == ("coinmetrics_community",)
+        record.write_text(line.replace("coinmetrics_community", f"coinmetrics_community,{step}"))
+        assert not observe()
+        record.write_text(line)
         assert not observe(now - timedelta(seconds=350))
         assert not observe(now + timedelta(days=1))
         record.write_text(line.replace("coinmetrics_community", "coinmetrics_community,yahoo"))

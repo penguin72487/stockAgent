@@ -6,6 +6,7 @@ import subprocess
 
 import pytest
 
+from stockagent import runtime_identity as runtime
 from stockagent.live import service_code_release as release
 
 
@@ -34,6 +35,306 @@ def workspace(tmp_path):
 
 def prepare(root):
     return release.freeze_source(root, root / "artifacts/operations/service_code_releases")
+
+
+def _public_owner(workspace, monkeypatch, fault=None):
+    """Use the current PID's real root. Only mountinfo and cgroup are synthetic."""
+    (workspace / release.PUBLIC_ENTRYPOINT).write_text("# public fixture\n")
+    receipt = prepare(workspace)
+    for name in release.CODE_DIRS:
+        if fault == "wrong_inode" and name == "scripts":
+            continue  # Same bytes in the workspace, different inode.
+        target = workspace / name
+        target.rename(workspace / ("original-" + name))
+        target.symlink_to(receipt.parent / "source" / name, target_is_directory=True)
+    proc = Path(f"/proc/{os.getpid()}")
+    unit = release._owner("public")[0]
+    rows = []
+    for name in release.CODE_DIRS:
+        if name == "scripts" and fault == "no_mount":
+            continue
+        mode = "rw" if name == "scripts" and fault == "writable_mount" else "ro"
+        rows.append(f"1 2 3 / {workspace / name} {mode},nosuid - tmpfs tmpfs rw\n")
+    original = Path.read_text
+
+    def read(path, *args, **kwargs):
+        if path == proc / "cgroup":
+            return f"0::/system.slice/{unit}{'.other' if fault == 'wrong_unit' else ''}\n"
+        if path == proc / "mountinfo":
+            return "".join(rows)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read)
+    return receipt
+
+
+@pytest.mark.parametrize("swap", ["first", "second", "third", "shorter", "malformed"])
+def test_public_owner_receipt_identity_across_reads(workspace, monkeypatch, swap):
+    receipt = _public_owner(workspace, monkeypatch)
+    read = runtime.read_regular_bytes
+    raw = read(receipt)
+    calls = []
+    native_reads = []
+    native = Path(f"/proc/{os.getpid()}/root")
+
+    def changed(path, **kwargs):
+        if path.is_relative_to(native):
+            native_reads.append(path)
+        if path != receipt:
+            return read(path, **kwargs)
+        calls.append(path)
+        if swap == "shorter" and len(calls) == 3:
+            value = json.loads(raw)
+            del value["code"]["files"][release.PUBLIC_ENTRYPOINT]
+            return json.dumps(value, sort_keys=True).encode()
+        if swap == "malformed" and len(calls) == 3:
+            return b"{"
+        if swap == {1: "first", 2: "second", 3: "third"}.get(len(calls)):
+            return raw + b" "  # Same JSON, different signed-off bytes.
+        return raw
+
+    monkeypatch.setattr(runtime, "read_regular_bytes", changed)
+    early = swap in ("first", "second")
+    where = "during verification" if early else "before native readback"
+    with pytest.raises(RuntimeError, match=f"^frozen source receipt changed {where}$"):
+        release.verify_owner_namespace(receipt, workspace, os.getpid(), role="public")
+    assert len(calls) == (2 if early else 3)
+    assert not native_reads
+
+
+@pytest.mark.parametrize("fault,expected", [
+    (None, None),
+    ("wrong_unit", "namespace readback is not the native public gateway process"),
+    ("no_mount", "native source/live-input mount has wrong access mode"),
+    ("writable_mount", "native source/live-input mount has wrong access mode"),
+    ("wrong_inode", "native owner is not bound to the frozen source"),
+    ("native_changed", "native owner is not bound to the frozen source"),
+    ("unmounted_changed", "code release source mismatch: train.py"),
+])
+def test_public_owner_receipt_native_boundaries(workspace, monkeypatch, fault, expected):
+    import hashlib
+    import re
+
+    receipt = _public_owner(workspace, monkeypatch, fault)
+    source = receipt.parent / "source"
+    read = runtime.read_regular_bytes
+    native = Path(f"/proc/{os.getpid()}/root") / str(workspace).lstrip("/")
+    observed = []
+
+    def observe(path, **kwargs):
+        body = read(path, **kwargs)
+        if path.is_relative_to(native):
+            name = path.relative_to(native).as_posix()
+            observed.append(name)
+            if fault == "native_changed" and name == release.PUBLIC_ENTRYPOINT:
+                return body[::-1]
+        return body
+
+    monkeypatch.setattr(runtime, "read_regular_bytes", observe)
+    if fault == "unmounted_changed":
+        member = source / release.FORMAL_HISTORY_ENTRYPOINT
+        member.chmod(0o644)
+        member.write_text("# drift\n")
+        member.chmod(0o444)
+    if expected:
+        with pytest.raises(ValueError, match="^" + re.escape(expected) + r"(?:: |$)"):
+            release.verify_owner_namespace(receipt, workspace, os.getpid(), role="public")
+        if fault == "native_changed":
+            assert release.PUBLIC_ENTRYPOINT in observed
+        return
+    proof = release.verify_owner_namespace(receipt, workspace, os.getpid(), role="public")
+    names = set(json.loads(read(receipt))["code"]["files"])
+    omitted = {release.ENTRYPOINT, release.FORMAL_HISTORY_ENTRYPOINT}
+    assert release.PUBLIC_ENTRYPOINT in observed and set(observed) == names - omitted
+    assert set(proof["sealed_unmounted_entrypoints"]) == omitted
+    assert proof["receipt_sha256"] == hashlib.sha256(read(receipt)).hexdigest()
+    assert proof["verified_file_count"] == len(names)
+    assert proof["native_file_count"] == len(observed) == len(names - omitted)
+    assert proof["native_python_pid"] == os.getpid() and proof["readonly_mounts_verified"] is True
+
+
+@pytest.mark.parametrize("fault", [
+    "extra", "hidden", "broken_link", "redirected_directory", "fifo", "writable_file",
+    "writable_directory", "external_hardlink", "mode_after_inventory",
+])
+def test_public_owner_receipt_independent_walks(workspace, monkeypatch, fault):
+    receipt = prepare(workspace)
+    source = receipt.parent / "source"
+    directory = source / "stockagent"
+    member = directory / "live/example.py"
+    directory.chmod(0o755)
+    if fault in ("extra", "hidden"):
+        (directory / (".unlisted" if fault == "hidden" else "extra.py")).touch(mode=0o444)
+    elif fault == "broken_link":
+        (directory / "broken").symlink_to("absent")
+    elif fault == "redirected_directory":
+        (directory / "live").rename(directory / "other")
+        (directory / "live").symlink_to("other", target_is_directory=True)
+    elif fault == "fifo":
+        os.mkfifo(directory / "fifo", mode=0o444)
+    elif fault == "writable_file":
+        member.chmod(0o644)
+    elif fault == "external_hardlink":
+        (workspace / "alias").hardlink_to(member)
+    if fault != "writable_directory":
+        directory.chmod(0o555)
+    if fault == "mode_after_inventory":
+        read = runtime.read_regular_bytes
+
+        def after_inventory(path, **kwargs):
+            data = read(path, **kwargs)
+            if path == source / release.SERVICE_DIR / ".env":
+                member.chmod(0o644)
+            return data
+
+        monkeypatch.setattr(runtime, "read_regular_bytes", after_inventory)
+    inventory = "unrecorded/missing frozen source members"
+    metadata = "frozen code is mutable, linked or escaped"
+    if fault in ("broken_link", "redirected_directory"):
+        reasons = {inventory, metadata}  # Earlier rejection by a non-following inventory is valid.
+    else:
+        reasons = {inventory if fault in ("extra", "hidden") else metadata}
+    with pytest.raises(ValueError) as caught:
+        release.verify_frozen_source(receipt, workspace)
+    assert str(caught.value) in reasons
+
+
+@pytest.mark.parametrize("fault", ["hidden", "replaced_directory", "same_bytes", "unmounted", "empty_directory"])
+def test_public_owner_receipt_change_between_walks(workspace, monkeypatch, fault):
+    receipt = _public_owner(workspace, monkeypatch)
+    source = receipt.parent / "source"
+    read = runtime.read_regular_bytes
+    changed = []
+
+    def after_inventory(path, **kwargs):
+        data = read(path, **kwargs)
+        if path != source / release.SERVICE_DIR / ".env":
+            return data
+        changed.append(True)
+        if fault == "empty_directory":
+            target = source / release.SERVICE_DIR / "models"
+        elif fault == "replaced_directory":
+            target = source / "stockagent/live"
+        elif fault == "unmounted":
+            target = source / release.FORMAL_HISTORY_ENTRYPOINT
+        else:
+            target = source / "scripts" / (".new" if fault == "hidden" else "example.sh")
+        target.parent.chmod(0o755)
+        try:
+            if fault in ("replaced_directory", "empty_directory"):
+                # Moving a directory across parents also changes its '..' entry.
+                target.chmod(0o755)
+                target.rename(workspace / "saved")
+                (workspace / "saved").chmod(0o555)
+                target.mkdir(mode=0o555)
+            elif fault == "hidden":
+                target.touch(mode=0o444)
+            else:
+                replacement = workspace / "replacement"
+                replacement.write_bytes(read(target) if fault == "same_bytes" else b"# drift\n")
+                replacement.chmod(0o444)
+                replacement.replace(target)
+        finally:
+            target.parent.chmod(0o555)
+        return data
+
+    monkeypatch.setattr(runtime, "read_regular_bytes", after_inventory)
+    with pytest.raises(ValueError, match="^frozen source inventory changed during verification$"):
+        if fault == "replaced_directory":
+            # The frozen verifier must catch this even without a later native stat.
+            release.verify_frozen_source(receipt, workspace)
+        else:
+            release.verify_owner_namespace(receipt, workspace, os.getpid(), role="public")
+    assert changed == [True]
+
+
+@pytest.mark.parametrize("fault", ["fifo", "symlink", "same_bytes", "placeholder", "late_replace"])
+def test_regular_release_reader_rejects_wrong_file_generation(tmp_path, monkeypatch, fault):
+    import errno
+
+    target = tmp_path / "member"
+    target.write_bytes(b"synthetic")
+    original = target.stat()
+    assert runtime.read_regular_bytes(target, expected=original) == b"synthetic"
+    replacement = tmp_path / "copy"
+    replacement.write_bytes(target.read_bytes())
+    if fault == "fifo":
+        real = os.open
+
+        def guarded(path, flags, *args, **kwargs):
+            if path == target:
+                if not flags & os.O_NONBLOCK:
+                    pytest.fail("blocking release read")
+                assert flags & os.O_NOFOLLOW
+                target.unlink()
+                os.mkfifo(target)
+            return real(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", guarded)
+        with pytest.raises(ValueError, match="^release input is not a regular file$"):
+            runtime.read_regular_bytes(target, expected=original)
+    elif fault == "symlink":
+        target.unlink()
+        target.symlink_to(replacement)
+        with pytest.raises(OSError) as caught:
+            runtime.read_regular_bytes(target)
+        assert caught.value.errno == errno.ELOOP
+    elif fault == "same_bytes":
+        replacement.replace(target)
+        with pytest.raises(RuntimeError, match="^release input changed before open$"):
+            runtime.read_regular_bytes(target, expected=original)
+    elif fault == "placeholder":
+        with pytest.raises(ValueError, match="^live input placeholder contains copied data$"):
+            runtime.read_regular_bytes(target, empty=True)
+    else:
+        real = Path.lstat
+        fired = []
+
+        def change(path, *args, **kwargs):
+            if path == target and not fired:
+                fired.append(True)
+                replacement.replace(target)
+            return real(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "lstat", change)
+        with pytest.raises(RuntimeError, match="^release input changed during read$"):
+            runtime.read_regular_bytes(target)
+        assert fired
+
+
+def test_recovery_bundle_verification_streams_and_detects_replacement(workspace, monkeypatch):
+    import hashlib
+
+    receipt = prepare(workspace)
+    bundle = receipt.parent / "source.zip"
+    expected = release.verify_frozen_source(receipt, workspace)
+    read_bytes = Path.read_bytes
+    digest = hashlib.file_digest
+
+    def guarded(path):
+        if path == bundle:
+            pytest.fail("full ZIP read while verifying a frozen release")
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", guarded)
+    assert release.verify_frozen_source(receipt, workspace) == expected
+
+    def replace_same_content(stream, *args, **kwargs):
+        result = digest(stream, *args, **kwargs)
+        if os.path.samestat(os.fstat(stream.fileno()), bundle.lstat()):
+            replacement = workspace / "replacement.zip"
+            replacement.write_bytes(read_bytes(bundle))
+            replacement.chmod(0o444)
+            bundle.parent.chmod(0o755)
+            try:
+                replacement.replace(bundle)
+            finally:
+                bundle.parent.chmod(0o555)
+        return result
+
+    monkeypatch.setattr(hashlib, "file_digest", replace_same_content)
+    with pytest.raises(RuntimeError, match="changed during observation"):
+        release.verify_frozen_source(receipt, workspace)
 
 
 def test_workspace_edits_do_not_invalidate_or_mutate_pinned_source(workspace):
@@ -497,13 +798,13 @@ def test_verification_capsule_detects_concurrent_workspace_change(workspace, mon
     path = workspace / "test/test_example.py"
     path.parent.mkdir()
     path.write_text("# first\n")
-    read = Path.read_bytes
+    read = release._read_source_bytes
     def mutate(target):
         body = read(target)
         if target == path:
             target.write_text("# second\n")
         return body
-    monkeypatch.setattr(Path, "read_bytes", mutate)
+    monkeypatch.setattr(release, "_read_source_bytes", mutate)
     with pytest.raises(RuntimeError, match="changed during freeze"):
         release.freeze_probe_inputs(workspace, roots=("test",))
 
@@ -514,7 +815,7 @@ def test_explicit_probe_members_ignore_unrelated_churn_not_selected_changes(work
     selected.parent.mkdir()
     selected.write_text("# selected dependency\n")
     other.write_text("# unrelated worker\n")
-    read = Path.read_bytes
+    read = release._read_source_bytes
     def change_unrelated(path):
         if path == other:
             raise AssertionError("unrelated file must not enter this verification read")
@@ -522,20 +823,20 @@ def test_explicit_probe_members_ignore_unrelated_churn_not_selected_changes(work
         if path == selected:
             other.write_text("# concurrent unrelated next revision\n")
         return body
-    monkeypatch.setattr(Path, "read_bytes", change_unrelated)
+    monkeypatch.setattr(release, "_read_source_bytes", change_unrelated)
     receipt = release.freeze_probe_inputs(workspace, roots=("test",),
                                          include_files=("test/test_selected.py",))
     proof = release.verify_probe_inputs(receipt, workspace)
     assert list(proof["files"]) == ["test/test_selected.py"]
     assert proof["selection"]["files"] == ["test/test_selected.py"]
     assert not (receipt.parent / "source/test/test_unrelated.py").exists()
-    monkeypatch.setattr(Path, "read_bytes", read)
+    monkeypatch.setattr(release, "_read_source_bytes", read)
     def change_selected(path):
         body = read(path)
         if path == selected:
             selected.write_text("# changed selected dependency\n")
         return body
-    monkeypatch.setattr(Path, "read_bytes", change_selected)
+    monkeypatch.setattr(release, "_read_source_bytes", change_selected)
     with pytest.raises(RuntimeError, match="changed during freeze"):
         release.freeze_probe_inputs(workspace, roots=("test",), include_files=("test/test_selected.py",))
 
@@ -675,6 +976,136 @@ def test_no_untracked_credentials_or_symlinked_sources_enter_release(workspace):
         prepare(workspace)
 
 
+@pytest.mark.parametrize("point", ["advance", "preview", "current", "empty", "rollback", "engine"])
+def test_public_pin_rechecks_receipt_bytes_before_commit(workspace, tmp_path, monkeypatch, point):
+    """The same JSON value with different bytes still requires a fresh admission."""
+    import fcntl
+    from types import SimpleNamespace
+
+    base = prepare(workspace)
+    child = release.freeze_source(workspace, base.parent.parent,
+                                  base_receipt=base, include_sources=(release.ENTRYPOINT,))
+    current, candidate = (child, base) if point == "rollback" else (base, child)
+    role = "engine" if point == "engine" else "public"
+    dropin = tmp_path / "test.conf"
+    if point == "empty":
+        current = None
+    if current is not None:
+        dropin.write_text(release.render_drop_in(current, workspace, role=role))
+    original = None if current is None else dropin.read_bytes()
+    target = current if point in ("current", "rollback") else candidate
+    altered = []
+
+    def change():
+        body = target.read_bytes()
+        target.chmod(0o600)
+        target.write_bytes(body + b" ")
+        target.chmod(0o444)
+        assert target.read_bytes() != body and json.loads(body) == json.loads(target.read_bytes())
+        altered.append(target)
+
+    original_verify = release.verify_frozen_source
+
+    def after_verification(*args, **kw):
+        proof = original_verify(*args, **kw)
+        if point == "advance" and not altered:
+            change()
+        return proof
+
+    def command(cmd, **kwargs):
+        if cmd[:2] == ["systemctl", "cat"]:
+            return SimpleNamespace(stdout="[Service]\nExecStart=/bin/true\n")
+        if cmd[:2] == ["systemd-analyze", "verify"]:
+            if point != "advance":
+                change()
+            return SimpleNamespace(returncode=0)
+        pytest.fail("changed receipt reached the service manager")
+
+    monkeypatch.setattr(release, "verify_frozen_source", after_verification)
+    monkeypatch.setattr(release.subprocess, "run", command)
+    monkeypatch.setattr(release, "atomic_write_text", lambda *a, **k: pytest.fail("changed receipt reached pin write"))
+    with pytest.raises(RuntimeError, match="receipt changed"):
+        release.install_drop_in(candidate, workspace, dropin, role=role, expected_previous=current,
+                                rollback_from=current if point == "rollback" else None)
+    assert altered == [target]
+    if current is None:
+        assert not dropin.exists()
+    else:
+        assert dropin.read_bytes() == original
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.parametrize("operation", ["overlay", "formal"])
+def test_public_receipt_pins_extra_reads(workspace, monkeypatch, operation):
+    base = prepare(workspace)
+    verify = release.verify_frozen_source
+    changed = []
+
+    def drift(*args, **kwargs):
+        proof = verify(*args, **kwargs)
+        if not changed:
+            base.chmod(0o600)
+            base.write_bytes(base.read_bytes() + b" ")
+            base.chmod(0o444)
+            changed.append(base)
+        return proof
+
+    monkeypatch.setattr(release, "verify_frozen_source", drift)
+    monkeypatch.setattr(release.subprocess, "run", lambda *a, **k: pytest.fail("drift reached dependent process"))
+    with pytest.raises(RuntimeError, match="receipt changed"):
+        if operation == "overlay":
+            release.freeze_source(workspace, base.parent.parent,
+                                  base_receipt=base, include_sources=(release.ENTRYPOINT,))
+        else:
+            release.run_in_namespace(base, workspace, ["-c", "pass"], verify_formal_entrypoint=True)
+    assert changed == [base]
+
+
+@pytest.mark.parametrize("kind", ["exact", "larger", "negative", "boolean", "oversize_sparse"])
+def test_regular_reader_length_limit(tmp_path, kind):
+    file = tmp_path / "receipt"
+    file.write_bytes(b"{}")
+    if kind == "exact":
+        assert runtime.read_regular_bytes(file, maximum=2) == b"{}"
+        return
+    if kind == "oversize_sparse":
+        with file.open("wb") as stream:
+            stream.truncate(8 * 1024**2 + 1)
+    limit = {"larger": 1, "negative": -1, "boolean": True, "oversize_sparse": 8 * 1024**2}[kind]
+    with pytest.raises(ValueError, match="(limit|oversized)"):
+        runtime.read_regular_bytes(file, maximum=limit)
+
+
+@pytest.mark.parametrize("kind", ["fifo", "symlink", "hardlink"])
+def test_seal_control_refuses_special_or_aliased_file(tmp_path, monkeypatch, kind):
+    path = tmp_path / "release.json"
+    other = tmp_path / "other"
+    other.write_bytes(b"unchanged")
+    other.chmod(0o600)
+    if kind == "fifo":
+        os.mkfifo(path)
+        original = os.open
+
+        def guarded(name, flags, *args, **kwargs):
+            if name == path and not flags & os.O_NONBLOCK:
+                pytest.fail("blocking FIFO open")
+            return original(name, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", guarded)
+        monkeypatch.setattr(Path, "open", lambda *a, **kw: pytest.fail("blocking path open"))
+    elif kind == "symlink":
+        path.symlink_to(other)
+    else:
+        path.hardlink_to(other)
+    with pytest.raises((OSError, ValueError)):
+        release._seal_control_file(path)
+    assert other.stat().st_mode & 0o777 == 0o600
+
+
 def test_cutover_namespace_flag_cannot_apply_to_execution_owner(monkeypatch):
     from scripts import reload_tw_day_trade_services_if_flat as reload
     monkeypatch.setattr("sys.argv", ["reload", "--engine-only", "--source-release", "release.json"])
@@ -745,6 +1176,105 @@ def test_install_validates_replacement_and_restores_only_own_config(workspace, t
     assert not any("restart" in command for command in calls)
 
 
+@pytest.mark.parametrize("role", ["discord", "engine", "public"])
+@pytest.mark.parametrize("case", ["new_pin", "missing", "different", "busy", "preview"])
+def test_install_rejects_changed_or_busy_previous_pin(workspace, tmp_path, monkeypatch, role, case):
+    import fcntl
+    from types import SimpleNamespace
+
+    expected = prepare(workspace)
+    other = prepare(workspace)
+    candidate = expected
+    prior = None if case == "new_pin" else expected
+    actual = None if case == "missing" else other if case in ("new_pin", "different") else expected
+    dropin = tmp_path / "unit.service.d" / "code.conf"
+    dropin.parent.mkdir()
+    if actual is not None:
+        dropin.write_text(release.render_drop_in(actual, workspace, role=role))
+    commands = []
+
+    def run(command, **kw):
+        assert case == "preview"
+        commands.append(command[0])
+        if command[:2] == ["systemctl", "cat"]:
+            return SimpleNamespace(stdout="[Service]\nExecStart=/bin/true\n")
+        if command[:2] == ["systemd-analyze", "verify"]:
+            dropin.write_text(release.render_drop_in(other, workspace, role=role))
+            return SimpleNamespace(returncode=0)
+        pytest.fail("a changed pin must not reach daemon reload")
+
+    monkeypatch.setattr(release.subprocess, "run", run)
+    fd = os.open(dropin.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        if case == "busy":
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(BlockingIOError if case == "busy" else ValueError) as failure:
+            release.install_drop_in(candidate, workspace, dropin, role=role, expected_previous=prior)
+    finally:
+        os.close(fd)
+    assert not hasattr(failure.value, "unit_rollback_verified")
+    assert commands == (["systemctl", "systemd-analyze"] if case == "preview" else [])
+    remaining = other if case == "preview" else actual
+    assert release.configured_release(workspace, dropin, role=role) == remaining
+
+
+@pytest.mark.parametrize("existing", [True, False])
+@pytest.mark.parametrize("fault", ["transient", "persistent", "reload", "third_party", "during_read", "atomic"])
+def test_pin_failure_requires_fresh_readback_before_claiming_rollback(
+        workspace, tmp_path, monkeypatch, existing, fault):
+    from types import SimpleNamespace
+
+    old = prepare(workspace) if existing else None
+    candidate = prepare(workspace)
+    other = prepare(workspace)
+    dropin = tmp_path / "probe.conf"
+    if old:
+        dropin.write_text(release.render_drop_in(old, workspace))
+    attempts = []
+    writes = release.atomic_write_text
+
+    def uncertain_write(*args, **kwargs):
+        writes(*args, **kwargs)
+        raise OSError("directory sync uncertain")
+
+    def manager(cmd, **kwargs):
+        if cmd[:2] == ["systemctl", "cat"]:
+            return SimpleNamespace(stdout="[Service]\nExecStart=/bin/true\n")
+        if cmd[:2] == ["systemd-analyze", "verify"]:
+            return SimpleNamespace(returncode=0)
+        if cmd == ["systemctl", "daemon-reload"]:
+            attempts.append(True)
+            if len(attempts) == 2 and fault == "reload":
+                raise subprocess.CalledProcessError(1, cmd)
+            return SimpleNamespace(returncode=0)
+        assert cmd[0] == "busctl" and cmd[-1] in ("BindPaths", "BindReadOnlyPaths")
+        if len(attempts) == 1 and fault == "third_party":
+            dropin.write_text(release.render_drop_in(other, workspace))
+        elif len(attempts) == 2 and fault == "during_read":
+            dropin.write_text(release.render_drop_in(other, workspace))
+        selected = old if fault != "persistent" else candidate
+        bindings = [] if selected is None else release.mount_bindings(selected, workspace)
+        rows = [[str(src), str(dst), False, 16384] for src, dst, ro in bindings
+                if ro == (cmd[-1] == "BindReadOnlyPaths")]
+        if len(attempts) == 1:
+            rows = []  # A real reload can still yield an incomplete mount set.
+        return SimpleNamespace(stdout=json.dumps({"type": "a(ssbt)", "data": rows}))
+
+    monkeypatch.setattr(release.subprocess, "run", manager)
+    if fault == "atomic":
+        monkeypatch.setattr(release, "atomic_write_text", uncertain_write)
+    with pytest.raises(OSError if fault == "atomic" else ValueError) as failure:
+        release.install_drop_in(candidate, workspace, dropin)
+    assert failure.value.unit_rollback_verified is (fault == "transient")
+    if fault == "atomic":
+        assert not attempts
+    else:
+        assert failure.value.unit_rollback_had_pin is existing
+        assert len(attempts) == (1 if fault == "third_party" else 2)
+        expected = other if fault in ("third_party", "during_read") else old
+        assert release.configured_release(workspace, dropin) == expected
+
+
 @pytest.mark.parametrize('seconds',[True,0,-1,601,1.5])
 def test_invalid_unit_verification_budget_rejects_before_source_or_service_operations(tmp_path,monkeypatch,seconds):
     monkeypatch.setattr(release,'verify_frozen_source',lambda *_a:pytest.fail('invalid timeout reached source verification'))
@@ -776,7 +1306,8 @@ def test_namespace_control_never_follows_a_link_or_unbounded_file(workspace, tmp
         release.configured_release(workspace, dropin)
 
 
-@pytest.mark.parametrize("fault", [None, "quoted", "missing", "shadow", "readonly", "optional", "schema"])
+@pytest.mark.parametrize("fault", [None, "quoted", "missing", "shadow", "readonly", "optional",
+                                   "schema", "nonrecursive", "flag_overflow", "bool_flags"])
 def test_parsed_manager_readback_rejects_semantically_wrong_mounts(workspace, monkeypatch, fault):
     from types import SimpleNamespace
     receipt = prepare(workspace)
@@ -795,6 +1326,8 @@ def test_parsed_manager_readback_rejects_semantically_wrong_mounts(workspace, mo
                              str(workspace / release.SERVICE_DIR / "markets"), False, 0])
             elif fault == "optional":
                 rows[0][2] = True
+            elif fault in ("nonrecursive", "flag_overflow", "bool_flags"):
+                rows[0][3] = {"nonrecursive": 0, "flag_overflow": 2**64, "bool_flags": True}[fault]
         return SimpleNamespace(stdout=json.dumps({"type": "wrong" if fault == "schema" else "a(ssbt)", "data": rows}))
     monkeypatch.setattr(release.subprocess, "run", read)
     if fault:

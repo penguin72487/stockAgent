@@ -504,7 +504,7 @@ def test_long_freshness_observation_keeps_each_canonical_ack_call_within_its_ten
 
 
 @pytest.mark.parametrize("damage", [None, "journal_ahead", "state_ahead", "wrong_ack", "owner_changed"])
-def test_preserving_stop_boundary_requires_the_exact_frozen_commit_and_always_thaws(tmp_path, monkeypatch, damage):
+def test_preserving_stop_boundary_requires_the_exact_frozen_commit_and_thaws_only_its_writer(tmp_path, monkeypatch, damage):
     from stockagent.live import tw_day_trade_service_sync as sync_module
     state, bot, sync = receipts()
     now = NOW.replace(hour=20)
@@ -527,24 +527,84 @@ def test_preserving_stop_boundary_requires_the_exact_frozen_commit_and_always_th
     owner_calls = []
     def owner(_):
         owner_calls.append(1)
-        return {**original_owner, "InvocationID": "changed"} if damage == "owner_changed" and len(owner_calls) > 1 else original_owner
+        return {**original_owner, "InvocationID": "changed"} if damage == "owner_changed" and len(owner_calls) > 2 else original_owner
     monkeypatch.setattr(reload, "owner", owner)
     monkeypatch.setattr(reload, "wait_for_stopped_engine", lambda: None)
     monkeypatch.setattr(reload, "journal_generation_fence", lambda *_: {"exact": True})
     calls = []
     monkeypatch.setattr(reload.subprocess, "run", lambda args, **kw: calls.append(args))
+    monkeypatch.setattr(reload, "_writer_observation", lambda: ((456, 1), "T" if calls else "S"))
     if damage:
         with pytest.raises((ValueError, RuntimeError)):
             with reload.committed_engine_boundary(): pytest.fail("invalid boundary was accepted")
     else:
         with reload.committed_engine_boundary() as values:
             assert values[0] == state and values[3]["preserve_open_inventory"] is True
-    assert calls == [["systemctl", "kill", "--kill-whom=all", "--signal=SIGSTOP", reload.SERVICES[1]],
-                     ["systemctl", "kill", "--kill-whom=all", "--signal=SIGCONT", reload.SERVICES[1]]]
+    signals = ["SIGSTOP"] if damage == "owner_changed" else ["SIGSTOP", "SIGCONT"]
+    assert calls == [["systemctl", "kill", "--kill-whom=all", "--signal=" + sig, reload.SERVICES[1]]
+                     for sig in signals]
     if damage != "owner_changed":
         # A real stopped commit lets the existing canonical observer wait for
         # the unchanged Discord owner's next status publish (not just 1s).
         assert len(ack_timeouts) == 1 and 7 < ack_timeouts[0] <= 8
+
+
+@pytest.mark.parametrize("scenario", [
+    "window", "preexisting", "missing_id", "replaced_before", "delivered", "timeout_running",
+    "reused_pid", "new_invocation", "lost_observation", "resume_timeout",
+])
+def test_preserving_signal_delivery_requires_same_suspended_writer(monkeypatch, scenario):
+    calls = []
+    reads = []
+    problem = TimeoutError("unconfirmed suspension")
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.replace(hour=8 if scenario == "window" else 19, minute=30)
+
+    def observe():
+        reads.append(1)
+        if calls and scenario == "lost_observation":
+            raise OSError("identity unavailable")
+        state = "T" if scenario == "preexisting" or calls and scenario != "timeout_running" else "S"
+        return (321, 99 if calls and scenario == "reused_pid" else 98), state
+
+    def owner(unit):
+        assert unit == reload.SERVICES[1]
+        changed = (scenario == "replaced_before" and reads or scenario == "new_invocation" and calls)
+        return {"MainPID": "123", "ActiveState": "active",
+                "InvocationID": "" if scenario == "missing_id" else "other" if changed else "incumbent"}
+
+    def send(command, **kw):
+        assert command[:3] == ["systemctl", "kill", "--kill-whom=all"]
+        calls.append(command[3])
+        if len(calls) == 1:
+            raise problem
+        if scenario == "resume_timeout":
+            raise OSError("resume timeout")
+
+    monkeypatch.setattr(reload, "datetime", Clock)
+    monkeypatch.setattr(reload, "owner", owner)
+    monkeypatch.setattr(reload, "_writer_observation", observe)
+    monkeypatch.setattr(reload.subprocess, "run", send)
+    with pytest.raises((ValueError, RuntimeError, TimeoutError)) as failure:
+        with reload.committed_engine_boundary():
+            pytest.fail("unconfirmed freeze")
+    if scenario in {"window", "preexisting", "missing_id", "replaced_before"}:
+        assert not calls
+    else:
+        assert failure.value is problem
+        assert calls == ["--signal=SIGSTOP"] + (["--signal=SIGCONT"] if scenario in {"delivered", "resume_timeout"} else [])
+        if scenario in {"lost_observation", "reused_pid", "resume_timeout"}:
+            assert "resume unverified" in problem.__notes__[0]
+
+
+def test_native_writer_identity_checks_real_stat_shape_with_closing_parenthesis(monkeypatch):
+    from stockagent.live import service_code_release
+    monkeypatch.setattr(service_code_release, "native_owner_pid", lambda *a, **kw: 321)
+    monkeypatch.setattr(Path, "read_text", lambda p: "321 (name) x) T " + "0 " * 18 + "4567 0 0")
+    assert reload._writer_observation() == ((321, 4567), "T")
 
 
 @pytest.mark.parametrize("damage", [None, "caught", "ignored", "blocked"])
@@ -1151,7 +1211,9 @@ def test_control_wait_uses_existing_lease_and_never_restarts_when_busy(tmp_path,
                                     "reported_current_code", "journal_fatal", "journal_pending", "slow_prefix_check",
                                     "heartbeat_boundary_after_prefix",
                                     "code_changed_during_start", "pinned_changed_during_start", "pin_install_failed",
-                                    "source_update_pending", "engine_workspace_changed"])
+                                    "prior_pin_replaced", "pin_after_preview", "owner_after_preview",
+                                    "protected_after_preview",
+                                    "clock_after_preview", "source_update_pending", "engine_workspace_changed"])
 def test_apply_restarts_only_selected_owner_and_requires_independent_acceptance(tmp_path, monkeypatch, failure, engine_only, code_only, pinned, engine_pinned, read_model_only=False):
     from contextlib import contextmanager, nullcontext
     from types import SimpleNamespace
@@ -1274,8 +1336,34 @@ def test_apply_restarts_only_selected_owner_and_requires_independent_acceptance(
     restarts = []
     selected = reload.SERVICES[int(engine_only)]
 
+    late_change = [False]
+    configured = service_code_release.configured_release
+    write = reload.atomic_write_json
+
+    def persist(path, data, **kwargs):
+        write(path, data, **kwargs)
+        if data.get("status") != "reloading":
+            return
+        if failure == "prior_pin_replaced" or data.get("restart_requested") is True:
+            late_change[0] = True
+        if failure == "clock_after_preview" and late_change[0]:
+            edge = now.replace(hour=8, minute=30 if engine_only else 59, second=45)
+            Clock.offset_seconds = int((edge - now).total_seconds())
+
+    def pin_at(*a, **options):
+        if (late_change[0] and failure in {"prior_pin_replaced", "pin_after_preview"}
+                and options.get("role", "discord") == ("engine" if engine_only else "discord")):
+            return tmp_path / "successor.json"
+        return configured(*a, **options)
+
+    monkeypatch.setattr(reload, "atomic_write_json", persist)
+    monkeypatch.setattr(service_code_release, "configured_release", pin_at)
+
     def owner(service):
         changed = bool(restarts) and (service == selected or failure == "protected_changed")
+        changed = changed or late_change[0] and service == selected and failure == "owner_after_preview"
+        if failure == "protected_after_preview" and late_change[0] and service == reload.SERVICES[int(not engine_only)]:
+            changed = True
         return {"ActiveState": "active", "MainPID": "200" if changed else "100",
                 "InvocationID": "new" if changed else "original"}
 
@@ -1367,6 +1455,20 @@ def test_apply_restarts_only_selected_owner_and_requires_independent_acceptance(
         return
     assert result["source_read_admission_required"] is not source_exempt
     assert result["data_or_gpu_readiness_claim"] is not code_only
+    if failure in {"prior_pin_replaced", "pin_after_preview", "owner_after_preview", "protected_after_preview",
+                   "clock_after_preview"}:
+        assert late_change[0] and not restarts and not result["restart_requested"]
+        assert result["status"] == "blocked"
+        if failure == "prior_pin_replaced":
+            assert not installs
+        if failure == "clock_after_preview":
+            assert result["error_type"] == "ValueError"
+            assert ("off-session" if engine_only else "protection window") in result["error"]
+        else:
+            assert result["error_type"] == "RuntimeError"
+            owner_changed = failure in {"owner_after_preview", "protected_after_preview"}
+            assert ("owner changed" if owner_changed else "pin changed") in result["error"]
+        return
     if engine_only and preflight_mismatch or code_only and failure == "reported_current_code":
         assert not restarts and not result["restart_requested"]
         assert result["status"] == "blocked" and ("code admission" in result["error"] or "code drift" in result["error"])
@@ -1403,7 +1505,9 @@ def test_apply_restarts_only_selected_owner_and_requires_independent_acceptance(
             assert set(result["ledger_inputs"]) == (set(reload.FINANCIAL_JOURNALS) if read_model_only else set(FILENAMES))
             if read_model_only:
                 assert set(result["protected_journal_generations"]["files"]) == set(FILENAMES) - set(reload.FINANCIAL_JOURNALS)
-            assert installs[-1][1] == {"role": "engine"}
+            assert installs[-1][1] == {"role": "engine", "expected_previous": engine_path}
+        if pinned and not engine_only:
+            assert installs[0][1] == {"expected_previous": path}
         assert result["inventory_restored_exactly"] is engine_only
         assert result["protected_before"] == result["protected_after"]
         if engine_only:
@@ -1635,3 +1739,35 @@ def test_plan_uses_original_coherent_pair_not_three_independent_reads(tmp_path, 
     assert reload.main() == (0 if matched else 75)
     assert len(observations) == 1 and 0 < observations[0][1]["timeout_seconds"] <= 5.
     assert json.loads(output.read_text())["restart_requested"] is False
+
+
+@pytest.mark.parametrize("case, expected", [
+    ("unverified", False), ("unmarked", None), ("mismatch", None), ("replaced", None),
+    ("valid", True), ("bad_type", None), ("before_change", None),
+])
+def test_install_failure_receipt_is_scoped_to_the_same_prior_pin(monkeypatch, case, expected):
+    key = "previous_engine_code_drop_in"
+    receipt = {key: "expected"}
+    controls = iter(["other" if case=="before_change" else "expected",
+                     "other" if case=="replaced" else "expected"])
+    monkeypatch.setattr(reload, "_previous_pin", lambda *_: next(controls))
+
+    def install(*args, **kwargs):
+        if case=="before_change":
+            pytest.fail("changed control reached install")
+        error = OSError("injected")
+        if case!="unmarked":
+            error.unit_rollback_verified = 1 if case=="bad_type" else case!="unverified"
+            error.unit_rollback_had_pin = case!="mismatch"
+        raise error
+
+    with pytest.raises((RuntimeError, OSError)):
+        reload._install_pin(receipt, install, Path("/candidate"), role="engine")
+    report = receipt["unit_pin_failure"]
+    assert report["unit_rollback_verified"] is expected
+    assert report["stage"] == "install" and report["role"] == "engine"
+    assert not report["service_restore_verified"]
+    receipt = {"parsed_unit_code_configuration": {"parsed_unit_bindings_verified": True}}
+    reload._record_incomplete_pin(receipt)
+    assert receipt["unit_pin_failure"] == dict(role="discord", stage="after_install", unit_rollback_verified=None,
+                                              unit_rollback_had_pin=None, service_restore_verified=False)

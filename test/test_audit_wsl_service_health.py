@@ -60,6 +60,22 @@ def test_inventory_batches_disjoint_control_lists_and_keeps_last_trigger():
     assert result['loaded_services'] == 1
 
 
+def test_only_local_installed_inventory_can_bypass_manager_in_its_mount_namespace(monkeypatch):
+    from types import SimpleNamespace
+    seen = []
+    monkeypatch.setattr(audit.subprocess, 'run', lambda args, **kw:
+                        seen.append((args,kw['timeout'])) or SimpleNamespace(stdout='[]'))
+    monkeypatch.setattr(audit.os, 'geteuid', lambda: 0)
+    monkeypatch.setattr(audit.os, 'readlink', lambda _: 'mnt:[10]')
+    for cmd in ('list-unit-files','list-units','list-timers','show'):
+        audit.run_local(['systemctl',cmd])
+    assert seen[0]==(['systemctl','list-unit-files','--root=/'],60)
+    assert all('--root=/' not in args and timeout==20 for args,timeout in seen[1:])
+    monkeypatch.setattr(audit.os, 'readlink', lambda path: path)
+    audit.run_local(['systemctl','list-unit-files'])
+    assert '--root=/' not in seen[-1][0]
+
+
 def test_partial_lookup_not_empty_success():
     def run(args):
         if args[1] == 'list-units':
