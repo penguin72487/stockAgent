@@ -7165,6 +7165,19 @@ def _download_settlement_defaults(spec: DatasetSpec, args: argparse.Namespace, r
         return DownloadResult(spec.name, "up_to_date", prior_rows, str(path) if prior_rows else None,
                               coverage_complete=bool(prior_rows))
 
+    # A range containing only confirmed non-clearing dates has no new
+    # settlement totals. Preserve the actual last observation and cursor.
+    # Weekends alone are insufficient: some closures still clear trades.
+    if (not args.refresh and cursor and prior_rows and state.get("coverage_complete") is True
+            and not state.get("incomplete_window")
+            and start == date.fromisoformat(cursor) + timedelta(days=1)
+            and (end - start).days <= 31
+            and all(tw_stock_clearing_day_closed(start + timedelta(days=n), parquet_root=root)
+                    for n in range((end - start).days + 1))):
+        return DownloadResult(spec.name, "up_to_date", prior_rows, str(path),
+                              message="No clearing session since the last verified report.",
+                              coverage_complete=True, skipped_dates=(end - start).days + 1)
+
     market = spec.source.lower()
     date_style = "%Y%m%d" if market == "twse" else "%Y/%m/%d"
     def parse(raw):

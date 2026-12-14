@@ -161,6 +161,20 @@ def test_account_expired_sample_is_not_returned_after_provider_failure(tmp_path,
         account.verified_account(session, 'test-secret', tmp_path)
 
 
+def test_quota_cache_hit_while_another_process_owns_http_lock(tmp_path, monkeypatch):
+    import fcntl
+    session = FakeSession()
+    monkeypatch.setattr(account, '_CACHE', None)
+    fresh = account.verified_account(session, 'fixture', tmp_path)
+    monkeypatch.setattr(account, '_CACHE', None)
+    with (tmp_path/'account_status.lock').open('a') as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        assert account.verified_account(session, 'fixture', tmp_path, lock_timeout=0) == fresh
+        with pytest.raises(TimeoutError):
+            account.verified_account(session, 'changed', tmp_path, lock_timeout=0)
+    assert session.calls == 1
+
+
 def test_account_minute_bucket_does_not_delay_scheduled_minute_sample():
     stamp = datetime(2026, 9, 30, 0, 0, 50, tzinfo=UTC)
     assert account._fresh_observation(stamp, stamp + timedelta(seconds=5))

@@ -10,6 +10,7 @@ import argparse
 from datetime import datetime, timezone
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -158,7 +159,7 @@ _RESUMABLE_DAILY = {
 }
 
 
-def deferred_daily_groups(root, run_id, lock_fd, *, now=None):
+def _deferred_daily_plan(root, run_id, lock_fd, *, now=None):
     """Only resume a closed, still-current daily cycle with exclusively retriable groups."""
     directory = _require_writer(root, "daily", lock_fd)
     now = now or datetime.now(timezone.utc)
@@ -191,9 +192,13 @@ def deferred_daily_groups(root, run_id, lock_fd, *, now=None):
     if (len(fields) != 8 or fields[1:5] != [run_id, "once", "1", "deferred"]
             or fields[7] != str(log)):
         return ()
-    groups = fields[6].split(",")
+    # The parallel coordinator records group names, while its serial retry
+    # records the individual steps. Normalize before checking uniqueness.
+    aliases = {step: group for group, step in _RESUMABLE_DAILY.items()}
+    groups = [aliases.get(item, item) for item in fields[6].split(",")]
     if len(set(groups)) != len(groups) or not set(groups) <= _RESUMABLE_DAILY.keys():
         return ()
+    ages = []
     for group in groups:
         step = _RESUMABLE_DAILY[group]
         receipts = []
@@ -212,19 +217,48 @@ def deferred_daily_groups(root, run_id, lock_fd, *, now=None):
                 or receipt.get("exit_code") != 75):
             return ()
         ended = datetime.fromisoformat(receipt["ended_at_utc"])
-        if ended.tzinfo is None or not 300 <= (now - ended).total_seconds() < 86400:
+        if ended.tzinfo is None or not 0 <= (now - ended).total_seconds() < 86400:
             return ()
-    return tuple(groups)
+        ages.append((now-ended).total_seconds())
+    delay = max(0, math.ceil(300-min(ages)))
+    if max(ages) + delay >= 86400:
+        return ()
+    return tuple(groups), delay
+
+
+def deferred_daily_groups(root, run_id, lock_fd, *, now=None):
+    plan = _deferred_daily_plan(root, run_id, lock_fd, now=now)
+    return plan[0] if plan and plan[1] == 0 else ()
+
+
+def retry_delay(root, run_id, *, now=None):
+    # This is only a wake-up hint. Drop the lock before the wait. The actual
+    # follow-up rechecks the head, both receipts and the age under FD 9.
+    with _read_regular(paths(root, "daily")[1]) as owner:
+        plan = _deferred_daily_plan(root, run_id, owner.fileno(), now=now)
+    return plan[1] if plan else None
 
 
 def _main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scope", choices=SCOPES)
     parser.add_argument("--writer-log", type=Path)
-    parser.add_argument("--deferred-of")
+    retry = parser.add_mutually_exclusive_group()
+    retry.add_argument("--deferred-of")
+    retry.add_argument("--retry-delay-of")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
-    if args.deferred_of is not None:
+    if args.retry_delay_of is not None:
+        if args.scope != "daily" or args.writer_log is not None:
+            parser.error("retry delay requires a closed daily run")
+        try:
+            delay = retry_delay(root, args.retry_delay_of)
+        except (OSError, ValueError, TypeError, KeyError):
+            delay = None
+        if delay is None:
+            raise SystemExit(75)
+        print(delay)
+    elif args.deferred_of is not None:
         if args.scope != "daily" or args.writer_log is not None:
             parser.error("deferred groups require the daily runner before log publication")
         try:

@@ -108,6 +108,24 @@ def test_slow_inventory_has_its_own_clock_while_quota_ticks_each_minute(tmp_path
     assert sampler._eta_due(tmp_path, now + timedelta(seconds=60))
 
 
+@pytest.mark.parametrize('failure,expected', [(TimeoutError, 2), (sampler.requests.ConnectionError, 2),
+    (sampler.requests.exceptions.SSLError, 1), (sampler.requests.HTTPError, 1), (RuntimeError, 1)])
+def test_quota_sample_retries_only_transient_failures_without_an_extra_dispatch(tmp_path, monkeypatch, failure, expected):
+    calls, dispatch = [], []
+    def probe(*_, **kwargs):
+        calls.append(kwargs['lock_timeout'])
+        if len(calls) == 1:
+            raise failure('private')
+        return {'tier': 'SponsorPro', 'provider_used_in_hour': 12, 'official_requests_per_hour': 20000}
+    monkeypatch.setattr(sampler, 'verified_account', probe)
+    monkeypatch.setattr(sampler.time, 'sleep', lambda _: None)
+    monkeypatch.setattr(sampler, 'sample_local_dispatch', lambda *args: dispatch.append(True))
+    monkeypatch.setattr('scripts.check_finmind_health.sample', lambda *_a, **_kw: {})
+    assert sampler.sample_cycle(tmp_path, token='fixture', audit_path=tmp_path/'audit', include_eta=False) == 2-expected
+    assert calls == [10, 4][:expected] and len(dispatch) == expected-1
+    assert 'private' not in (tmp_path/'quota_refresh_status.json').read_text()
+
+
 def test_scheduled_quota_and_eta_do_not_duplicate_work_or_provider_calls(tmp_path, monkeypatch):
     monkeypatch.setattr(sampler, '__file__', str(tmp_path / 'scripts' / 'snapshot_finmind_quota.py'))
     root = tmp_path / 'data_finmind'

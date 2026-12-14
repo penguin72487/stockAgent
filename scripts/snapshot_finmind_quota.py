@@ -94,9 +94,23 @@ def sample_cycle(root: Path, *, token: str, audit_path: Path, include_eta: bool 
     started = datetime.now(UTC)
     failures = []
     account = None
+    clock = time.monotonic()
+    retried = False
     try:
         with requests.Session() as session:
-            account = verified_account(session, token, root, lock_timeout=4)
+            try:
+                account = verified_account(session, token, root, lock_timeout=10)
+            except (requests.exceptions.SSLError, requests.exceptions.ProxyError):
+                raise
+            except (TimeoutError, requests.ConnectionError, requests.Timeout):
+                # Keep room for a bounded 10+20s HTTP attempt and the local
+                # dispatch receipt within the 55s unit deadline. Re-enter the
+                # same authenticated cache, never issue a parallel sample.
+                if time.monotonic() - clock > 12:
+                    raise
+                retried = True
+                time.sleep(0.5)
+                account = verified_account(session, token, root, lock_timeout=4)
     except (OSError, RuntimeError, ValueError) as error:
         failures.append('account_sample_failed')
         print(f'FinMind quota sample failed ({type(error).__name__})')
@@ -113,7 +127,7 @@ def sample_cycle(root: Path, *, token: str, audit_path: Path, include_eta: bool 
     atomic_write_json(root / 'quota_refresh_status.json', {
         'schema_version': 1, 'state': 'failed' if failures else 'ok',
         'attempt_started_at_utc': started.isoformat(), 'finished_at_utc': datetime.now(UTC).isoformat(),
-        'failures': failures,
+        'failures': failures, 'retried_transient_account_probe': retried,
     })
     from scripts.check_finmind_health import sample
     try:

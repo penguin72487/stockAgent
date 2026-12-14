@@ -75,6 +75,14 @@ def verified_account(session: requests.Session, token: str, root: Path,
     cache_key = str(root) + ':' + fingerprint
     if _CACHE and _CACHE[0] == cache_key and _fresh_observation(_CACHE[1], now):
         return _CACHE[2]
+    # The sealed cache is atomically replaced by the sole sampling owner.
+    # Read hits do not need the HTTP lock. A miss still rechecks after
+    # acquiring it, including when a different token refreshed the account.
+    cache_path = root / 'account_probe_cache.json'
+    result = _cached_account(cache_path, fingerprint, now)
+    if result is not None:
+        _CACHE = (cache_key, datetime.fromisoformat(str(result['observed_at_utc'])), result)
+        return result
     root.mkdir(parents=True, exist_ok=True)
     # The quota timer and every downloader share one authenticated observation
     # per minute. Cross-process locking avoids a simultaneous cache-miss burst.
@@ -94,7 +102,7 @@ def verified_account(session: requests.Session, token: str, root: Path,
                         raise TimeoutError('FinMind account sampling lock is busy') from None
                     time.sleep(min(0.05, remaining))
         now = datetime.now(UTC)
-        result = _cached_account(root / 'account_probe_cache.json', fingerprint, now)
+        result = _cached_account(cache_path, fingerprint, now)
         if result is None:
             result = _probe_account(session, token)
             atomic_write_json(root / 'account_probe_cache.json', {

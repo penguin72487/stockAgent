@@ -607,6 +607,36 @@ def test_official_tpex_recurring_export_proves_row_count_and_grain():
         official.tpex_recurring_rank(raw.replace('共2筆'.encode(), '共3筆'.encode()), day)
 
 
+@pytest.mark.parametrize("closed,complete,refresh,skip", [
+    ((True, True), True, False, True),
+    ((True, False), True, False, False),
+    ((False, True), True, False, False),
+    ((True, True), False, False, False),
+    ((True, True), True, True, False),
+])
+def test_default_incremental_skips_only_verified_closed_window(tmp_path, monkeypatch, closed, complete, refresh, skip):
+    from stockagent.live import market_status
+    spec = twpub.OFFICIAL_RESEARCH_REPORTS[0]
+    args = _args()
+    args.refresh = refresh
+    prior = {"checked_through": "2026-12-11", "coverage_complete": complete}
+    monkeypatch.setattr(twpub, "_report_state", lambda path: dict(prior))
+    monkeypatch.setattr(twpub, "_read_existing_row_count", lambda path: 123)
+    monkeypatch.setattr(twpub, "_historical_bounds", lambda *_: (date(2026, 12, 12), date(2026, 12, 13)))
+    monkeypatch.setattr(twpub, "_snapshot_as_of_date", lambda: "2026-12-14")
+    monkeypatch.setattr(market_status, "tw_stock_clearing_day_closed", lambda day, **_: closed[day.day-12])
+    def source(*args, **kwargs):
+        raise RuntimeError("probe required")
+    monkeypatch.setattr(twpub, "_fetch_official_report", source)
+    if skip:
+        result = twpub._download_settlement_defaults(spec, args, tmp_path)
+        assert result.status == "up_to_date" and result.rows == 123 and result.skipped_dates == 2
+        assert not list(tmp_path.iterdir())
+    else:
+        with pytest.raises(RuntimeError, match="probe required"):
+            twpub._download_settlement_defaults(spec, args, tmp_path)
+
+
 def test_official_report_recovers_uncommitted_source_bytes_without_calling_provider(tmp_path, monkeypatch):
     spec = twpub.OFFICIAL_RESEARCH_REPORTS[0]
     raw = b'known source export'

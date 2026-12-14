@@ -1191,6 +1191,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--retry-due-congress-repairs", action="store_true",
+        help="Retry up to 32 parked Congress.gov reports last attempted at least 12 hours ago.",
+    )
+    parser.add_argument(
         "--retry-permanent",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -5661,6 +5665,7 @@ class Manifest:
         *,
         retry_failed: bool,
         retry_repair_queue: bool = False,
+        retry_due_congress_repairs: bool = False,
         retry_permanent: bool = True,
         retry_empty: bool,
         refresh: bool,
@@ -5676,7 +5681,7 @@ class Manifest:
             (7 if verify_successful_shards else 4)
             + 3 * int(repair_legacy)
             + int(retry_failed)
-            + int(retry_repair_queue)
+            + int(retry_repair_queue or (retry_due_congress_repairs and bool(plan_token)))
             + int(retry_empty)
             + int(refresh)
         )
@@ -5765,6 +5770,21 @@ class Manifest:
                 f"transient_failures=0, updated_at='0001-01-01T00:00:00+00:00' "
                 f"WHERE active=1 AND status='{REPAIR_QUEUE_STATUS}'{plan_clause}",
                 plan_args,
+            )
+        elif retry_due_congress_repairs and plan_token:
+            # Use the active/status/plan index. A new HTTP 500 parks the
+            # task with a fresh update clock. Leave failed-provider evidence,
+            # other endpoints, and all completed shards untouched.
+            execute_stage(
+                "retry due Congress.gov repairs",
+                "UPDATE tasks SET status='pending', retry_not_before=NULL, "
+                "transient_failures=0, updated_at=? WHERE task_id IN ("
+                "SELECT task_id FROM tasks WHERE active=1 AND status=? AND plan_token=? "
+                "AND selected_provider='congress_gov' AND endpoint IN (?,?) "
+                "AND (error GLOB 'congress_gov:*HTTP Error 500:*' OR error GLOB 'congress_gov:*HTTP 500:*') "
+                "AND julianday(updated_at)<=julianday(?, '-12 hours') "
+                "ORDER BY updated_at,task_id LIMIT 32)",
+                (now, REPAIR_QUEUE_STATUS, plan_token, *sorted(CONGRESS_REPAIR_QUEUE_ENDPOINTS), now),
             )
         if retry_empty:
             execute_stage(
@@ -20905,6 +20925,7 @@ def run(argv: Sequence[str] | None = None) -> int:
         manifest.prepare_run(
             retry_failed=args.retry_failed,
             retry_repair_queue=args.retry_repair_queue,
+            retry_due_congress_repairs=args.retry_due_congress_repairs,
             retry_permanent=args.retry_permanent,
             retry_empty=args.retry_empty,
             refresh=args.refresh,
