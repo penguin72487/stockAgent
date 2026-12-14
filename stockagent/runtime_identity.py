@@ -40,13 +40,21 @@ def enrolled_wsl_distribution(root: Path, *, environ: Mapping[str, str] | None =
         path = root / "configs/training_rescue.json"
         if path.is_symlink() or path.resolve().parent != root / "configs":
             raise ValueError("node WSL enrollment path differs")
-        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        with os.fdopen(descriptor, "rb") as handle:
-            info = os.fstat(handle.fileno())
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        try:
+            info = os.fstat(descriptor)
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
                     or info.st_mode & 0o022 or info.st_size > 1_000_000):
                 raise ValueError("node WSL enrollment ownership/mode differs")
-            value = json.load(handle)
+            os.set_blocking(descriptor, True)
+            with os.fdopen(descriptor, "rb", closefd=False) as handle:
+                raw = handle.read(info.st_size + 1)
+            if (len(raw) != info.st_size or _release_stamp(info) != _release_stamp(os.fstat(descriptor))
+                    or _release_stamp(info) != _release_stamp(path.lstat())):
+                raise ValueError("node WSL enrollment changed during read")
+            value = json.loads(raw)
+        finally:
+            os.close(descriptor)
         if (not isinstance(value, dict) or value.get("contract") != "stockagent.training_rescue.v1"
                 or value.get("schema_version") != 1):
             raise ValueError("node WSL enrollment contract differs")
@@ -194,13 +202,20 @@ def stable_source_sha256(root: Path, name: str) -> str:
     path = root / name
     if not path.resolve().is_relative_to(root):
         raise ValueError(f"source escapes repository: {name}")
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    with os.fdopen(descriptor, "rb") as stream:
-        before = os.fstat(stream.fileno())
+    # A replaced FIFO must not wait for a writer before the descriptor type check.
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        before = os.fstat(descriptor)
         if not stat.S_ISREG(before.st_mode):
             raise ValueError(f"source is not a regular file: {name}")
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        after = path.stat()
+        os.set_blocking(descriptor, True)
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if _release_stamp(before) != _release_stamp(os.fstat(descriptor)):
+            raise RuntimeError(f"source changed during observation: {name}")
+        after = path.lstat()
+    finally:
+        os.close(descriptor)
     if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
         after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns
     ):
@@ -208,10 +223,50 @@ def stable_source_sha256(root: Path, name: str) -> str:
     return digest
 
 
-def verify_source_release(receipt: Path, root: Path) -> dict[str, Any]:
+def _release_stamp(info: os.stat_result) -> tuple[int, ...]:
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def read_regular_bytes(
+    path: Path, *, expected: os.stat_result | None = None, empty: bool = False, maximum: int | None = None
+) -> bytes:
+    """Read one stable regular file. Keep the caller's /proc/PID/root view."""
+    if maximum is not None and (type(maximum) is not int or maximum < 0):
+        raise ValueError("invalid release input size limit")
+
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("release input is not a regular file")
+        generation = _release_stamp(before)
+        if expected is not None and _release_stamp(expected) != generation:
+            raise RuntimeError("release input changed before open")
+        if maximum is not None and before.st_size > maximum:
+            raise ValueError("oversized release input")
+        if empty and before.st_size:
+            raise ValueError("live input placeholder contains copied data")
+        os.set_blocking(descriptor, True)
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            body = b"" if empty else stream.read(before.st_size + 1)
+        if (len(body) != before.st_size or _release_stamp(os.fstat(descriptor)) != generation
+                or _release_stamp(path.lstat()) != generation):
+            raise RuntimeError("release input changed during read")
+        return body
+    finally:
+        os.close(descriptor)
+
+
+def verify_source_release(receipt: Path, root: Path, *, receipt_limit: int | None = None) -> dict[str, Any]:
     """Verify an existing frozen code tree without Git or data publication."""
+    return _verify_source_release(receipt, root, receipt_limit, stable_source_sha256)
+
+
+def _verify_source_release(receipt: Path, root: Path, receipt_limit: int | None, digest_member) -> dict[str, Any]:
+    """Share all manifest checks and the bounded member queue with the sealed owner."""
     root = root.resolve()
-    raw = receipt.read_bytes()
+    raw = read_regular_bytes(receipt, maximum=receipt_limit)
     value = json.loads(raw)
     if value.get("schema_version") != 1 or value.get("state") != "built":
         raise ValueError("unsupported code release receipt")
@@ -226,7 +281,7 @@ def verify_source_release(receipt: Path, root: Path) -> dict[str, Any]:
         raise ValueError("source bundle differs from code inventory")
     def verify_member(item):
         name,digest=item
-        if stable_source_sha256(root,name)!=digest:
+        if digest_member(root,name)!=digest:
             raise ValueError(f"code release source mismatch: {name}")
     if len(bundled)<=8:
         for item in bundled.items():verify_member(item)
@@ -257,7 +312,7 @@ def verify_source_release(receipt: Path, root: Path) -> dict[str, Any]:
 
 def verify_release_bundles(receipt: Path) -> dict[str, bool]:
     """Check retained wheel/source ZIP identity before rebuilding or extracting."""
-    value = json.loads(receipt.read_bytes())
+    value = json.loads(read_regular_bytes(receipt))
     if value.get("schema_version") != 1 or value.get("state") != "built":
         raise ValueError("unsupported code release receipt")
     for kind in ("wheel", "source_bundle"):

@@ -28,18 +28,38 @@ def _read(root, release, names):
     return loaded
 
 
-def _zip_replay(cold, envelope, record, reviewed, verification, originals, output, native):
+def _zip_replay(cold, envelope, record, reviewed, verification, originals, output, native, *,
+                fixed_window_bytes=None):
     chosen=record['recipe']
-    loaded=_read(cold,envelope,[chosen,'witnesses.json.gz'])
+    if fixed_window_bytes is not None:
+        from stockagent.data_sync.staged_zip_window import fixed_zip_owner, read_catalog, replay_fixed_zip
+        with fixed_zip_owner(cold):
+            loaded=_read(cold,envelope,[chosen,'witnesses.json.gz'])
+    else:
+        loaded=_read(cold,envelope,[chosen,'witnesses.json.gz'])
     if hashlib.sha256(loaded[chosen]).hexdigest()!=record['recipe_sha256']:
         raise SnapshotError('cold ZIP recipe differs from the reviewed framing')
     with gzip.GzipFile(fileobj=io.BytesIO(loaded['witnesses.json.gz'])) as stream:
-        witness_catalog=json.load(stream)
+        witness_catalog=read_catalog(stream) if fixed_window_bytes is not None else json.load(stream)
     donor=reviewed['donor']
     if (witness_catalog['contract']!=recipe.CONTRACT or any(
           witness_catalog['D_release'].get(key)!=donor[key] for key in
           ('authority','dataset','snapshot_id','manifest_sha256','inventory_sha256'))):
         raise SnapshotError('cold ZIP witness catalog differs from its donor pin')
+    if fixed_window_bytes is not None:
+        if (donor.get('layout') != recipe.FIXED_MEMBERS_LAYOUT
+                or witness_catalog.get('layout') != recipe.FIXED_MEMBERS_LAYOUT):
+            raise SnapshotError('windowed replay requires reviewed fixed ZIP members')
+        authority=Path(donor['authority'])
+        with fixed_zip_owner(authority) as check_owner:
+            released=recipe.check_witnesses(reviewed,verification,originals)
+            check_owner()
+            result=replay_fixed_zip(authority,released,witness_catalog['witnesses'],loaded[chosen],
+                approved_objects=frozenset(donor['generations']),
+                window_bytes=fixed_window_bytes,expected_bytes=record['bytes'],sink=output)
+            check_owner()
+            recipe.check_witnesses(reviewed,verification,originals)
+            return result
     with gzip.GzipFile(fileobj=io.BytesIO(loaded[chosen])) as stream:
         referenced=recipe.read_recipe(stream)['witnesses']
     selected={sha:witness_catalog['witnesses'][sha] for sha in referenced}
@@ -86,7 +106,10 @@ def _range_replay(cold, envelope, record, reviewed, verification, originals, out
         return accepted[record['sha256']]
 
 
-def restore(original_sha, destination=None, *, native=True, source_file=False):
+def restore(original_sha, destination=None, *, native=True, source_file=False, fixed_window_bytes=None):
+    if fixed_window_bytes is not None and (type(fixed_window_bytes) is not int
+            or not 0 < fixed_window_bytes <= 256*1024**2):
+        raise SnapshotError('invalid fixed ZIP window')
     original_sha=packed._validate_hash(original_sha,'staged original SHA-256')
     root=PRODUCTION
     cold=lineage.COLD
@@ -103,13 +126,16 @@ def restore(original_sha, destination=None, *, native=True, source_file=False):
     archive=packed.resolve_packed_pin(cold,Path(archived['pin_path']),expected_dataset=archived['dataset'])
     verification=lineage.document(stage/'readback.json')
     originals=plan['objects']
+    if fixed_window_bytes is not None and reviewed['kind'] != 'zip_recipe':
+        raise SnapshotError('windowed replay requires a ZIP recipe')
     if source_file and reviewed['kind'] != staged_file_range.KIND:
         raise SnapshotError('this reviewed original has no historical source prefix contract')
 
     def replay(output):
         kind=reviewed['kind']
         if kind=='zip_recipe':
-            result=_zip_replay(cold,archive,record,reviewed,verification,originals,output,native)
+            result=_zip_replay(cold,archive,record,reviewed,verification,originals,output,native,
+                               fixed_window_bytes=fixed_window_bytes)
         elif kind=='parquet_recipe':
             result=_parquet_replay(cold,archive,record,reviewed,verification,originals,output)
         elif kind=='byte_archive':
@@ -152,8 +178,12 @@ def main():
     parser.add_argument('--output',type=Path,help='omit to verify without writing the original')
     parser.add_argument('--portable',action='store_true',help='use ordinary fixed D reads')
     parser.add_argument('--source-file',action='store_true',help='restore the historical source prefix of a range')
+    parser.add_argument('--fixed-window-mib',type=int,metavar='MiB',
+        help='opt in for fixed-member ZIPs only, 1 to 256 MiB of decoded donors per window')
     args=parser.parse_args()
-    print(json.dumps(restore(args.sha256,args.output,native=not args.portable,source_file=args.source_file),sort_keys=True))
+    window=None if args.fixed_window_mib is None else args.fixed_window_mib*1024**2
+    print(json.dumps(restore(args.sha256,args.output,native=not args.portable,source_file=args.source_file,
+                             fixed_window_bytes=window),sort_keys=True))
 
 
 if __name__=='__main__':

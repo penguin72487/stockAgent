@@ -843,6 +843,45 @@ def restore(source, cache, store):
         }
 
 
+def _control_bytes(path, *, maximum=None, receipt=False):
+    """Frozen overlays may supply this file alone. Keep the original per-input limits."""
+    import stat
+
+    if receipt:
+        from stockagent.live import service_code_release as owner
+
+        if hasattr(owner, "_receipt_bytes"):
+            return owner._receipt_bytes(path)
+    before = path.lstat()
+    if maximum is not None and before.st_size > maximum:
+        raise ValueError("public control file exceeds limit")
+    # A standalone recovery worker must not import deployment code to read a proof.
+    reader = getattr(sys.modules.get("stockagent.runtime_identity"), "read_regular_bytes", None)
+    if reader is not None:
+        return reader(path, expected=before)
+
+    def stamp(info):
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode):
+            raise ValueError("public control is not a regular file")
+        if stamp(before) != stamp(opened):
+            raise RuntimeError("public control changed before open")
+        os.set_blocking(fd, True)
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = stream.read(opened.st_size + 1)
+        if (len(data) != opened.st_size or stamp(os.fstat(fd)) != stamp(opened)
+                or stamp(path.lstat()) != stamp(opened)):
+            raise RuntimeError("public control changed during read")
+        return data
+    finally:
+        os.close(fd)
+
+
 def run_pinned(action, *, closed_receipt=None, store=DEFAULT_STORE, cache=DEFAULT_CACHE):
     """Use the installed public reader's code namespace, never a moving worktree."""
     from stockagent.live.service_code_release import configured_release, run_in_namespace
@@ -851,7 +890,7 @@ def run_pinned(action, *, closed_receipt=None, store=DEFAULT_STORE, cache=DEFAUL
         raise ValueError("invalid native read-model action")
     release = configured_release(ROOT, role="public")
     member = "scripts/maintain_public_signal_read_model.py"
-    if not release or member not in json.loads(release.read_bytes())["code"]["files"]:
+    if not release or member not in json.loads(_control_bytes(release, receipt=True))["code"]["files"]:
         raise ValueError("native public release has no admitted recovery helper")
     args = ["-B", member, action, "--store", str(store), "--cache", str(cache)]
     if closed_receipt:
@@ -879,7 +918,7 @@ def main():
         return
     outcome = (
         publish(
-            SOURCE, args.cache, args.store, json.loads(args.closed_receipt.read_bytes())
+            SOURCE, args.cache, args.store, json.loads(_control_bytes(args.closed_receipt))
         )
         if args.action == "publish"
         else restore(SOURCE, args.cache, args.store)

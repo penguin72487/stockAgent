@@ -556,6 +556,15 @@ def inventory_order_counts(modes, *, now, events_path, allow_after_close_reload=
     return nonflat, pending, terminal
 
 
+def check_reload_clock(now, *, discord_only=False, active_session_recovery=False):
+    """Recheck the existing session policy at each planned service interruption."""
+    clock = now.astimezone(TAIPEI).time().replace(tzinfo=None)
+    if wall_time(8, 59, 30) <= clock < wall_time(9, 1):
+        raise ValueError("opening protection window forbids deliberate reload")
+    if not discord_only and not active_session_recovery and wall_time(8, 30) <= clock < wall_time(13, 40):
+        raise ValueError("engine reload requires off-session flat state")
+
+
 def reload_plan(state, bot, sync, *, now, discord_only=False, engine_only=False, cuda_proof=None,
                 code_admission_only=False, events_path: Path | None = None,
                 active_session_recovery=False, preserve_open_inventory=False,
@@ -617,11 +626,7 @@ def reload_plan(state, bot, sync, *, now, discord_only=False, engine_only=False,
                                               or source_contract_warmup(bot, enabled)
                                               or (discord_only and cuda_recovery_admitted(bot,enabled,proof=cuda_proof,now=now))))):
         raise ValueError("startup inference warmup is not idle/ready")
-    clock = now.astimezone(TAIPEI).time().replace(tzinfo=None)
-    if wall_time(8, 59, 30) <= clock < wall_time(9, 1):
-        raise ValueError("opening protection window forbids deliberate reload")
-    if not discord_only and not active_session_recovery and wall_time(8, 30) <= clock < wall_time(13, 40):
-        raise ValueError("engine reload requires off-session flat state")
+    check_reload_clock(now, discord_only=discord_only, active_session_recovery=active_session_recovery)
     nonflat, pending, terminal = inventory_order_counts(
         modes, now=now, events_path=events_path,
         allow_after_close_reload=not (discord_only or active_session_recovery or preserve_open_inventory),
@@ -791,25 +796,54 @@ def native_ready(bot, sync, plan, *, now, expected_code, expected_entrypoint):
     )
 
 
+def _writer_observation():
+    """MainPID can be a supervisor. Bind the writer PID to its kernel start time."""
+    from stockagent.live.service_code_release import native_owner_pid
+
+    pid = native_owner_pid(REPO_ROOT, role="engine")
+    fields = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()
+    if len(fields) < 20 or len(fields[0]) != 1 or not fields[19].isdecimal():
+        raise ValueError("unverified writer process identity")
+    return (pid, int(fields[19])), fields[0]
+
+
+def _resume_suspended_engine(service, before, writer):
+    if owner(service) != before:
+        return
+    current, state = _writer_observation()
+    if current != writer:
+        raise RuntimeError("native writer changed during suspension")
+    if state != "T":
+        return
+    if owner(service) != before:
+        raise RuntimeError("engine changed before resume")
+    subprocess.run(["systemctl", "kill", "--kill-whom=all", "--signal=SIGCONT", service], check=True, timeout=10)
+
+
 @contextmanager
 def committed_engine_boundary():
     """Suspend this service only at an exactly acknowledged durable boundary.
 
-    SIGSTOP is not a restart or a financial repair. Any failed boundary check
-    resumes the original owner. Never stop a process with an append ahead of its
-    commit, and never change/force an executor or journal lock.
+    Only resume the original invocation and writer if still suspended.
+    Do not force executor or journal locks, or assume a timeout implies delivery.
     """
     from stockagent.live.tw_day_trade_service_sync import paper_journal_generations
     service = SERVICES[1]
     before = owner(service)
-    if before.get("ActiveState") != "active" or before.get("MainPID") in {None, "0"}:
+    main = before.get("MainPID")
+    if (before.get("ActiveState") != "active" or not before.get("InvocationID")
+            or not isinstance(main, str) or not main.isdecimal() or int(main) <= 0):
         raise ValueError("preserving recovery requires the original active engine")
+    writer, state = _writer_observation()
+    if state not in {"R", "S", "D"} or owner(service) != before:
+        raise RuntimeError("owner changed or writer already suspended before freeze")
     # systemd 259 rejects stop jobs on freezer-frozen units. A verified group
     # SIGSTOP keeps the ordinary manager TERM/CONT stop path usable instead.
-    subprocess.run(["systemctl", "kill", "--kill-whom=all", "--signal=SIGSTOP", service], check=True, timeout=10)
+    check_reload_clock(datetime.now(TAIPEI))
     try:
+        subprocess.run(["systemctl", "kill", "--kill-whom=all", "--signal=SIGSTOP", service], check=True, timeout=10)
         wait_for_stopped_engine()
-        if owner(service) != before:
+        if owner(service) != before or _writer_observation() != (writer, "T"):
             raise RuntimeError("engine invocation changed before the committed freeze")
         state = read_object(STATE_PATH)
         sync, bot, ack = read_fresh_ack_pair(timeout_seconds=8.)
@@ -823,11 +857,16 @@ def committed_engine_boundary():
         from stockagent.live.paper_journal import FILENAMES
         fence = journal_generation_fence(STATE_PATH.parent, FILENAMES)
         yield state, bot, sync, plan, before, fence
-    finally:
-        # A normal manager stop resumes stopped processes for TERM delivery.
-        # On a rejected check, resume without issuing any stop/restart.
-        if owner(service).get("ActiveState") == "active":
-            subprocess.run(["systemctl", "kill", "--kill-whom=all", "--signal=SIGCONT", service], check=True, timeout=10)
+    except BaseException as failure:
+        # A manager timeout can follow actual signal delivery. Keep the primary
+        # failure even if the independent cleanup cannot be confirmed.
+        try:
+            _resume_suspended_engine(service, before, writer)
+        except Exception as cleanup:
+            failure.add_note(f"engine resume unverified ({type(cleanup).__name__})")
+        raise
+    else:
+        _resume_suspended_engine(service, before, writer)
 
 
 def wait_for_stopped_engine(*, timeout_seconds=2.):
@@ -950,6 +989,58 @@ def stopped_reconciled_engine_boundary(path):
         raise RuntimeError("an indirect owner started despite the temporary recovery inhibit")
 
 
+_UNSPECIFIED_PRIOR = object()
+
+
+def _previous_pin(role, *, expected=_UNSPECIFIED_PRIOR):
+    """Save only the owner's validated, canonical control, never an unknown file."""
+    from stockagent.live.service_code_release import configured_release, render_drop_in
+    current = configured_release(REPO_ROOT, role=role)
+    if expected is not _UNSPECIFIED_PRIOR and current != expected:
+        raise RuntimeError("qualified prior unit pin changed")
+    return render_drop_in(current, REPO_ROOT, role=role) if current is not None else None
+
+
+def _install_pin(receipt, install, candidate, **options):
+    role = options.get("role", "discord")
+    key = "previous_engine_code_drop_in" if role == "engine" else "previous_code_drop_in"
+    try:
+        if _previous_pin(role) != receipt[key]:
+            raise RuntimeError("unit pin changed before installation")
+        return install(candidate, REPO_ROOT, **options)
+    except Exception as error:
+        prior = getattr(error, "unit_rollback_had_pin", None)
+        checked = getattr(error, "unit_rollback_verified", None)
+        if type(checked) is not bool or (checked and prior is not (receipt.get(key) is not None)):
+            checked = None
+        elif checked:
+            # The owner may have observed a different prior pin. A present
+            # file alone does not prove this controller's saved version.
+            try:
+                if _previous_pin(role) != receipt[key]:
+                    checked = None
+            except Exception:
+                checked = None
+        receipt["unit_pin_failure"] = {
+            "role": role, "stage": "install",
+            "unit_rollback_had_pin": prior if type(prior) is bool else None,
+            "unit_rollback_verified": checked,
+            "service_restore_verified": False,
+        }
+        raise
+
+
+def _record_incomplete_pin(receipt):
+    # An installed pin is not evidence that a later failure restored the old
+    # configuration. The service or ledger may already have advanced.
+    for key, role in (("parsed_engine_unit_code_configuration", "engine"),
+                      ("parsed_unit_code_configuration", "discord")):
+        if key in receipt:
+            receipt.setdefault("unit_pin_failure", dict(
+                role=role, stage="after_install", unit_rollback_had_pin=None,
+                unit_rollback_verified=None, service_restore_verified=False))
+
+
 def recover_preserving_engine(args, receipt):
     """Explicit off-session failure recovery, not strategy/replay promotion.
 
@@ -963,7 +1054,7 @@ def recover_preserving_engine(args, receipt):
     from stockagent.live.completed_inference_cache import identity_digest
     from stockagent.live.service_code_release import (
         configured_release, verify_frozen_source, namespace_identity, frozen_generation,
-        install_drop_in, verify_owner_namespace, native_owner_pid, ENGINE_DROP_IN, run_in_namespace,
+        install_drop_in, verify_owner_namespace, native_owner_pid, run_in_namespace,
     )
     root = STATE_PATH.parent
     candidate = args.engine_source_release.absolute()
@@ -1047,11 +1138,17 @@ def recover_preserving_engine(args, receipt):
                            original_state={"path": str(export), "sha256": hashlib.sha256(export.read_bytes()).hexdigest()},
                            original_journal_generations=fence,
                            original_commit_revision=original_sync["state_revision"],
-                           previous_engine_code_drop_in=ENGINE_DROP_IN.read_text())
+                           previous_engine_code_drop_in=_previous_pin("engine", expected=previous))
             atomic_write_json(args.output, receipt, durable=True)
             if not stopped_source:
                 receipt["original_native_engine_code_namespace"] = verify_owner_namespace(
                     previous, REPO_ROOT, native_owner_pid(REPO_ROOT, role="engine"), role="engine")
+                _previous_pin("engine", expected=previous)
+                _previous_pin("discord", expected=discord_release)
+                if (owner(SERVICES[1]) != selected_before
+                        or before != {name: owner(name) for name in protected}):
+                    raise RuntimeError("engine or protected owner changed before the planned stop")
+                check_reload_clock(datetime.now(TAIPEI))
                 subprocess.run(["systemctl", "stop", SERVICES[1]], check=True, timeout=30)
             else:
                 receipt["stopped_financial_source_receipt"] = str(stopped_source)
@@ -1094,8 +1191,8 @@ def recover_preserving_engine(args, receipt):
         if approved:
             from scripts.tw_broker_daily_cutover import install_daily_policy
             changes.enter_context(install_daily_policy(REPO_ROOT))
-        receipt["parsed_engine_unit_code_configuration"] = install_drop_in(candidate, REPO_ROOT, role="engine",
-            **({"verification_timeout_seconds": 120} if approved else {}))
+        receipt["parsed_engine_unit_code_configuration"] = _install_pin(receipt, install_drop_in, candidate, role="engine",
+            expected_previous=previous, **({"verification_timeout_seconds": 120} if approved else {}))
         if stopped_source:
             if RECOVERY_INHIBIT.read_text() != RECOVERY_INHIBIT_TEXT:
                 raise ValueError("temporary recovery inhibit changed before qualified start")
@@ -1212,6 +1309,7 @@ def main() -> int:
         try:
             recover_preserving_engine(args, receipt)
         except Exception as exc:
+            _record_incomplete_pin(receipt)
             receipt.update(status="failed_after_restart" if receipt["restart_requested"] else
                            "stopped_audit_failed" if receipt.get("engine_stopped") else "blocked",
                            error_type=type(exc).__name__, error=str(exc))
@@ -1275,19 +1373,19 @@ def main() -> int:
             receipt.update(plan=plan, protected_before=before, status="planned")
             from stockagent.live.service_code_release import (
                 configured_release, verify_frozen_source, namespace_identity,
-                frozen_generation, install_drop_in, verify_owner_namespace, DROP_IN,
-                ENGINE_DROP_IN, native_owner_pid,
+                frozen_generation, install_drop_in, verify_owner_namespace, native_owner_pid,
             )
             # An engine-only reload also compares the unchanged Discord owner
             # against its pinned source, never against development workspace.
-            release_path = args.source_release or configured_release(REPO_ROOT)
+            previous_discord = configured_release(REPO_ROOT)
+            previous_engine = None if args.discord_only else configured_release(REPO_ROOT, role="engine")
+            release_path = args.source_release or previous_discord
             if release_path is not None:
                 release_path = release_path.absolute()
                 receipt["source_release"] = verify_frozen_source(release_path, REPO_ROOT)
                 if args.require_current_source_base:
-                    require_current_discord_overlay_base(release_path, configured_release(REPO_ROOT))
-            engine_release = (None if args.discord_only else
-                              args.engine_source_release or configured_release(REPO_ROOT, role="engine"))
+                    require_current_discord_overlay_base(release_path, previous_discord)
+            engine_release = None if args.discord_only else args.engine_source_release or previous_engine
             if engine_release is not None:
                 engine_release = engine_release.absolute()
                 receipt["engine_source_release"] = verify_frozen_source(engine_release, REPO_ROOT)
@@ -1299,7 +1397,7 @@ def main() -> int:
                 receipt["candidate_engine_mode_probe"] = verify_engine_release_mode_specs(
                     engine_release, expected_capitals=expected_capitals,
                     require_controlled_startup=args.active_session_recovery)
-            read_model = (engine_read_model_scope(configured_release(REPO_ROOT, role="engine"), engine_release)
+            read_model = (engine_read_model_scope(previous_engine, engine_release)
                           if args.engine_only and args.engine_source_release is not None else {"eligible": False})
             receipt["engine_read_model_scope"] = read_model
             if args.apply:
@@ -1413,27 +1511,43 @@ def main() -> int:
                             or not engine_code_unchanged()
                             or observed_owners != owner_snapshot(owner_scope)):
                         raise RuntimeError("qualified code or owner changed before reload")
+                    _previous_pin("discord", expected=previous_discord)
+                    if not args.discord_only:
+                        _previous_pin("engine", expected=previous_engine)
                     if args.require_current_source_base:
-                        require_current_discord_overlay_base(release_path, configured_release(REPO_ROOT))
+                        require_current_discord_overlay_base(release_path, previous_discord)
+                    check_reload_clock(datetime.now(TAIPEI), discord_only=args.discord_only,
+                                       active_session_recovery=args.active_session_recovery)
                     receipt.update(status="reloading", plan=plan,
                                    ledger_inputs=inputs, expected_code_sha256=expected_code,
                                    expected_entrypoint_sha256=entrypoint["sha256"],
                                    engine_code=engine_code)
                     atomic_write_json(args.output, receipt)
                     if release_path is not None and not args.engine_only:
-                        receipt["previous_code_drop_in"] = DROP_IN.read_text() if DROP_IN.exists() else None
+                        receipt["previous_code_drop_in"] = _previous_pin("discord", expected=previous_discord)
                         atomic_write_json(args.output, receipt)
-                        receipt["parsed_unit_code_configuration"] = install_drop_in(release_path, REPO_ROOT)
+                        receipt["parsed_unit_code_configuration"] = _install_pin(
+                            receipt, install_drop_in, release_path, expected_previous=previous_discord)
                         receipt["code_drop_in_installed"] = True
                     if engine_release is not None:
-                        receipt["previous_engine_code_drop_in"] = ENGINE_DROP_IN.read_text() if ENGINE_DROP_IN.exists() else None
+                        receipt["previous_engine_code_drop_in"] = _previous_pin("engine", expected=previous_engine)
                         atomic_write_json(args.output, receipt)
-                        receipt["parsed_engine_unit_code_configuration"] = install_drop_in(
-                            engine_release, REPO_ROOT, role="engine")
+                        receipt["parsed_engine_unit_code_configuration"] = _install_pin(
+                            receipt, install_drop_in, engine_release, role="engine", expected_previous=previous_engine)
                         receipt["engine_code_drop_in_installed"] = True
-                    receipt["restart_requested"] = True
-                    atomic_write_json(args.output, receipt)
-                    for service in plan["services"]:
+                    # Record intent, then recheck every pending owner. A previous
+                    # service in a joint reload may already have a new invocation.
+                    atomic_write_json(args.output, {**receipt, "restart_requested": True})
+                    for index, service in enumerate(plan["services"]):
+                        pending_owners = (*protected, *plan["services"][index:])
+                        if owner_snapshot(pending_owners) != {name: observed_owners[name] for name in pending_owners}:
+                            raise RuntimeError("qualified owner changed during pin installation")
+                        _previous_pin("discord", expected=previous_discord if args.engine_only else release_path)
+                        if not args.discord_only:
+                            _previous_pin("engine", expected=engine_release)
+                        check_reload_clock(datetime.now(TAIPEI), discord_only=args.discord_only,
+                                           active_session_recovery=args.active_session_recovery)
+                        receipt["restart_requested"] = True
                         subprocess.run(["systemctl", "restart", service], check=True, timeout=65)
                 deadline = time.monotonic() + args.timeout_seconds
                 while True:
@@ -1517,6 +1631,7 @@ def main() -> int:
                                inventory_restored_exactly=not args.discord_only,
                                engine_restarted=not args.discord_only)
     except Exception as exc:
+        _record_incomplete_pin(receipt)
         receipt.setdefault("control_wait_ms", (time.perf_counter() - control_started) * 1000)
         receipt.update(status="failed_after_restart" if receipt["restart_requested"] else "blocked",
                        error_type=type(exc).__name__, error=str(exc))

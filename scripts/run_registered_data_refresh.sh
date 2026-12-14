@@ -97,6 +97,12 @@ case "$refresh_scope" in
     # Re-run dispatch admission and recheck the last completed cycle under
     # the original lock. A second deferral stays with the normal timer.
     if [[ "$refresh_scope" == daily && "$rc" == 75 ]]; then
+      retry_delay="$(run_fintech_python -m downloader.registered_runtime_log daily --retry-delay-of "$daily_run_id")" || exit 75
+      [[ "$retry_delay" =~ ^[0-9]{1,3}$ ]] && (( retry_delay <= 300 )) || exit 75
+      if (( retry_delay > 0 )); then
+        printf '[daily] waiting %s seconds for deferred receipts without holding the writer lock\n' "$retry_delay"
+        sleep "$retry_delay"
+      fi
       exec bash "$repo_root/scripts/run_registered_data_refresh.sh" daily-deferred "$daily_run_id"
     fi
     exit "$rc"

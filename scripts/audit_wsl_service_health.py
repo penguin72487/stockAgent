@@ -68,6 +68,14 @@ EVIDENCE = {
 
 
 def run_local(args):
+    # Read installed definitions in the caller's verified mount namespace.
+    # A long unit-file walk through PID 1 also stalls unrelated live queries
+    # (including the timers this audit reads concurrently). Runtime state
+    # must still come from the manager, never from the files on disk.
+    if args[:2] == ['systemctl', 'list-unit-files'] and os.geteuid() == 0 and (
+            os.readlink('/proc/self/ns/mnt') == os.readlink('/proc/1/ns/mnt')):
+        return subprocess.run([*args, '--root=/'], check=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True, timeout=60).stdout
     return subprocess.run(args, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           text=True, timeout=20).stdout
 

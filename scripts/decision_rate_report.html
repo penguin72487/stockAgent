@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>交易價值與資訊成本｜現股當沖</title>
+<style>
+*{box-sizing:border-box}body{background:#f5f6f3;margin:0;color:#192e36;font:15px/1.6 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1180px;padding:3.2rem 4%;margin:auto}header{border-bottom:1px solid #ccd7d7;margin-bottom:22px}h1{font-size:clamp(24px,4vw,36px);margin:.3em 0}h2{font-size:17px;margin:0}
+p{max-width:810px;color:#465c62;margin:.45rem 0 1.1rem}small{color:#126962;font-weight:600}
+nav{display:flex;gap:14px;flex-wrap:wrap;align-items:end;margin-bottom:1rem}
+label{font-size:13px;color:#495f64}select{margin-top:4px;display:block;background:white;border:1px solid #c6cfcf;padding:10px 12px;border-radius:7px;color:#123e49;font:inherit;max-width:100%}
+section{display:grid;grid-template-columns:1fr 1fr;gap:14px}article,.scroll{background:white;border:1px solid #dce2e1;border-radius:12px;padding:18px;min-width:0}
+svg{display:block;width:100%;font-size:13px;overflow:visible}svg text{fill:#536970}circle[tabindex]{cursor:pointer}circle:focus{outline:3px solid #de8149}
+.scroll{overflow:auto;padding:0;margin:14px 0}table{width:100%;border-collapse:collapse;font-size:14px;white-space:nowrap}
+th,td{border-bottom:1px solid #edf0ed;text-align:right;padding:.56rem .65rem}th{background:#f1f5f3;color:#44585e;font-weight:500}td:first-child,th:first-child{text-align:left;position:sticky;left:0;background:inherit}
+tr{background:white}tr.active{background:#e2f4ef}tr:hover{background:#e8f4f3}button{cursor:pointer;font:inherit;background:none;border:none;padding:0;color:#0e665b}
+.keys{font-size:13px;color:#50686d}.orange{color:#a14816}.green{color:#006d62}footer{font-size:13px;color:#52676c}
+@media(max-width:795px){section{grid-template-columns:1fr}main{padding:20px 3%}article{padding:12px}nav{gap:7px}select{padding:8px}}
+</style></head><body><main>
+<header><small>台股現股當沖　／　第 10 折　／　固定模型重播</small>
+<h1>保留多少資訊，足以做出交易決策？</h1>
+<p>固定 Unit MGDA Projection L1 的權重與 1,000 萬起始資金。每個方案獨立重播帳戶。可切換資訊成本，點選表格比較同一交易日的費後淨值。</p></header>
+<nav>
+<label>比較期間<select id="year"><option value="2025">2025 驗證年</option><option value="2026" selected>2026 已檢視測試期</option></select></label>
+<label>成本口徑<select id="cost"><option value="total_bits">完整描述　M ＋ Z ＋ 殘差</option><option value="live_bits">模型與表示　M ＋ Z</option></select></label>
+<label>比較方案<select id="method"></select></label></nav>
+<section><article><h2>成本與費後日均對數成長</h2><div id="pareto"></div><div class="keys"><span class="green">● 有限候選前緣</span>　<span class="orange">● 目前方案</span>　○ 其他</div></article>
+<article><h2 id="title"></h2><div id="nav"></div><div class="keys"><span class="orange">━ 目前方案</span>　━ 完整精度　<span id="period"></span></div></article></section>
+<div class="scroll"><table><thead><tr><th>方案</th><th>前緣</th><th>總計 MB</th><th>模型 M</th><th>表示 Z</th><th>殘差</th><th>日均 bp</th><th>報酬</th><th>Sharpe</th><th>Sortino</th><th>MDD</th><th>漲日相關</th><th>跌日相關</th></tr></thead><tbody></tbody></table></div>
+<h2 id="check"></h2><p id="detail"></p>
+<h2>固定的修正方向能沿用到下一年嗎？</h2><p id="geometry"></p>
+<footer>完整描述可重建固定投影後的 32 維 FP32 序列。殘差採逐位元 XOR 與無損編碼。MB 使用十進位。每個方案承擔 31 天前文與全部決策日的表示成本，解碼程式、日曆與交易引擎共用。模型與表示的成本未計入產生表示的原始特徵讀取、前向運算與額外粗估。<br>
+2025 年用來建立精度分配規則，2026 年曾反覆研究。漲跌依大台一口轉倉費後單日報酬分組。試驗不代表實際成交或未來績效。</footer>
+</main><script>
+const data=__INPUT__, el=id=>document.getElementById(id);
+const name=k=>k==="cached"?"完整 FP32":k[0]==="b"?"固定 "+k.slice(1)+" 位元":k[1]+" → 8 "+({utility:"價值配額",periodic:"固定間隔",positive:"正值即升級"}[k.split("_")[1]]);
+const num=x=>x==null?"—":x.toFixed(2), pct=x=>num(100*x)+"%", mb=x=>x/8000000;
+const chart=(x,y,labX,labY,body)=>{
+  const lo=Math.min(...x), hi=Math.max(...x), b=Math.min(...y),t=Math.max(...y);
+  const X=a=>50+(a-lo)*415/(hi-lo||1),Y=a=>214-(a-b)*171/(t-b||1);
+  let g='<svg viewBox="0 0 490 266" role="img" aria-label="'+labX+' · '+labY+'"><text x="9" y="18">'+labY+'</text>';
+  for(let i=0;i<5;i++){let v=b+(t-b)*i/4;
+    g+='<path stroke="#e7edec" d="M50 '+Y(v)+' H465"/><text x="43" y="'+(Y(v)+5)+'" text-anchor="end">'+num(v)+'</text>';
+    const a=lo+(hi-lo)*i/4;g+='<text x="'+X(a)+'" y="238" text-anchor="middle">'+(labX==="交易日序"?Math.round(a):num(a))+'</text>';}
+  return g+'<text x="256" y="260" text-anchor="middle">'+labX+'</text>'+body(X,Y)+'</svg>';
+};
+const line=(xy,col)=>'<polyline stroke="'+col+'" fill="none" stroke-width="2.1" stroke-linejoin="round" points="'+xy.map(p=>p.join(",")).join(" ")+'"/>';
+function draw(choice){
+ const year=el("year").value,src=data.results[year], cost=el("cost").value, trials=src.trials,F=src.front[cost];
+ const C=k=>mb(trials[k].lengths[cost]),V=k=>trials[k].stats.log_bp_day;
+ const keys=Object.keys(trials).sort((a,b)=>C(a)-C(b));
+ const cur=keys.includes(choice)?choice:"b6";
+ el("method").innerHTML=keys.map(k=>'<option value="'+k+'">'+name(k)+'</option>').join("");el("method").value=cur;
+ el("pareto").innerHTML=chart(keys.map(C),keys.map(V),"成本 MB","每日 bp",(X,Y)=>{
+ let points=F.map(k=>[X(C(k)),Y(V(k))]);
+ return line(points.flatMap((p,i)=>i?[[p[0],points[i-1][1]],p]:[p]),"#138274")+
+ [...keys.filter(k=>k!==cur),cur].map(k=>'<circle data-id="'+k+'" tabindex="0" role="button" aria-label="'+name(k)+'" cx="'+X(C(k))+'" cy="'+Y(V(k))+'" r="'+(k===cur?6:4.5)+'" stroke="#718392" fill="'+(k===cur?"#de7534":F.includes(k)?"#007569":"white")+'"><title>'+name(k)+' · '+num(C(k))+' MB · '+num(V(k))+' bp</title></circle>').join("");
+ });
+ const dates=src.dates,x=dates.map((_,i)=>i+1),nav=k=>trials[k].nav;
+ el("title").textContent=name(cur)+" 的累積淨值";
+ el("nav").innerHTML=chart(x,[...nav(cur),...nav("cached"),1],"交易日序","倍數",(X,Y)=>["cached",cur].map((k,i)=>line(nav(k).map((n,j)=>[X(j+1),Y(n)]),i?"#cf672a":"#344c63")).join(""));
+ el("period").textContent=dates[0]+" 至 "+dates.at(-1);
+ document.querySelector("tbody").innerHTML=keys.map(k=>{const r=trials[k],m=r.stats;
+ const cells=[F.includes(k)?"●":"",num(C(k)),...["m","z","residual"].map(a=>num(mb(r.lengths[a].bits))),num(V(k)),pct(m.cumulative_return),num(m.sharpe),num(m.sortino),pct(m.max_drawdown),num(m.up),num(m.down)];
+ return '<tr class="'+(cur===k?"active":"")+'"><td><button data-id="'+k+'">'+name(k)+'</button></td>'+cells.map(a=>'<td>'+a+'</td>').join("")+'</tr>';}).join("");
+ document.querySelectorAll("[data-id]").forEach(b=>{b.onclick=()=>draw(b.dataset.id);b.onkeydown=e=>{if(e.key==="Enter")draw(b.dataset.id);};});
+ const reference=data.geometry.profiles[cur]?cur:"b6",g=data.geometry.profiles[reference];
+ el("geometry").textContent=name(reference)+" 與完整精度的下單權重差，在 2025 年選出的前 32 個線性方向上，能解釋 2026 年偏差平方和的 "+pct(g.transferred["32"])+"。若事後用 2026 年本身重選方向，能解釋 "+pct(g.optimal_test32)+"。這裡測的是下單偏差的跨年穩定性，無法推論市場需要幾個因子。";
+ let pair=data.paired[cur+" vs cached"]||data.paired[cur+" vs d"+cur[1]+"_periodic"];
+ el("check").textContent=name(cur)+"　／　"+num(C(cur))+" MB　／　"+num(V(cur))+" bp";
+ el("detail").textContent=(year==="2026"&&pair)?"相對"+(cur[0]==="d"?"同配額的固定間隔":"完整精度")+"，費後對數成長日均差 "+num(pair.mean_bp)+" bp。10 日區塊配對重抽樣的 95% 區間為 "+pair.block95["10"].map(num).join(" 至 ")+" bp。區間未調整多重選擇。":"前緣依同期間、同帳務下的兩項條件判定。若另一方案成本更低且效用相同，或效用更高且成本不增，就會取代目前方案。";
+}
+document.querySelectorAll("select").forEach(s=>s.onchange=()=>draw(el("method").value));draw("b6");
+</script></body></html>

@@ -2292,6 +2292,9 @@ class TransformerBasePortfolioModelConfig:
     futures_one_lot_manifest_sha256: str | None = None
     futures_margin_price_manifest_path: str | None = None
     futures_margin_price_manifest_sha256: str | None = None
+    adaptive_market_manifest_path: str | None = None
+    adaptive_market_manifest_sha256: str | None = None
+    decision_rate_mode: str = "off"
     futures_reference_return_basis: str = "prior_trade"
     futures_hierarchy_mode: str = "off"
     futures_hierarchy_initial_gain: float = 0.0
@@ -4878,6 +4881,46 @@ def _merge_defaults(raw: dict[str, Any]) -> dict[str, Any]:
     value_digest=phase_model_config["futures_one_lot_manifest_sha256"]
     margin_path = phase_model_config["futures_margin_price_manifest_path"]
     margin_digest = phase_model_config["futures_margin_price_manifest_sha256"]
+    adaptive = phase_model_config.get("adaptive_market_manifest_path")
+    adaptive_digest = phase_model_config.get("adaptive_market_manifest_sha256")
+    rate = phase_model_config.get("decision_rate_mode", "off")
+    if rate != "off":
+        from stockagent.models.decision_rate import PROFILES, SPAN
+        if isinstance(rate, str) and rate in SPAN and (
+                phase_model_config["temporal_layers"] != 0
+                or phase_model_config["use_time_pos"] or phase_model_config["use_symbol_pos"]
+                or phase_model_config["d_model"] < 8 or phase_model_config["d_model"] % 8
+                or training["lookback"] < 1 or phase_model_config["daily_context_layers"]):
+            raise ValueError("causal envelope owns temporal aggregation and requires aligned widths")
+        if (not isinstance(rate, str) or rate not in PROFILES
+                or training["model_name"] != "financial_transformer"
+                or trading["execution_mode"] not in {"tw_day_trade", "tw_stock_context_futures_portfolio"}
+                or phase_model_config["portfolio_output_mode"] != "projection_l1"
+                or not phase_model_config["factorized_sparse_projection"]
+                or not phase_model_config["factorized_compact_projection"]
+                or not phase_model_config["causal_feature_rms_normalization"]
+                or phase_model_config["factorized_frozen_encoder_cache_bytes"]
+                or (rate not in SPAN and training["lookback"] != 32) or hierarchy != "off"
+                or training["train_symbol_compaction"] not in ("none", False)
+                or trading["long_only"] or any((value_path, horizon_path, margin_path, adaptive))):
+            raise ValueError("decision_rate_mode requires compatible full-axis causal sparse L1 inputs")
+    if adaptive is not None or adaptive_digest is not None:
+        native = trading["execution_mode"] == "tw_stock_context_futures_portfolio"
+        if (not isinstance(adaptive, str) or not adaptive.strip()
+                or not isinstance(adaptive_digest, str) or len(adaptive_digest) != 64
+                or any(c not in "0123456789abcdef" for c in adaptive_digest)
+                or training["model_name"] != "financial_transformer"
+                or trading["execution_mode"] not in {"tw_day_trade", "tw_stock_context_futures_portfolio"}
+                or phase_model_config["portfolio_output_mode"] != "projection_l1"
+                or phase_model_config["causal_feature_rms_normalization"]
+                or phase_model_config["futures_feature_rms_normalization"]
+                or phase_model_config["factorized_sparse_projection"]
+                or trading["long_only"] or hierarchy != "off"
+                or any((value_path, horizon_path, margin_path))
+                or (native and (score_mode != "absolute" or budget_mode != "fixed_quarter"
+                                or not phase_model_config["futures_margin_amount_context"]
+                                or underlying_score != "off"))):
+            raise ValueError("adaptive market requires a pinned, unnormalized, full-axis L1 cash or dated futures policy")
     if margin_path is not None or margin_digest is not None:
         if (not isinstance(margin_path,str) or not margin_path.strip() or
                 not isinstance(margin_digest,str) or len(margin_digest)!=64 or

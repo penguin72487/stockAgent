@@ -1127,6 +1127,10 @@ def parser() -> argparse.ArgumentParser:
     sub.add_argument("--evidence", type=Path, action="append", required=True)
     tasks.add_parser("list")
     tasks.add_parser("show").add_argument("id")
+    handoff = tasks.add_parser("handoff", help="Read a task-local advisory card, without scanning runs")
+    handoff.add_argument("id", type=identifier)
+    handoff.add_argument("--refresh", action="store_true", help="Rebuild a missing or stale private card")
+    handoff.add_argument("--include-next", action="store_true", help="Read and verify the private next action")
     commands.add_parser("session").add_argument("id")
     sub = commands.add_parser("run")
     sub.add_argument("--backend", choices=("systemd", "tmux"), default="systemd")
@@ -1183,6 +1187,13 @@ def main() -> int:
             )
         elif args.task_command == "show":
             data = workflow.read(workflow.task_path(args.id))
+        elif args.task_command == "handoff":
+            from scripts.agent_task_handoff import handoff
+
+            declared = args.state_dir or workflow.root / "artifacts/operations/agent-workflow"
+            if declared.absolute() != workflow.state_dir:
+                raise ValueError("handoff requires the canonical state directory")
+            data = handoff(workflow, args.id, refresh=args.refresh, include_next=args.include_next)
         elif args.task_command == "resolve-run":
             data = workflow.resolve_run(
                 args.id,

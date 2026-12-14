@@ -11,13 +11,21 @@ from __future__ import annotations
 import argparse
 import errno
 import json
+import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
+import sys
+import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from scripts.check_stockagent_time_sync import _interop_signature, _powershell_path, _windows_interop_candidates
+from stockagent.data_sync.windows_cold_io import _shared_interop_admission
+from stockagent.data_sync.windows_startup_probe import run as _probe
 
 GIB = 1024**3
 CGROUP = Path(
@@ -41,27 +49,33 @@ def reclaim_budget_bytes(
 
 
 def _windows_free_bytes() -> int | None:
-    try:
-        powershell = shutil.which("powershell.exe") or (
-            "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
-        )
-        result = subprocess.run(
-            [
-                powershell,
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "[long](Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=True,
-        )
-        match = re.search(r"\d+", result.stdout.replace("\x00", ""))
-        return int(match.group()) * 1024 if match else None
-    except (OSError, subprocess.SubprocessError, ValueError):
+    # PID 1 need not inherit a usable Windows session. A failed read-only
+    # probe may try one other trusted /init socket within the 30 s unit budget.
+    powershell = _powershell_path()
+    if not powershell:
         return None
+    candidates = _windows_interop_candidates()
+    latest = _shared_interop_admission(time.monotonic())
+    if latest and latest[0] in candidates:
+        candidates.sort(key=lambda signature: signature != latest[0])
+    for signature in candidates[:2]:
+        bridge = signature[0]
+        try:
+            result = _probe(
+                [powershell, "-NoProfile", "-NonInteractive", "-Command",
+                 "$ErrorActionPreference='Stop'; "
+                 "[Reflection.Assembly]::LoadWithPartialName('Microsoft.VisualBasic')|Out-Null; "
+                 "[Microsoft.VisualBasic.Devices.ComputerInfo]::new().AvailablePhysicalMemory"],
+                env=dict(os.environ, WSL_INTEROP=bridge), capture_output=True, timeout=10, input=b"[]\n",
+            )
+            if result.returncode or _interop_signature(bridge) != signature:
+                continue
+            value = result.stdout.replace(b"\x00", b"").strip()
+            if re.fullmatch(rb"[0-9]{1,16}", value):
+                return int(value)  # AvailablePhysicalMemory is already in bytes.
+        except (OSError, subprocess.SubprocessError, ValueError):
+            continue
+    return None
 
 
 def _lazyfree_bytes(cgroup: Path) -> tuple[int, int]:

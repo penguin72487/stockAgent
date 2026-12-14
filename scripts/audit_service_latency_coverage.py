@@ -165,7 +165,7 @@ ConvertTo-Json -InputObject $rows -Compress -Depth 3
 """
 WINDOWS_WSL_RUNTIME_QUERY = r"""
 $ErrorActionPreference = 'Stop'
-$processes = @(Get-CimInstance Win32_Process -Filter "Name = 'wsl.exe'")
+$processes = @(Get-CimInstance Win32_Process -Filter "Name = 'wsl.exe'" -Property Name,ProcessId,ParentProcessId,CreationDate,CommandLine)
 $launcher = [regex]::Escape((Join-Path $env:LOCALAPPDATA 'StockAgentPublic\start-caddy.ps1'))
 $logPath = Join-Path $env:LOCALAPPDATA 'StockAgentPublic\logs\startup.log'
 $unreadable = @($processes | Where-Object { -not $_.CommandLine })
@@ -195,13 +195,26 @@ if ($creationByPid.Count -gt 0 -and (Test-Path -LiteralPath $logPath -PathType L
     } finally { $reader.Dispose() }
   } finally { $stream.Dispose() }
 }
-$holders = @($processes | Where-Object {
+$matching = @($processes | Where-Object {
   ([string]$_.CommandLine -match 'stockagent-public-runtime' -and
    [string]$_.CommandLine -match 'exec sleep infinity') -or
   (-not $_.CommandLine -and $matched.ContainsKey([int]$_.ProcessId))
-} | ForEach-Object {
+})
+# Launcher and child commonly belong to the same observation. Only query
+# remaining direct parents, once, even if multiple launchers share one.
+$parents = @{}
+foreach ($p in $processes) { $parents[[int]$p.ProcessId] = $p }
+$missing = @($matching | ForEach-Object { [int]$_.ParentProcessId } |
+  Where-Object { -not $parents.ContainsKey($_) } | Sort-Object -Unique)
+if ($missing.Count) {
+  $filter = ($missing | ForEach-Object { "ProcessId = $_" }) -join ' OR '
+  foreach ($p in (Get-CimInstance Win32_Process -Filter $filter -Property ProcessId,Name,CommandLine)) {
+    $parents[[int]$p.ProcessId] = $p
+  }
+}
+$holders = @($matching | ForEach-Object {
   $process = $_
-  $parent = Get-CimInstance Win32_Process -Filter "ProcessId = $($process.ParentProcessId)"
+  $parent = $parents[[int]$process.ParentProcessId]
   [pscustomobject]@{
     pid = [int]$process.ProcessId
     parent_pid = [int]$process.ParentProcessId
@@ -1021,7 +1034,7 @@ def _windows_caddy_processes() -> list[dict[str, object]] | None:
 def _windows_wsl_runtime_evidence() -> dict[str, object] | None:
     """Observe the foreground holder without publishing editor/session argv."""
 
-    response = _windows_probe(WINDOWS_WSL_RUNTIME_QUERY)
+    response = _windows_probe(WINDOWS_WSL_RUNTIME_QUERY, timeout=25)
     if response is None:
         return None
     try:
