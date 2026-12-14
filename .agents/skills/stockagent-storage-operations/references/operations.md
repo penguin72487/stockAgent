@@ -144,6 +144,13 @@ systemctl start --no-block stockagent-backup-stream.service
 區分仍在輪詢的 worker 與等待原 owner 的候選版本。另查實際持鎖者及該來源的
 當次封裝收據。舊程序交鎖、新版開始輪詢、指定批次開始封裝，三項分開回報。
 
+遷移受容量限制時，先查 `D_turnover` 的下一批缺口與可用週轉空間。若有單包試算，
+分開回報單包和整批能否容納。寫入仍由原 owner 持鎖按實際大小重新檢查。
+要估回收時間，私下保存上述 JSON，隔半小時至七天再用相同查詢加
+`--compare-report 前次檔案`。只在 `retirement_forecast.state=conditional` 時
+回報未固定部分的條件估時，另列固定引用與等待原因。驗收全程加 `--require-complete`，
+逐項查等待與失敗的服務。詳見 penguin 的 `docs/wsl_service_health_and_storage_2026-12-09.md`。
+
 ## 3. D 與 mount namespace
 
 D HDD 現行 NTFS → guarded 正式掛載 → `/srv/stockagent-packed`，是唯一主冷庫。

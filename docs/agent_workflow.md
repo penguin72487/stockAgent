@@ -23,18 +23,25 @@ stockagent-agent status
 其中 `config_errors` 必須保留；狀態查詢成功不等於所有設定通過。
 
 ```bash
-stockagent-agent status | jq '{
+task_id=repair-example  # 換成本次任務 ID
+stockagent-agent status | jq --arg id "$task_id" '{
   git: {head:.git.head, branch:.git.branch, dirty_count:(.git.dirty_paths|length)},
-  services,
-  tasks: [.tasks[] | {task_id,state,next_action}],
-  runs: [(.runs | sort_by(.queued_at_utc) | .[-10:])[] | {run_id,name,state,exit_code,log}]
+  tasks: [.tasks[] | select(.task_id == $id) | {task_id,state}],
+  runs: [(.runs | map(select(.task_id == $id)) | sort_by(.queued_at_utc, .run_id)
+          | .[-10:])[] | {run_id,name,state,exit_code}]
 }'
 stockagent-agent status --architecture --output artifacts/operations/agent-workflow/context.json
 ```
 
-摘要只列任務身分／狀態及最近十筆 run，避免把每個任務的完整 Git 基線與歷史
-反覆載入對話。需要原目標或較早收據時，用 `task show`／`run-status` 定位原紀錄；
-摘要省略不表示已刪除紀錄或完成所有工作。
+上例先篩本次任務，再取其最近十筆 run。新任務尚未建立時兩個清單會是空的。
+需要服務狀態時另選相關服務。需要原目標或較早收據時，用 `task show`／`run-status`
+定位原紀錄。摘要省略不表示已刪除紀錄或完成所有工作。
+
+重複查詢已有私有索引的任務時，可用
+`stockagent-agent status --brief --task-id "$task_id" --limit 10`。
+先看 `observed_at_utc`、`age_seconds` 與 `selected_task`。這是快照，任務變更後
+不會自動更新。需要最新狀態可直接用上方篩選，或以 `stockagent-agent index refresh`
+更新索引。重試或完成前仍須核對原收據。
 
 Git remote refs、遠端節點、載入的服務程式版本、來源 freshness／完整性仍需對應驗收。
 快照檔案的 mtime 只表示檔案年齡；`active` 只表示程序活動。
@@ -110,6 +117,12 @@ stockagent-agent task start repair-example \
 stockagent-agent task show repair-example
 stockagent-agent task update repair-example --next '執行相關測試' --note '根因與修正範圍已定位'
 ```
+
+若 `stockagent-agent task --help` 列出 `handoff`，可用
+`stockagent-agent task handoff repair-example --refresh` 從本機任務收據建立或更新
+交接摘要。後續省略 `--refresh` 可唯讀查詢。缺少或過期時先核對原收據再更新。
+只有需要讀取私有下一步時才加 `--include-next`。交接摘要未查驗 run 或證據內容，
+不能據此宣告完成。
 
 需要固定設定時加 `--config configs/markets/EXACT.yaml`；收據保存檔案 SHA，
 正式實驗仍以解析後設定、資料身分與 canonical manifest 為準。

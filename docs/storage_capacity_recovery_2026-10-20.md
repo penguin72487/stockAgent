@@ -103,6 +103,11 @@ Syncthing canonical local gate 於復原後的 02:18:59 通過：idle、待傳 b
 
 ## 日常操作
 
+下列 journal 查詢只顯示原來源的遷移紀錄。要判斷 penguin 現在能否繼續寫入、
+哪些服務在等待，以及未固定的舊世代還需多久才能回收，請按
+[遷移檢查與估時](wsl_service_health_and_storage_2026-12-09.md#2026-12-13-遷移檢查與估時)
+重新取樣。本文的空間數字和未完成項目均為當時觀察。
+
 ```bash
 source scripts/runtime_env.sh
 

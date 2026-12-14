@@ -4,6 +4,32 @@
 
 ## 可重跑的清冊
 
+### 2026-12-13 遷移檢查與估時
+
+從專案根目錄執行。先將第一輪 JSON 存在私有操作紀錄中。每次使用不同的檔名，避免覆蓋對照組。
+
+```bash
+source scripts/runtime_env.sh
+umask 077
+report_dir="$(mktemp -d service_data/operations/migration-check-XXXXXXXX)"
+run_fintech_python -B -m scripts.check_storage_migration --live --service-namespace \
+  --check-automation --json > "$report_dir/baseline.json"
+```
+
+隔半小時到七天以相同的基準檔比對。嚴格模式仍有待處理項目時會回傳 75，必須查看實際原因。檢查只讀原本的工作流程、掛載、收據、容量及鎖。
+
+```bash
+run_fintech_python -B -m scripts.check_storage_migration --live --service-namespace \
+  --check-automation --require-complete --compare-report "$report_dir/baseline.json"
+```
+
+- `D_turnover` 依上次實際封包及檔案系統配置單位試算。可能已有一包的空間，第二包仍需籌措。只有原寫入者取得寫入鎖，依實際編碼長度重測成功才允許提交。E 槽同時核對虛擬卷、Windows 實體容量及在途預約。短期週轉與持久寫入各有獨立的下限。
+- `retirement_forecast` 依兩份佇列的時間差與淨減量估計未固定的部分，包含同期間新加入工作的影響。固定引用數改變、速度停滯、資料過期或計數不合時不顯示時間。新舊世代的大小及成本會變動，估時不能用於判定完成。
+- `local_worker` 同時列出正在服務和等待載入的程式身分。先確認原工作已交鎖，再核對載入版本與原工作流程。FinMind 仍須等新版 D 清冊、E 讀取交接及 C 回收的分別收據。
+- 本機量測六個同時到達的 E 槽查詢，四組交錯樣本每組從六次查詢降到一次，中位耗時從 4.26 秒降到 2.31 秒。每位寫入者仍須先個別登記空間。量測開始後才到的請求必須等下一次。這組結果只適用於該次負載下的容量檢查。
+
+### 服務與網站
+
 ```bash
 bash scripts/run_boot_recovery_audit.sh --service-health --windows --local-http --json
 bash scripts/run_boot_recovery_audit.sh --service-health --runtime-only

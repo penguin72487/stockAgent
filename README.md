@@ -13,8 +13,10 @@
 已登錄原 Temporal worker 的持久遷移，逐項發布、完整還原後才回收可刪副本；
 處理／等待不代表已完成。可執行 `run_fintech_python scripts/dataset_migration_status.py`
 查看原日誌；原件與唯一歷史不因登錄而自動刪除。
-最新的[寫入容量預算、七日 GC 與精確回收修正](docs/storage_capacity_recovery_2026-10-20.md)
-說明既有產生路徑的空間控制，以及仍阻塞的實機回收／同步界線。
+查 penguin 目前的容量、持鎖程序、服務異常與遷移進度，依
+[WSL 遷移檢查與估時](docs/wsl_service_health_and_storage_2026-12-09.md#2026-12-13-遷移檢查與估時)
+取得新收據。2026-10-20 的[寫入容量預算、七日 GC 與精確回收紀錄](docs/storage_capacity_recovery_2026-10-20.md)
+保留當時的實測與阻塞原因。
 
 ## 目錄
 
