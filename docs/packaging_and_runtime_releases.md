@@ -50,8 +50,7 @@ wheel 提供 Python packages，不能只驗 wheel 便宣稱 systemd／網站資�
 指定的設定連同完整繼承鏈凍結。設定依賴不能逃出 repo 的
 `configs`。`source.zip` 不包含資料、模型、私人環境檔或既有 artifact。
 
-在 repository 之外，以獨立 target 安裝 wheel 並匯入 `stockagent`、`downloader`
-與 `scripts` 驗證；不要只在原 checkout 執行 import 便宣稱 wheel 可用。
+在 checkout 外驗證獨立安裝的 wheel，避免本機原始碼掩蓋漏包的模組。
 遠端解壓前先核對 ZIP 與 receipt，逐個核對檔案、拒絕路徑逃逸；資料依然由
 canonical release/materialization gate 決定可用性。wheel／source receipt
 不是 source publication、CUDA image 或已啟動服務的版本證明。
@@ -64,10 +63,11 @@ run_fintech_python scripts/accept_project_release.py RELEASE/release.json \
 ```
 
 它先檢查 bundle SHA、唯一 regular-file inventory 與路徑，再解壓到獨立目錄，
-使用 receipt 中相同 epoch／umask 離線重建相同 wheel SHA；以 `--no-index
---no-deps --target` 安裝、在 checkout 外匯入四個入口並執行 CLI help，最後
-核對 frozen source 的 training startup provenance；繪圖模組也須從 wheel target
-匯入。所有 log 與中間檔保留，
+使用 receipt 中相同 epoch／umask 離線重建並比對 wheel SHA。
+以 `--no-index --no-deps --target` 安裝後，在 checkout 外確認 `stockagent`、
+`downloader`、`scripts`、`train` 和 `plot_epoch_curves` 的 `__file__` 解析後
+都位於安裝目錄內，再執行 `python -m train --help`。最後切回凍結原始碼，
+確認訓練啟動時的 `source_files_verified` 為真。所有 log 與中間檔保留，
 只有所有步驟通過才寫出 `packaging-acceptance.json`。
 wheel 驗收不代表每份服務的私人設定、資產交付及實際啟動都已驗證。
 
