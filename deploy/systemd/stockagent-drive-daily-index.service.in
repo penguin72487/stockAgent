@@ -1,0 +1,17 @@
+[Unit]
+Description=Validate StockAgent's private Drive pack indexes and advance verified heads
+After=stockagent-service-layout.service network-online.target
+Requires=stockagent-service-layout.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=__REPO_ROOT__
+ExecStart=/bin/bash -c 'source scripts/runtime_env.sh && exec_fintech_python -B scripts/run_drive_daily_index.py'
+TimeoutStartSec=15min
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+ReadWritePaths=/var/lib/stockagent/drive-migration/daily-index

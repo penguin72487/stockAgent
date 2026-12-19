@@ -1,0 +1,11 @@
+[Unit]
+Description=Check newly committed private Drive backups at startup and every six hours
+
+[Timer]
+OnBootSec=6min
+OnUnitInactiveSec=6h
+AccuracySec=1s
+Unit=stockagent-drive-daily-index.service
+
+[Install]
+WantedBy=timers.target

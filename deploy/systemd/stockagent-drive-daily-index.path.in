@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh the private retrieval index when its original uploader seals a version
+After=stockagent-service-layout.service
+
+[Path]
+PathChanged=/var/lib/stockagent/drive-migration/direct-packs/completed-version.signal
+Unit=stockagent-drive-daily-index.service
+
+[Install]
+WantedBy=multi-user.target
