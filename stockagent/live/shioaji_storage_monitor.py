@@ -14,6 +14,7 @@ from datetime import UTC, datetime, time as daytime, timedelta
 import json
 import hashlib
 import math
+import re
 import os
 from pathlib import Path
 import shutil
@@ -142,6 +143,141 @@ def _cached_history_metadata(root: Path, *, cache_dir: Path, now: datetime,
             # unstable observation as a reusable producer generation.
             stats['changed_during_scan_roots'] += 1
     yield from groups.values()
+
+
+# Only PartWriter's flat, atomically replaced Parquet hours qualify. Mutable
+# manifests and partial files always use the ordinary metadata scanner.
+_HOUR_CONTRACT = "shioaji_capture_hour_mtime_v1"
+_MAX_HOUR_CACHE = 8 << 20
+
+
+def _hour_signature(path: Path) -> list[int]:
+    entry = path.lstat()
+    if not stat.S_ISDIR(entry.st_mode):
+        raise ValueError("capture directory changed")
+    return [entry.st_dev, entry.st_ino, entry.st_size, entry.st_mtime_ns, entry.st_ctime_ns]
+
+
+def _load_hours(path: Path, root: Path) -> dict:
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o077 or info.st_size > _MAX_HOUR_CACHE):
+                return {}
+            raw = stream.read(_MAX_HOUR_CACHE + 1)
+        if len(raw) != info.st_size:
+            return {}
+        data = json.loads(raw)
+        checksum = data.pop("sha256")
+        if (checksum == _inventory_digest(data) and data["contract"] == _HOUR_CONTRACT
+                and data["root"] == str(root.absolute()) and isinstance(data["hours"], dict)):
+            return data["hours"]
+    except (OSError, KeyError, ValueError, TypeError, AttributeError, OverflowError, RecursionError):
+        pass
+    return {}
+
+
+def _capture_nodes(root: Path, depth: int = 0):
+    """Visit every day and hour on every pass, including late trading sessions."""
+    with os.scandir(root) as entries:
+        for entry in entries:
+            path = Path(entry.path)
+            if not entry.is_dir(follow_symlinks=False):
+                if entry.is_file(follow_symlinks=False):
+                    yield path, False
+                continue
+            if ((depth == 0 and entry.name in ("ticks", "book_1s", "book_events"))
+                    or (depth == 1 and re.fullmatch(r"trade_date=\d{4}-\d\d-\d\d", entry.name))):
+                yield from _capture_nodes(path, depth + 1)
+            else:
+                yield path, depth == 2 and bool(re.fullmatch(r"hour=(?:[01]\d|2[0-3])", entry.name))
+
+
+def _flat_hour(path: Path):
+    """Fold only canonical part files. An unusual entry forces the full ordinary walk."""
+    from stockagent.data.shioaji_capture_parts import _PART_RE
+    groups = {}
+    with os.scandir(path) as entries:
+        for entry in entries:
+            if not _PART_RE.fullmatch(entry.name):
+                return None
+            info = entry.stat(follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return None
+            # GNU find %T@ emits the exact nanosecond timestamp. Match float parsing.
+            mtime = info.st_mtime_ns / 1_000_000_000
+            day = datetime.fromtimestamp(mtime, TAIPEI).date().toordinal()
+            row = groups.setdefault(day, [0, mtime, 0])
+            row[0] += info.st_size
+            row[1] = max(row[1], mtime)
+            row[2] += 1
+    return list(groups.values())
+
+
+def _usable_hour(previous, signature, stamp):
+    if not isinstance(previous, dict) or previous.get("signature") != signature:
+        return False
+    try:
+        return (type(previous["audit"]) in (float, int) and 0 <= stamp - previous["audit"] < INVENTORY_RECHECK_SECONDS
+                and isinstance(previous["groups"], list)
+                and all(type(size) is int and size >= 0 and type(count) is int and count > 0
+                        and type(ts) in (int, float) and math.isfinite(ts)
+                        for size, ts, count in previous["groups"]))
+    except (KeyError, ValueError, TypeError, OverflowError):
+        return False
+
+
+def _capture_metadata(root: Path, *, cache_dir: Path, now: datetime, force: bool, stats: dict):
+    """Observation only. An out-of-protocol in-place edit requires --force-full-scan."""
+    path = cache_dir / ("capture-" + hashlib.sha256(str(root.absolute()).encode()).hexdigest() + ".json")
+    previous = {} if force else _load_hours(path, root)
+    stamp = now.timestamp()
+    current = {}
+    for directory, hour in _capture_nodes(root):
+        if hour:
+            slot = str(directory.relative_to(root))
+            try:
+                signature = _hour_signature(directory)
+                prior = previous.get(slot)
+                reused = _usable_hour(prior, signature, stamp)
+                groups = prior["groups"] if reused else _flat_hour(directory)
+                if groups is not None and _hour_signature(directory) == signature:
+                    if reused:
+                        current[slot] = prior
+                        stats["reused_epoch_roots"] += 1
+                        stats["avoided_file_stats"] += sum(row[2] for row in groups)
+                        stats["oldest_full_audit_unix"] = min(stats["oldest_full_audit_unix"], prior["audit"])
+                    else:
+                        current[slot] = {"signature": signature, "audit": stamp, "groups": groups}
+                        stats["scanned_epoch_roots"] += 1
+                    yield from groups
+                    continue
+            except (FileNotFoundError, NotADirectoryError, ValueError):
+                pass
+            stats["changed_during_scan_roots"] += 1
+        stats["legacy_or_busy_roots"] += 1
+        if directory.is_file() and not directory.is_symlink():
+            try:
+                info = directory.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                yield info.st_size, info.st_mtime_ns / 1_000_000_000, 1
+        else:
+            for size, mtime in _iter_file_metadata(directory):
+                yield size, mtime, 1
+    if current != previous or force:
+        data = {"contract": _HOUR_CONTRACT, "root": str(root.absolute()), "hours": current}
+        data["sha256"] = _inventory_digest(data)
+        encoded = json.dumps(data, separators=(",", ":"), allow_nan=False).encode()
+        try:
+            if len(encoded) > _MAX_HOUR_CACHE:
+                stats["cache_write_errors"] += 1
+            else:
+                atomic_write_bytes(path, encoded, mode=0o600, durable=False)
+        except OSError:
+            stats["cache_write_errors"] += 1
 
 
 def _counted_metadata(root: Path, *, cache_dir: Path | None, now: datetime,
@@ -389,10 +525,14 @@ def _scan_dataset(
                    'legacy_or_busy_roots': 0, 'avoided_file_stats': 0,
                    'changed_during_scan_roots': 0,
                    'cache_write_errors': 0, 'oldest_full_audit_unix': now.timestamp()}
-    selected_cache = inventory_cache if spec.dataset_id == 'futures_history' else None
+    capture = spec.dataset_id in ("fop_stream", "top200_stream")
+    selected_cache = inventory_cache if capture or spec.dataset_id == 'futures_history' else None
     for root in spec.roots:
-        for file_size, file_mtime, count in _counted_metadata(
-                root, cache_dir=selected_cache, now=now, force=force_full_scan, stats=cache_stats):
+        eligible = capture and selected_cache is not None and not root.is_symlink() and root.is_dir()
+        scanner = _capture_metadata if eligible else _counted_metadata
+        for file_size, file_mtime, count in scanner(
+                root, cache_dir=selected_cache if eligible or not capture else None,
+                now=now, force=force_full_scan, stats=cache_stats):
             size = max(0, file_size)
             total_bytes += size
             file_count += count
@@ -431,7 +571,7 @@ def _scan_dataset(
         ],
     }
     if selected_cache is not None:
-        result['inventory_reuse'] = {**cache_stats, 'contract': INVENTORY_CACHE_CONTRACT,
+        result['inventory_reuse'] = {**cache_stats, 'contract': _HOUR_CONTRACT if capture else INVENTORY_CACHE_CONTRACT,
                                      'full_recheck_seconds': INVENTORY_RECHECK_SECONDS,
                                      'not_data_integrity_acceptance': True}
     return result

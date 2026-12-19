@@ -945,6 +945,27 @@ def rank(db, maximum, *, excluded="", device=None):
             )
 
 
+# Only a fresh ranking hint can defer a ZIP. Keep retries, reconciliations
+# and all existing proofs outside the rule. Use the same probe size and
+# minimum benefit as the alternate publisher, never as verification.
+_FRESH_LOW_ZIP = """(state='ready' AND bytes>? AND benefit IS NOT NULL
+    AND benefit<? AND path LIKE '%.zip' AND attempts=0 AND retry=0
+    AND interrupted=0 AND saved=0 AND detail IS NULL AND finished IS NULL
+    AND before_bytes IS NULL AND after_bytes IS NULL)"""
+
+
+def _capacity_candidates(db, *, maximum, now, device, excluded, limit, probe_bytes, minimum_saving):
+    """Rank before LIMIT. With no other grant, try one ZIP and recheck demand."""
+    rows = db.execute(
+        f"""SELECT rowid,*,{_FRESH_LOW_ZIP} AS last_resort
+            FROM objects WHERE state IN ('ready','intent','review') AND bytes<=?
+              AND retry<=? AND (state!='ready' OR (device=? AND path NOT LIKE ?))
+            ORDER BY state!='ready' DESC,last_resort,benefit DESC,bytes DESC LIMIT ?""",
+        (probe_bytes, minimum_saving, maximum, now, device, excluded, limit),
+    ).fetchall()
+    return [row for row in rows if not row["last_resort"]] or rows[:1]
+
+
 def public_fallback_candidates(db, *, maximum, minimum_saving, probe_bytes, limit, now, device, private=False):
     """A large low-yield guess must not take the next shared HDD turn."""
     return db.execute(
@@ -954,6 +975,71 @@ def public_fallback_candidates(db, *, maximum, minimum_saving, probe_bytes, limi
         (device, maximum, now, tiers.PRIVATE_PREFIX + 'objects/%' if private else 'objects/%',
          minimum_saving, probe_bytes, limit),
     ).fetchall()
+
+
+def _measured_wave_limit(db, *, now, device, seconds, maximum, probe_bytes):
+    """Soft per-object budget, only from this device's recent completed leases.
+
+    Prefer large-file samples if available. A slow upper quartile avoids
+    letting one cached file set an unrealistic linear transfer estimate.
+    The result only reorders work and never grants or revokes admission.
+    """
+    costs, large = [], []
+    for size, raw in db.execute(
+        """SELECT bytes,detail FROM objects WHERE device=? AND state='verified'
+           AND finished BETWEEN ? AND ? AND detail IS NOT NULL AND interrupted=0
+           ORDER BY finished DESC LIMIT 16""", (device, now-3600, now)
+    ):
+        try:
+            proof = json.loads(raw)
+        except (ValueError, TypeError):
+            continue
+        if (type(size) is not int or size <= 0 or not isinstance(proof, dict)
+                or proof.get("already_stable") is not False
+                or proof.get("native_full_sha_verified") is not True):
+            continue
+        elapsed = proof.get("lease_seconds")
+        if type(elapsed) not in (float, int) or not 0 < elapsed <= 7200:
+            continue
+        cost = elapsed / size
+        if cost > 0:
+            costs.append(cost)
+            if size >= probe_bytes:
+                large.append(cost)
+    if not costs:
+        return None
+    sample = sorted(large or costs)
+    rate = sample[(3 * len(sample) - 1) // 4]
+    if rate * maximum <= seconds:
+        return maximum
+    return max(1, int(seconds / rate))
+
+
+def _short_wave(db, fallback, *, bound, device, now, limit, minimum_saving, private,
+                probe_bytes=1024**3):
+    """Prefer a useful fitting wave. Never lose the only available grant."""
+    if bound is None or any(row["state"] != "ready" for row in fallback):
+        return fallback
+    if fallback and all(row["bytes"] <= bound for row in fallback):
+        return fallback
+    # No new sampling or retries. The regular ranking already paid to
+    # measure these candidates. Respect the selected scope and generation.
+    rows = db.execute(
+        f"""SELECT rowid,* FROM objects INDEXED BY capacity_ready_device_benefit
+            WHERE state='ready' AND device=? AND retry<=? AND bytes<=?
+              AND path LIKE ? AND benefit>0 AND NOT {_FRESH_LOW_ZIP}
+            ORDER BY benefit DESC,bytes DESC LIMIT ?""",
+        (device, now, bound, tiers.PRIVATE_PREFIX+'objects/%' if private else 'objects/%',
+         probe_bytes, minimum_saving, limit),
+    ).fetchall()
+    useful = [row for row in rows if row["benefit"] >= minimum_saving]
+    if useful:
+        return useful
+    if fallback and (fallback[0]["benefit"] or 0) >= minimum_saving:
+        return fallback
+    # A low-yield probe can still help, but commit to just one, then
+    # let the capacity owner re-evaluate demand and measured savings.
+    return rows[:1] or fallback
 
 
 def ranked_public_turn(db, *, maximum, minimum_saving, probe_bytes, limit, now, device, seconds, private=False):
@@ -1533,12 +1619,11 @@ def run(policy, *, state_root=STATE, admitted_session=None):
         scope = demand.get("prepared_excluded_scope")
         excluded = tiers.PRIVATE_PREFIX + "%" if scope == "private" else "objects/%" if scope == "public" else ""
         rank(db, maximum, excluded=excluded, device=device)
-        candidates = db.execute(
-            """SELECT rowid,* FROM objects WHERE state IN ('ready','intent','review') AND bytes<=?
-                          AND retry<=? AND (state!='ready' OR (device=? AND path NOT LIKE ?))
-                          ORDER BY state!='ready' DESC,benefit DESC,bytes DESC LIMIT ?""",
-            (maximum, now, device, excluded, min(policy["maximum_cycle_objects"], 32)),
-        ).fetchall()
+        candidates = _capacity_candidates(
+            db, maximum=maximum, now=now, device=device, excluded=excluded,
+            limit=min(policy["maximum_cycle_objects"], 32), probe_bytes=policy["native_batch_bytes"],
+            minimum_saving=policy.get("minimum_saving_ratio", 0.05),
+        )
         if not candidates:
             cursor, scan_after = db.execute(
                 "SELECT shard,scan_after FROM control"
@@ -1557,6 +1642,17 @@ def run(policy, *, state_root=STATE, admitted_session=None):
         row = candidates[0]
         domain = payload(row["path"])[0]
         wave_rows = [item for item in candidates if payload(item["path"])[0] == domain]
+        measured = None
+        if admitted_session is not None and pending is None:
+            measured = _measured_wave_limit(
+                db, now=now, device=device, seconds=policy["maximum_cycle_seconds"],
+                maximum=maximum, probe_bytes=policy["native_batch_bytes"])
+            wave_rows = _short_wave(
+                db, wave_rows, bound=measured, device=device, now=now,
+                limit=min(policy["maximum_cycle_objects"], 32),
+                minimum_saving=policy.get("minimum_saving_ratio", 0.05), private=domain=="private",
+                probe_bytes=policy["native_batch_bytes"])
+            row = wave_rows[0]
         tried_domains = {domain}
         def other_domain_turn(busy):
             nonlocal row, domain, wave_rows
@@ -1572,6 +1668,12 @@ def run(policy, *, state_root=STATE, admitted_session=None):
                 now=time.time(), device=device, seconds=policy['maximum_cycle_seconds'],
                 private=alternate == 'private',
             )
+            if measured is not None:
+                rows = _short_wave(
+                    db, rows, bound=measured, device=device, now=time.time(),
+                    limit=min(policy["maximum_cycle_objects"], 32),
+                    minimum_saving=policy.get("minimum_saving_ratio", 0.05), private=alternate=="private",
+                    probe_bytes=policy["native_batch_bytes"])
             if rows:
                 row, domain, wave_rows = rows[0], alternate, rows
             return bool(rows)
@@ -1633,23 +1735,50 @@ def run(policy, *, state_root=STATE, admitted_session=None):
                        else handles.enter_context(tiers.capacity_session(diagnostic_root=state_root/"diagnostics")))
             admitted = True
             deadline = time.monotonic() + 30
+            # fund_returns keeps one warm Windows session, not one 120s
+            # publication window. Keep the ranked cursor and maintenance
+            # owner, but lend every higher-order lock back between objects.
+            # A direct single-turn caller without a session keeps its batch.
+            def take_fences(stack, rows, *, first):
+                if coordinate_retirement:
+                    turn = (retirement_turn.wait_for_writer(
+                        turn_root, waiting=waiting_for_retirement, timeout_seconds=45)
+                        if first else retirement_turn.turn(turn_root, retirement=False))
+                    stack.enter_context(turn)
+                stack.enter_context(tiers.publication_window(
+                    rows, wait_for_dataset_turn=first and warmed is not None))
+                stack.enter_context(packed_snapshots._try_publication_lock(write_owner))
+
+            advanced = False
             while True:
                 try:
-                    permission = (retirement_turn.wait_for_writer(turn_root, waiting=waiting_for_retirement,
-                                                                  timeout_seconds=45)
-                                  if coordinate_retirement else nullcontext())
-                    with permission, tiers.publication_window(
-                        wave_rows,
-                        wait_for_dataset_turn=warmed is not None,
-                    ), packed_snapshots._try_publication_lock(write_owner):
-                        # Build useful headroom in a bounded sequential turn before
-                        # another whole-source publisher can consume the first few MiB.
+                    with ExitStack() as fences:
+                        take_fences(fences, wave_rows, first=True)
                         end = time.monotonic() + policy["maximum_cycle_seconds"]
                         logical = 0
                         last_seconds_per_byte=0
                         next_source_check = 0.0
                         phase = "runway_funded"
-                        for item in wave_rows:
+                        for position, item in enumerate(wave_rows):
+                            if position and admitted_session is not None:
+                                # _encode_under_owner has already journalled its
+                                # result, including verify-only or excluded rows.
+                                # Never retry a stale wave from its start.
+                                advanced = True
+                                fences.close()
+                                if time.monotonic() >= end or (
+                                        coordinate_retirement and retirement_turn.retirement_requested(turn_root)):
+                                    break
+                                row = item
+                                take_fences(fences, [item], first=False)
+                                if (tiers.AUTHORITY.stat().st_dev != device
+                                        or placement.load_policy() != enrolled
+                                        or places._reader() is None):
+                                    return report(db, state_root, demand, "waiting_owner",
+                                                  blocker="placement_changed")
+                                # The installed generation, registration, active
+                                # readers and free disk are checked again below.
+                                next_source_check = 0.0
                             if (
                                 time.monotonic() >= end
                                 or logical + item["bytes"] > wave
@@ -1731,6 +1860,9 @@ def run(policy, *, state_root=STATE, admitted_session=None):
                         return report(db, state_root, demand, 'waiting_owner', blocker='retirement_turn')
                     raise
                 except tiers.ColdTierOwnerBusy as exc:
+                    if advanced:
+                        return report(db, state_root, demand, "waiting_owner", blocker=exc.owner,
+                                      eligible_D_object_bytes=row["bytes"])
                     if time.monotonic() >= deadline:
                         raise
                     if other_domain_turn(exc):

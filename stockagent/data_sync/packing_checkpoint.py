@@ -583,6 +583,29 @@ class SealedPackHints:
         self.statistics = {'hint_files': 0, 'files_loaded': 0, 'objects_loaded': 0,
                            'missing_objects': 0, 'rejected': 0}
 
+    def publication_member_index(self, estimate):
+        """The live publisher owns its disposable SQLite index.
+
+        Direct reader and offline trial calls to member_index still enforce
+        explicit bounds. Preserve a zero grant and make the RAM/E decision
+        before loading any receipts, never by replaying a partially fed index.
+        """
+        from stockagent.data_sync.packed_metadata import volatile_growth_bytes
+
+        if type(estimate) is not int or estimate < 0:
+            raise ValueError("invalid retry estimate")
+        if not estimate:
+            return self.member_index(0)
+        free = volatile_growth_bytes()
+        # The growth probe has already subtracted the codec margin.
+        if not free:
+            return self.member_index(0)
+        index = self.member_index(min(estimate, free))
+        grow = getattr(index, 'use_publisher_headroom', None)
+        if grow is not None:
+            grow()
+        return index
+
     @staticmethod
     def member_index(volatile_index_bytes):
         from stockagent.data_sync.packed_metadata import MetadataRows

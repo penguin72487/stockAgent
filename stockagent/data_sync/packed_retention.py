@@ -365,6 +365,8 @@ def build_plan(config: RetentionConfig, *, now_ns: int | None = None) -> dict[st
             continue
         retained_refs.update(_manifest_refs(item[1]))
 
+    from stockagent.data_sync import private_recovery as recovery_guard
+    retained_refs.update(recovery_guard.retained(root))
     stored: dict[str, Path] = {}
     for path in sorted((root / "objects").glob("*/*/*")):
         if path.is_file() and not path.is_symlink():
@@ -474,6 +476,8 @@ def apply_plan(
         if references:
             raise SnapshotError(f"packed store has live process references: {references}")
         plan = build_plan(config)
+        from stockagent.data_sync import private_recovery as recovery_guard
+        recovery_guard.fence(config.sync_root, (row['path'] for row in plan['entries']))
         if plan["plan_fingerprint"] != expected_fingerprint:
             raise SnapshotError("retention plan changed; inspect a fresh dry run")
         if plan["blockers"]:

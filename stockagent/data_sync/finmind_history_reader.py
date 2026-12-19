@@ -13,6 +13,7 @@ import sqlite3
 import stat
 import struct
 import tempfile
+import threading
 import time
 
 from downloader.artifact_io import atomic_write_bytes
@@ -670,52 +671,218 @@ def compare_C(cold, fixed, document, source, *, progress=lambda _event: None, wo
     return result
 
 
+def _enter_reader_lock(reader, lock, *, receipt_pin=None):
+    """Wait for the same physical publisher lock before any E reserve, decode or receipt change."""
+    # Only a completed Complement request holding its response can outlast the
+    # usual interactive timeout. Ten minutes spans two normal cold-tier turns.
+    deadline = time.monotonic() + (600 if receipt_pin is not None else 3)
+    pause = 0.2
+    original = _signature(lock) if receipt_pin is not None else None
+
+    def guard():
+        if receipt_pin is not None and (_signature(reader_pin()) != receipt_pin or _signature(lock) != original):
+            raise SnapshotError('FinMind retained receipt reader authority changed while waiting')
+
+    while True:
+        guard()
+        try:
+            reader.enter_context(packed._try_publication_lock(lock, shared=True))
+        except packed.PackedPublicationBusy as busy:
+            if receipt_pin is not None and (busy.lock_path != lock or busy.shared is not True
+                                             or busy.lock_identity != original[:2]):
+                raise
+            remaining = deadline-time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(pause, remaining))
+            if receipt_pin is not None:
+                pause = min(2.0, pause*2)
+        else:
+            guard()
+            return
+
+
+def _indexed_files(db, names, *, missing_ok=False):
+    """Batch exact primary-key probes, preserving request order and miss semantics."""
+    width = db.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
+    if width < 1:
+        raise SnapshotError('FinMind index cannot bind a name')
+    selected = []
+    for start in range(0, len(names), width):
+        batch = names[start:start+width]
+        for name in batch:
+            if (not isinstance(name, str) or scope_for(name) is None
+                    or packed._safe_relative_path(name, 'FinMind history member').as_posix() != name):
+                raise SnapshotError('FinMind history request is outside the frozen scope')
+        # Expand bound keys, never user-supplied SQL. CROSS JOIN keeps the
+        # request as outer loop, so an index with millions of unrelated rows
+        # cannot become the driving table. The same query serves both readers.
+        keys = ','.join(['(?)'] * len(batch))
+        query = ('WITH requested(path) AS (VALUES ' + keys + ') '
+                 'SELECT e.path,e.body FROM requested AS q CROSS JOIN entries AS e ON e.path=q.path')
+        found = {}
+        for name, body in db.execute(query, batch):
+            row = json.loads(body)
+            if (name in found or row['path'] != name or row['kind'] != 'file'
+                    or type(row['size']) is not int or row['size'] < 0):
+                raise SnapshotError('FinMind history request does not name a regular file')
+            found[name] = row
+        for name in batch:
+            if name in found:
+                selected.append(found.pop(name))
+            elif not missing_ok:
+                raise HistoryMemberNotFound(name)
+        if found:
+            raise SnapshotError('FinMind index provided an unrequested member')
+    return selected
+
+
+def _selected_objects(cold, fixed, selected):
+    needed = {digest for row in selected for digest, _ in packed._storage_extents(row['storage'], row['size'])}
+    signatures = {}
+    largest_directory = 0
+    for obj in fixed.manifest['archive']['objects']:
+        if obj['sha256'] not in needed:
+            continue
+        needed.remove(obj['sha256'])
+        path = packed._read_object_path(cold, obj['relpath'], 'FinMind original object')
+        signature = _signature(path)
+        if signature[2] != obj['bytes']:
+            raise SnapshotError('FinMind original packed object length differs')
+        signatures[path] = signature
+        if obj['kind'] == 'pack':
+            largest_directory = max(largest_directory, obj.get('file_count', packed.MAX_PACK_MEMBERS))
+        if not needed:
+            break
+    if needed:
+        raise SnapshotError('FinMind original object is absent from its fixed manifest')
+    return signatures, largest_directory
+
+
+def _check_originals(cold, signatures):
+    if any(_signature(path) != sig for path, sig in signatures.items()):
+        raise SnapshotError('FinMind original packed object changed during read')
+    packed._check_packed_read_authority(cold)
+
+
+class _DecodeCapacity:
+    """Admit overlapping readers against visible host/cgroup RAM, never E."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.inflight = 0
+
+    @contextmanager
+    def reserve(self, amount):
+        from stockagent.data_sync.packed_sqlite_delta import resident_memory_headroom
+
+        with self.lock:
+            if self.inflight + amount > resident_memory_headroom():
+                raise SnapshotError('FinMind direct history batch exceeds available RAM; split by pack')
+            self.inflight += amount
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.inflight -= amount
+
+
+_decode_capacity = _DecodeCapacity()
+if hasattr(os, 'register_at_fork'):
+    os.register_at_fork(after_in_child=_decode_capacity.__init__)
+
+
+def _read_indexed_bytes(cold, fixed, document, names, *, receipt_pin=None):
+    """One publication lease, immutable SQLite index and physical ZIP pass per request.
+
+    Accepted bytes remain private until all SHA, source, pin and index checks pass.
+    Only the pinned Complement lookup may report an exact index miss as None.
+    """
+    if not isinstance(names, (list, tuple)) or not names:
+        raise SnapshotError('FinMind direct history requires a nonempty list or tuple')
+    cold = cold.absolute()
+    receipts = receipt_pin is not None
+    lock = cold/'.local-state/locks/publish-retention-global.lock'
+    with ExitStack() as reader:
+        names = tuple(names)
+        if any(not isinstance(name, str) for name in names) or len(set(names)) != len(names):
+            raise SnapshotError('FinMind direct history names are invalid or duplicated')
+        if receipts and any(scope_for(name) != 'receipts' or not name.endswith('.json') for name in names):
+            raise SnapshotError('only retained original receipts can wait for a publication')
+        _enter_reader_lock(reader, lock, receipt_pin=receipt_pin)
+        # A queued downloader may wait up to ten minutes. Admit index rows
+        # only when it can actually read them, before opening the database.
+        reader.enter_context(_decode_capacity.reserve(len(names) * 4096))
+        inventory = packed._read_object_path(cold, fixed.manifest['archive']['inventory']['relpath'],
+                                             'FinMind fixed inventory')
+        control = {path: _signature(path) for path in (fixed.manifest_path, inventory, lock, document)}
+        if receipts:
+            control[reader_pin()] = receipt_pin
+        with open_index(cold, fixed, document) as (db, _):
+            selected = _indexed_files(db, names, missing_ok=receipts)
+            by_name = {row['path']: row for row in selected}
+            largest = max((row['size'] for row in selected), default=0)
+            if receipts and largest > 16 * 1024**2:
+                raise SnapshotError('FinMind retained receipt exceeds its byte limit')
+            result = dict.fromkeys(names)
+            if selected:
+                signatures, members = _selected_objects(cold, fixed, selected)
+                control.update(signatures)
+                # Bytes already returned, one member being joined, decompressor
+                # buffers and one physical ZIP directory. No fixed batch ceiling.
+                peak = sum(row['size'] for row in selected) + largest + 2048 * members
+                reader.enter_context(_decode_capacity.reserve(peak + 2 * min(largest, 8 * 1024**2)))
+
+                def consume(stream, row):
+                    name = row['path']
+                    if by_name.pop(name, None) != row:
+                        raise SnapshotError('FinMind direct member is unexpected or duplicated')
+                    result[name] = b''.join(packed._verified_member_blocks(
+                        stream, row['size'], row['sha256'], label=name))
+
+                packed._materialize_indexed_files(cold, fixed.manifest, selected, None,
+                    d_primary_native_blob_reads=False, d_primary_native_pack_reads=False,
+                    durable=False, on_copy=None, durability_queue=None, consume_file=consume)
+                if by_name:
+                    raise SnapshotError('FinMind direct member was not delivered')
+        _check_originals(cold, control)
+    return result
+
+
+def read_fixed_history_bytes(snapshot_id, manifest_sha256, names):
+    """Read originals in request order without extracting a second workset."""
+    from stockagent.data_sync import workspace_volume as volume
+
+    config = volume.configuration()
+    volume.check(c=config)
+    cold = Path(config['cold_root'])/'.local-state/private-history'
+    fixed = packed.resolve_packed_snapshot_id(cold, DATASET, snapshot_id, require_objects=False)
+    if fixed.manifest_sha256 != manifest_sha256:
+        raise SnapshotError('FinMind on-demand request differs from its fixed D version')
+    document = Path(config['mount_point'])/'migration'/STATE/(manifest_sha256+'.json')
+    return _read_indexed_bytes(cold, fixed, document, names)
+
+
 @contextmanager
-def materialize(cold, fixed, document, names, workspace, *, reserve=lambda _n: nullcontext()):
+def materialize(cold, fixed, document, names, workspace, *, reserve=lambda _n: nullcontext(), receipt_pin=None):
     """Decode selected originals to a leased E work directory, once per demand."""
     cold, workspace = cold.absolute(), workspace.absolute()
     _regular_private_directory(workspace)
     names = tuple(names)
     if not 1 <= len(names) <= 4096 or len(set(names)) != len(names):
         raise SnapshotError('FinMind history read requires a bounded list of distinct names')
+    if receipt_pin is not None and (len(names) != 1 or scope_for(names[0]) != 'receipts'
+                                    or not names[0].endswith('.json')):
+        raise SnapshotError('only a retained original receipt can wait for a publication')
     with ExitStack() as working:
         reader = working.enter_context(ExitStack())
         lock = cold/'.local-state/locks/publish-retention-global.lock'
-        deadline = time.monotonic() + 3
-        while True:
-            try:
-                reader.enter_context(packed._try_publication_lock(lock, shared=True))
-                break
-            except packed.PackedPublicationBusy:
-                remaining = deadline-time.monotonic()
-                if remaining <= 0:
-                    raise
-                time.sleep(min(0.2,remaining))
-        selected = []
+        _enter_reader_lock(reader, lock, receipt_pin=receipt_pin)
         with open_index(cold, fixed, document) as (db, _):
-            for name in names:
-                if scope_for(name) is None or packed._safe_relative_path(name, 'FinMind history member').as_posix() != name:
-                    raise SnapshotError('FinMind history request is outside the frozen scope')
-                result = db.execute('SELECT body FROM entries WHERE path=?', (name,)).fetchone()
-                if result is None:
-                    raise HistoryMemberNotFound(name)
-                row = json.loads(result[0])
-                if row['path'] != name or row['kind'] != 'file':
-                    raise SnapshotError('FinMind history request does not name a regular file')
-                selected.append(row)
+            selected = _indexed_files(db, names)
         total = sum(row['size'] for row in selected)
         if not 0 <= total <= _REQUEST_LIMIT:
             raise SnapshotError('FinMind history request exceeds its E read allowance')
-        objects = {obj['sha256']: obj for obj in fixed.manifest['archive']['objects']}
-        needed = {digest for row in selected for digest, _ in packed._storage_extents(row['storage'], row['size'])}
-        signatures = {}
-        for digest in needed:
-            obj = objects[digest]
-            path = packed._read_object_path(cold, obj['relpath'], 'FinMind original object')
-            signature = _signature(path)
-            if signature[2] != obj['bytes']:
-                raise SnapshotError('FinMind original packed object length differs')
-            signatures[path] = signature
+        signatures, _ = _selected_objects(cold, fixed, selected)
         with reserve(total + len(selected) * 8192):
             scratch = workspace/'reader-worksets'
             scratch.mkdir(mode=0o700, exist_ok=True)
@@ -733,9 +900,7 @@ def materialize(cold, fixed, document, names, workspace, *, reserve=lambda _n: n
             packed._materialize_indexed_files(cold, fixed.manifest, selected, destination,
                 d_primary_native_blob_reads=False, d_primary_native_pack_reads=False,
                 durable=False, on_copy=None, durability_queue=None)
-            if any(_signature(path) != sig for path, sig in signatures.items()):
-                raise SnapshotError('FinMind original packed object changed during read')
-            packed._check_packed_read_authority(cold)
+            _check_originals(cold, signatures)
         reader.close()
         yield directory
 
@@ -758,7 +923,7 @@ def open_fixed_history(snapshot_id, manifest_sha256, names):
 
 
 @contextmanager
-def open_retained_member(owner_root, member_path):
+def open_retained_member(owner_root, member_path, *, receipt_writer=False):
     """Borrow one original from the pinned FinMind reader without copying its tree."""
     from stockagent.data_sync import provider_workspace, workspace_volume as volume
 
@@ -776,37 +941,55 @@ def open_retained_member(owner_root, member_path):
     config = volume.configuration()
     volume.check(c=config)
     cold = Path(config['cold_root'])/'.local-state/private-history'
+    receipt_generation = _signature(pin) if receipt_writer else None
     selected = packed.resolve_packed_pin(cold, pin, expected_dataset=DATASET, require_objects=False)
     workspace = Path(config['mount_point'])/'migration'/STATE
     with materialize(cold, selected, workspace/(selected.manifest_sha256+'.json'), [name], workspace,
+                     receipt_pin=receipt_generation,
                      reserve=lambda size: reserve_E(workspace, size, transient_read=True)) as staged:
         yield staged/name, selected.manifest_sha256
 
 
-def retained_receipt(owner_root, receipt_path):
-    """Look up a missing legacy receipt after its C tree hands off to the D reader."""
-    from stockagent.data_sync import provider_workspace
-    from stockagent.data_sync.packed_member_stream import read_stable_bytes
+def retained_receipts(owner_root, receipt_paths):
+    """Look up a batch of missing Complement originals in input order."""
+    from stockagent.data_sync import provider_workspace, workspace_volume as volume
 
+    if not isinstance(receipt_paths, (tuple, list)) or not receipt_paths:
+        raise SnapshotError('FinMind receipts require a nonempty list or tuple')
     owner_root = Path(owner_root).absolute()
     if owner_root != provider_workspace.ROOT/'data_finmind/complement':
-        return None
+        return (None,) * len(receipt_paths)
     scope = owner_root/'receipts/USStockPriceMinute'
-    if not receipt_path.absolute().is_relative_to(scope):
+    paths = tuple(Path(path).absolute() for path in receipt_paths)
+    if any(not path.is_relative_to(scope) for path in paths):
         raise SnapshotError('FinMind receipt lookup is outside its retained scope')
+    names = tuple('complement/' + path.relative_to(owner_root).as_posix() for path in paths)
+    if any(not name.endswith('.json') or packed._safe_relative_path(name, 'FinMind receipt').as_posix() != name
+           for name in names):
+        raise SnapshotError('FinMind receipt lookup requires exact retained JSON paths')
     if scope.is_dir() and _readonly_tree(scope):
-        # Current writes use the E overlay. The legacy tree still answers
-        # existence queries locally until its directory interface hands off.
+        # The legacy C directory can still answer existence queries locally.
         placement = provider_workspace.load()['providers'].get('finmind')
         if placement:
             original = Path(placement['backup'])/'complement/receipts/USStockPriceMinute'
             if original.is_dir() and scope.samefile(original):
-                return None
-    try:
-        with open_retained_member(owner_root, receipt_path) as (path, _):
-            return read_stable_bytes(path, maximum=16*1024**2)
-    except HistoryMemberNotFound:
-        return None
+                return (None,) * len(paths)
+    pin = reader_pin()
+    if not os.path.lexists(pin) and not pin.parent.exists():
+        return (None,) * len(paths)
+    config = volume.configuration()
+    volume.check(c=config)
+    cold = Path(config['cold_root'])/'.local-state/private-history'
+    generation = _signature(pin)
+    fixed = packed.resolve_packed_pin(cold, pin, expected_dataset=DATASET, require_objects=False)
+    document = Path(config['mount_point'])/'migration'/STATE/(fixed.manifest_sha256+'.json')
+    data = _read_indexed_bytes(cold, fixed, document, tuple(dict.fromkeys(names)), receipt_pin=generation)
+    return tuple(data[name] for name in names)
+
+
+def retained_receipt(owner_root, receipt_path):
+    """Keep the downloader's scalar API on the same direct, pinned reader."""
+    return retained_receipts(owner_root, (receipt_path,))[0]
 
 
 @contextmanager

@@ -34,14 +34,28 @@ STAGE_NAME = re.compile(r"\d{4}-\d{2}-\d{2}-[a-f0-9]{32}")
 STAGE_INPUT = re.compile(r"final-through-\d{8}|predecision|stock-reference")
 
 
+# A reviewed retry belongs to this one close batch only.
+_RECHECK_1210 = (STAGED_CLOSE / "2026-12-11-7ecfcdba2db640938056b9d600af785f"
+                 / "final-through-20261211-recheck-1210")
+
+
+def staged_close_name(relative: str) -> str | None:
+    """Use the same canonical path rule at capture and metadata admission."""
+    path = PurePosixPath(relative)
+    if (path.as_posix() != relative or path.parent.parent != STAGED_CLOSE
+            or not STAGE_NAME.fullmatch(path.parent.name)
+            or not (STAGE_INPUT.fullmatch(path.name) or path in (_RECHECK_1210, PurePosixPath('training_prepared/clock_forward_20261208_v1/staged-close/2026-12-16-0e6dd5a7e8a5437481299c8ff03f0fd6/final-through-20261211-recheck-1210')))):
+        return None
+    return path.name
+
+
 def portable_close_target(source: Path, relative: str, original: str) -> str | None:
     """Only the original close writer's directory aliases inside this study."""
-    path = Path(relative)
-    if (source.name != 'data_tw_index_futures' or path.as_posix() != relative
-            or path.parent.parent != STAGED_CLOSE or not STAGE_NAME.fullmatch(path.parent.name)
-            or not STAGE_INPUT.fullmatch(path.name)):
+    name = staged_close_name(relative)
+    if source.name != 'data_tw_index_futures' or name is None:
         return None
-    target = source / STUDY_ROOT / path.name
+    path = Path(relative)
+    target = source / STUDY_ROOT / name
     if original != str(target):
         return None
     try:
@@ -63,9 +77,9 @@ def close_link_bindings(source: Path) -> dict[str, str]:
         if not STAGE_NAME.fullmatch(stage.name) or stage.is_symlink() or not stage.is_dir():
             continue
         for alias in stage.iterdir():
-            if not STAGE_INPUT.fullmatch(alias.name) or not alias.is_symlink():
-                continue
             relative = alias.relative_to(source).as_posix()
+            if staged_close_name(relative) is None or not alias.is_symlink():
+                continue
             original = os.readlink(alias)
             if portable_close_target(source, relative, original) is not None:
                 bindings[relative] = original

@@ -94,7 +94,18 @@ def retry_backup_transport() -> dict[str, object]:
         return {"state": "existing_source_owner_busy", "NAS_backup_verified": False}
     # Do not modify the enrolled policy. This timer only has a short retry
     # budget; large hashes retain their pending dispatch for the next attempt.
-    queue = BackupStream({**configuration, "scan_timeout_seconds": min(timeout, 30)})
+    queue_class = BackupStream
+    if (sys.platform == "linux" and sys.argv[1:] == [
+            "--batch-object-paths", "--backup-transport", "--max-datasets", "8", "--budget-seconds", "40"]):
+        try:
+            group = Path("/proc/self/cgroup").read_bytes().splitlines()
+        except OSError:
+            group = []
+        if group == [b"0::/system.slice/stockagent-d-cold-scan-retry.service"]:
+            from scripts.manage_backup_stream import _NotificationStream
+
+            queue_class = _NotificationStream
+    queue = queue_class({**configuration, "scan_timeout_seconds": min(timeout, 30)})
     base, key, folder_id = queue.paired_transport()
     status = request(base, key, "/rest/db/status", {"folder": folder_id},
                      timeout=min(timeout, 30))

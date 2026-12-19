@@ -214,6 +214,14 @@ def complete_version(root: Path, drive, plan, *, pace_requests=False):
                 'manifest_sha256':plan['manifest_sha256'], 'file_id':file_id, 'remote':target,
                 **sealed, 'verified_at_epoch':time.time()}
     atomic_write_json(root/'completed'/(plan['manifest_sha256']+'.json'), evidence)
+    # Wake the read-only indexer only after a verified restore map is durable.
+    # A missed signal cannot turn a completed upload into a second transfer.
+    try:
+        atomic_write_json(root/'completed-version.signal',
+                          {'contract': CONTRACT+'.signal', 'manifest_sha256': plan['manifest_sha256'],
+                           'index_sha256': sealed['sha256'], 'verified_at_epoch': evidence['verified_at_epoch']})
+    except OSError:
+        pass  # The independent six-hour verification timer catches up.
     return evidence
 
 

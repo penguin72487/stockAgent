@@ -400,6 +400,8 @@ def retire(cold: Path, stage: Path, receipt: dict, *, public_index: Path, materi
             raise SnapshotError('private D protection metadata is unknown')
         histories = r._histories(cold, dataset, old_sha, old_id)
         deletable = sorted(ref for ref, owners in references.items() if not (owners-{old_relative}))
+        from stockagent.data_sync import private_recovery as recovery_guard
+        deletable = recovery_guard.protect(cold, deletable)
         if journal is None:
             # The same user's E-first transaction can already have removed
             # only exact exclusive private objects to make D installation fit.

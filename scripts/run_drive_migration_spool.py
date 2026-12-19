@@ -169,7 +169,7 @@ def direct_pack_pass(base):
     mode = local_migration_window.policy()
     if enabled.get('direct_verified_packs') is not True or drive_oauth_cutover.handoff_wait(STATE):
         return False
-    if (mode['mode'] != 'continuous' or mode.get('drive_return_only')
+    if (mode['mode'] not in ('continuous', 'incremental_only') or mode.get('drive_return_only')
             or mode.get('request_sha256') != enabled['request_sha256']):
         return False
     status_path = STATE/'status.json'
@@ -182,6 +182,13 @@ def direct_pack_pass(base):
         drive = transport()
         if drive is None:
             return False
+        if mode['mode'] == 'incremental_only':
+            # Continue just the direct public-pack lane after acceptance. The
+            # original return and retirement lanes keep their existing policy.
+            from stockagent.data_sync.drive_daily_index import enrolled
+
+            if not enrolled(STATE, drive, mode, enabled['request_sha256']):
+                return False
         if (original.get('stage') == 'waiting_drive' and original.get('next_retry_at_epoch', 0) > time.time()
                 and original.get('drive_generation','shared') == getattr(drive,'generation','shared')):
             return False

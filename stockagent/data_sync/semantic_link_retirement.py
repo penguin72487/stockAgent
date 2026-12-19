@@ -133,6 +133,8 @@ def retire(cold: Path, private: Path, *, promotion: dict, plan: dict, rows: dict
             raise SnapshotError('semantic retirement original release is pinned or protection is unknown')
         histories = r._histories(cold, name, old_sha, old_id)
         deletable = sorted(ref for ref, owners in references.items() if not (owners-{old_relative}))
+        from stockagent.data_sync import private_recovery as recovery_guard
+        deletable = recovery_guard.protect(cold, deletable)
         if journal is None:
             items = []
             for kind, relative in ([('history', value) for value in histories] + [('manifest', old_relative)]

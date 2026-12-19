@@ -328,6 +328,8 @@ def finish_handoff(locations: Locations, row: dict, *, guard=lambda: None,
     if row['authority'] == 'private':
         source_root = source_root/'.local-state/private-history'
     source = source_root/row['relative']
+    from stockagent.data_sync import private_recovery as recovery_guard
+    recovery_guard.fence(source_root, (row['relative'],))
     if row['state'] == 'E_authoritative':
         return row
     guard()
@@ -393,11 +395,15 @@ def relocate(locations: Locations, cold: Path, dataset: str, manifest_sha: str, 
                 raise SnapshotError('interrupted placement wave identity differs')
             pending.append(plan)
     selected = []
+    from stockagent.data_sync import private_recovery as recovery_guard
+    protected = recovery_guard.retained(cold)
     for item in ([] if pending else objects):
         relative, digest, size = item['relpath'], item['sha256'], item['bytes']
         if (OBJECT.fullmatch(relative) is None or '/inventories/' in relative
                 or digest not in Path(relative).name or type(size) is not int or size < 0):
             raise SnapshotError('unsupported archive placement member')
+        if relative in protected:
+            continue
         existing = locations.get('private', relative)
         if existing is not None and existing['state'] != 'E_retired':
             locations.physical(existing)

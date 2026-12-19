@@ -215,16 +215,23 @@ def commit_batch(archived: Path, members: list[SealedMember]) -> bool:
                 raise SnapshotError('producer batch member is absent from the sealed generation')
             records.append((os.fsencode(relative), boot, _encoded(member.identity, member.mode),
                             member.sha256, batch_path))
+        # _manifest_members already hashed and verified the immutable JSON.
+        # Its portable byte SHA differs from the canonical hash in its name.
+        # Do not stamp the mutable pointer, or any unexamined referenced part.
+        records.append((batch_path, boot, _encoded(manifest.identity, manifest.mode),
+                        manifest.sha256, batch_path))
         with _writable_index(location, 128 * 1024 + len(records) * 8192) as connection:
             connection.execute('INSERT INTO batches VALUES (?,?,?,?) ON CONFLICT(path) DO NOTHING',
-                               (batch_path, manifest.sha256, len(records),
+                               (batch_path, manifest.sha256, len(members),
                                 sum(member.identity[2] for member in members)))
             if connection.execute('SELECT manifest_sha FROM batches WHERE path=?',
                                   (batch_path,)).fetchone() != (manifest.sha256,):
                 raise SnapshotError('producer batch reuses an immutable path for other bytes')
             connection.executemany('INSERT INTO members VALUES (?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET '
                                    'boot=excluded.boot,generation=excluded.generation,sha=excluded.sha,'
-                                   'batch_path=excluded.batch_path', records)
+                                   'batch_path=excluded.batch_path WHERE '
+                                   '(boot,generation,sha,batch_path) IS NOT '
+                                   '(excluded.boot,excluded.generation,excluded.sha,excluded.batch_path)', records)
         return True
     except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, subprocess.SubprocessError, SnapshotError):
         # The immutable generation and its portable bytes are authoritative.
@@ -232,7 +239,35 @@ def commit_batch(archived: Path, members: list[SealedMember]) -> bool:
         return False
 
 
-def index_finmind_receipt(owner_root: Path, receipt_path: Path, receipt: dict, *, archived=()) -> bool:
+def finmind_free_owner(root: Path) -> bool:
+    return root.absolute() == _REPO / 'data_finmind'
+
+
+def _free_stamp(location, owner_root, local, receipt, sealed, batch_sha):
+    # A portable receipt alone proves no current filesystem generation.
+    root, _, boot, _ = location
+    dataset = receipt.get('dataset')
+    day = receipt.get('date') or receipt.get('snapshot_date_taipei')
+    if (owner_root != root or not finmind_free_owner(root) or not isinstance(sealed, SealedMember)
+            or not isinstance(dataset, str) or not re.fullmatch('[a-zA-Z0-9_]+', dataset)
+            or not isinstance(day, str) or not re.fullmatch('[0-9]{4}-[0-9]{2}-[0-9]{2}', day)
+            or local.parts != ('receipts', dataset, day + '.json')):
+        raise SnapshotError('FinMind seal is outside the native Free partition')
+    relative = (f'market_intraday/{dataset}/year={day[:4]}/date={day}.parquet'
+                if 'date' in receipt else f'snapshots/{dataset}/snapshot={day}-full.parquet')
+    path = root / relative
+    info = path.lstat()
+    if (sealed.path != path or receipt.get('parquet_path') != relative
+            or receipt.get('sha256') != sealed.sha256 or receipt.get('parquet_size_bytes') != info.st_size
+            or generation(info) != sealed.identity or sealed.mode != stat.S_IMODE(info.st_mode)
+            or info.st_nlink != 1 or info.st_uid != os.geteuid() or info.st_dev != root.stat().st_dev
+            or not stat.S_ISREG(info.st_mode) or info.st_mode & 0o222 or path.resolve(strict=True) != path):
+        raise SnapshotError('FinMind seal no longer matches its installed partition')
+    return os.fsencode(relative), boot, _encoded(sealed.identity, sealed.mode), sealed.sha256, batch_sha
+
+
+def index_finmind_receipt(owner_root: Path, receipt_path: Path, receipt: dict, *, archived=(),
+                          sealed: SealedMember | None = None) -> bool:
     """Index the settled native receipt and its exact recorded members.
 
     This outbox is a positive list of observed commits. SQLite state, legacy
@@ -291,21 +326,38 @@ def index_finmind_receipt(owner_root: Path, receipt_path: Path, receipt: dict, *
         member_list = [{'path': name, **proof} for name, proof in sorted(members.items())]
         payload = json.dumps({'contract': 'finmind_producer_batch_v1', 'writer': owner,
             'receipt': relative, 'members': member_list}, sort_keys=True, separators=(',', ':')).encode()
-        with _writable_index(location, 256 * 1024 + 2 * len(payload)) as connection:
+        batch_sha = hashlib.sha256(payload).hexdigest()
+        with _writable_index(location, 256 * 1024 + 2 * len(payload) + (16384 if sealed else 0)) as connection:
             connection.execute('CREATE TABLE IF NOT EXISTS writer_commits('
                                'sequence INTEGER PRIMARY KEY, writer TEXT NOT NULL, '
                                'batch_sha TEXT NOT NULL UNIQUE, manifest BLOB NOT NULL)')
             connection.execute('INSERT INTO writer_commits(writer,batch_sha,manifest) VALUES (?,?,?) '
                                'ON CONFLICT(batch_sha) DO NOTHING',
-                               (owner, hashlib.sha256(payload).hexdigest(), payload))
+                               (owner, batch_sha, payload))
+            if sealed is not None:
+                # One row per live path, sharing this transaction, lease and
+                # existing immutable outbox. No schema rewrite of older tables.
+                stamp = _free_stamp(location, owner_root, local, receipt, sealed, batch_sha)
+                if connection.execute('SELECT writer,manifest FROM writer_commits WHERE batch_sha=?',
+                                      (batch_sha,)).fetchone() != (owner, payload):
+                    raise SnapshotError('FinMind outbox identity mismatch')
+                connection.execute('CREATE TABLE IF NOT EXISTS free_stamps('
+                                   'path BLOB PRIMARY KEY, boot TEXT NOT NULL, generation BLOB NOT NULL, '
+                                   'sha TEXT NOT NULL, batch_sha TEXT NOT NULL REFERENCES writer_commits(batch_sha)) '
+                                   'WITHOUT ROWID')
+                connection.execute('INSERT INTO free_stamps VALUES (?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET '
+                                   'boot=excluded.boot,generation=excluded.generation,sha=excluded.sha,'
+                                   'batch_sha=excluded.batch_sha WHERE (boot,generation,sha,batch_sha) IS NOT '
+                                   '(excluded.boot,excluded.generation,excluded.sha,excluded.batch_sha)', stamp)
         return True
     except (OSError, ValueError, TypeError, AttributeError, sqlite3.Error, subprocess.SubprocessError, SnapshotError):
         return False
 
 
 class SourceSeals:
-    def __init__(self, connection, prefix, boot):
+    def __init__(self, connection, prefix, boot, source):
         self.connection, self.prefix, self.boot = connection, prefix, boot
+        self.source = source
         self.reused_members = 0
         self.reused_bytes = 0
         self._page = {}
@@ -313,23 +365,32 @@ class SourceSeals:
         self._last = None
         self._at_end = False
         self._failed = False
+        # Both sides use path-keyed ranges. Older or non-FinMind indexes
+        # retain the single range query. A missing outbox row cannot match.
+        query = ('SELECT m.path,m.boot,m.generation,m.sha,'
+                 '(m.path=m.batch_path AND m.sha=b.manifest_sha) '
+                 'FROM members m JOIN batches b ON b.path=m.batch_path WHERE m.path >= ?1 ')
+        if connection.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='free_stamps'").fetchone():
+            query += ("UNION ALL SELECT s.path,s.boot,s.generation,s.sha,0 FROM free_stamps s "
+                      "JOIN writer_commits w ON w.batch_sha=s.batch_sha WHERE s.path >= ?1 AND w.writer='free' ")
+        self._select = query + 'ORDER BY 1 LIMIT ?2'
 
     def _lookup(self, key):
         if self._first is None or key < self._first or not self._at_end and key > self._last:
-            rows = self.connection.execute(
-                'SELECT m.path,m.boot,m.generation,m.sha FROM members m '
-                'JOIN batches b ON b.path=m.batch_path WHERE m.path >= ? ORDER BY m.path LIMIT ?',
-                (key, _PROOF_PAGE_ROWS)).fetchall()
-            self._page = {path: (boot, signature, sha) for path, boot, signature, sha in rows}
+            rows = self.connection.execute(self._select, (key, _PROOF_PAGE_ROWS)).fetchall()
+            self._page = {path: (boot, signature, sha, manifest) for path, boot, signature, sha, manifest in rows}
             self._first = key
             self._at_end = len(rows) < _PROOF_PAGE_ROWS
             self._last = rows[-1][0] if rows else key
         return self._page.get(key)
 
     def match(self, entry, previous):
-        if (self._failed or previous is None or not entry.path.endswith('.parquet')
-                or entry.source_stat is None or entry.mode & 0o222
+        if (self._failed or previous is None or entry.source_stat is None or entry.mode & 0o222
                 or entry.read_path is not None or entry.atomic_json_control):
+            return False
+        manifest = not entry.path.endswith('.parquet')
+        if manifest and (not entry.path.endswith('.json') or not re.fullmatch(
+                r'generation_[0-9a-f]{64}[.]json', entry.path.rsplit('/', 1)[-1])):
             return False
         try:
             row = self._lookup(os.fsencode(self.prefix + entry.path))
@@ -338,8 +399,17 @@ class SourceSeals:
             return False
         digest = previous.get('sha256')
         if (not isinstance(digest, str) or not _HASH.fullmatch(digest)
-                or previous.get('size') != entry.size
-                or row != (self.boot, _encoded(entry.source_stat, entry.mode), digest)):
+                or previous.get('size') != entry.size or entry.source_stat[2] != entry.size
+                or row != (self.boot, _encoded(entry.source_stat, entry.mode), digest, manifest)):
+            return False
+        # A census can predate a correction. Recheck the named inode at the
+        # point of reuse. On drift the ordinary reader enforces its own fence.
+        try:
+            current = (self.source / entry.path).lstat()
+        except OSError:
+            return False
+        if (generation(current) != entry.source_stat or stat.S_IMODE(current.st_mode) != entry.mode
+                or not stat.S_ISREG(current.st_mode) or current.st_uid != os.geteuid() or current.st_nlink != 1):
             return False
         entry.sha256 = digest
         self.reused_members += 1
@@ -360,6 +430,6 @@ def open_source_seals(stack, source: Path):
         _check_directory(path.parent)
         relative = source.relative_to(root).as_posix()
         connection = stack.enter_context(closing(_open(path)))
-        return SourceSeals(connection, '' if relative == '.' else relative + '/', boot)
+        return SourceSeals(connection, '' if relative == '.' else relative + '/', boot, source)
     except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError, SnapshotError):
         return None

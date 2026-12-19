@@ -45,7 +45,90 @@ def bind_interrupted_catalog_seal(directory, dataset, row):
     return row if all(row.get(k) == v for k,v in fields.items()) else {**row, **fields}
 
 
+def _archive_paused(dataset):
+    """The downloader pause is also a publication pause on this archived root.
+
+    No admission on unreadable or incomplete controls. An explicit unpause or
+    removal is a policy change. Neither operation retires any in-flight bytes.
+    """
+    import os
+    import stat
+    from pathlib import Path
+    path = Path(_ARCHIVE_PAUSE)
+    try:
+        meta = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        def valid(obj):
+            if len(dict(obj)) != len(obj):
+                raise ValueError("duplicate pause control")
+            return dict(obj)
+
+        if (meta.st_uid != os.geteuid() or not stat.S_ISREG(meta.st_mode)
+                or meta.st_nlink != 1 or meta.st_mode & 0o022 or not 0 < meta.st_size <= 16384
+                or path.resolve(strict=True) != path):
+            return True
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+            body = f.read(16385)
+            for view in (os.fstat(f.fileno()), path.lstat()):
+                if not os.path.samestat(meta, view) or view.st_ctime_ns != meta.st_ctime_ns:
+                    return True
+        doc = json.loads(body, object_pairs_hook=valid)
+        if (len(body) != meta.st_size or not isinstance(doc, dict)
+                or doc.get("contract") != "penguin.crypto-archive.pause.v1"
+                or type(doc.get("paused")) is not bool
+                or not isinstance(doc.get("datasets"), list)
+                or not all(isinstance(ds, str) for ds in doc["datasets"])):
+            return True
+        return doc["paused"] and dataset in doc["datasets"]
+    except (OSError, ValueError, RecursionError, RuntimeError):
+        return True
+
+
+_ARCHIVE_PAUSE = "/etc/stockagent/crypto-archive.paused.json"
+
+
+_RETENTION = {
+    "binance": ("data_binance", "shared", "/root/stockAgent/data_binance"),
+    "binance-public-archive": ("data_binance_archive", "shared", "/root/stockAgent/data_binance_archive"),
+    "okx": ("data_okx", "shared", "/root/stockAgent/data_okx"),
+    "local-bybit": ("data_bybit", "host_private", "/root/stockAgent/service_data/stockagent-live/data_bybit"),
+}
+
+
+def archived_root_held(dataset, name, entry):
+    scope = _RETENTION.get(dataset)
+    if not scope or name != scope[0] or entry.get("publish") is not (scope[1] == "shared"):
+        return False
+    if entry.get("source") != (scope[0] if scope[1] == "shared" else scope[2]):
+        return False
+    return _archive_paused(dataset)
+
+
+def archived_refresh_held(dataset, row):
+    """Pause new whole-root work only after a committed predecessor is bound."""
+    scope = _RETENTION.get(dataset)
+    if (not scope or not isinstance(row, dict) or row.get("source") != scope[2]
+            or row.get("domain") != scope[1] or "snapshot_id" in row
+            or row.get("state") not in {"waiting_retry", "pending", "waiting_source_owner"}):
+        return False
+    refresh = row.get("freshness_refresh")
+    return (isinstance(refresh, dict)
+            and refresh.get("contract") == "stockagent.whole_root_refresh.v1"
+            and refresh.get("source_root") == scope[0]
+            and refresh.get("baseline_commit_checked") is True
+            and isinstance(refresh.get("previous_snapshot_id"), str)
+            and refresh["previous_snapshot_id"].startswith(dataset + "-")
+            and re.fullmatch("[a-f0-9]{64}", str(refresh.get("previous_manifest_sha256", ""))) is not None
+            and _archive_paused(dataset))
+
+
 def catalog_seal_waiting(row):
+    if isinstance(row, dict) and any(archived_refresh_held(dataset, row) for dataset in _RETENTION):
+        return False
     if (not isinstance(row, dict) or row.get('state') != 'waiting_retry'
             or row.get('domain') not in {'host_private', 'shared'} or 'snapshot_id' in row):
         return False

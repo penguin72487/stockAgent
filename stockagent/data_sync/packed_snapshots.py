@@ -26,7 +26,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Mapping
 
 from stockagent.data_sync.immutable_replication import open_readonly_no_symlinks
-from stockagent.data_sync.packed_metadata import DEFAULT_METADATA_MEMORY_ROWS, MetadataRows
+from stockagent.data_sync.packed_metadata import DEFAULT_METADATA_MEMORY_ROWS, MetadataRows, volatile_growth_bytes
 
 from stockagent.data_sync.desync_snapshots import (
     DEFAULT_MAX_CLOCK_SKEW_SECONDS,
@@ -100,15 +100,21 @@ FINMIND_PREVIOUS_INVENTORY_RAM_BYTES = 12 * 1024**3
 FINMIND_METADATA_RAM_BYTES = FINMIND_CENSUS_RAM_BYTES + FINMIND_PREVIOUS_INVENTORY_RAM_BYTES
 FINMIND_RETAINED_SPOOL_ALLOCATION_VERSION = 2
 FINMIND_METADATA_ALLOCATION_VERSION = 3
-# Sealed retry hints coexist with the source and previous inventories. Check
-# their separate resident budget after those indexes have been loaded.
+# Planning estimate for sealed retry hints. The publisher samples actual
+# headroom after loading the source and previous inventories.
 FINMIND_SEALED_HINTS_RAM_BYTES = 8 * 1024**3
-FINMIND_ENCODED_INVENTORY_RAM_BYTES = 4 * 1024**3
+# A caller may still impose an explicit codec limit. Normally admit a first
+# buffer and grow with measured tmpfs space instead of encoding twice at 4 GiB.
+FINMIND_ENCODED_INVENTORY_RAM_BYTES = None
 VOLATILE_SOURCE_PACK_BYTES = 256 * 1024**2
-VOLATILE_PRIVATE_PACK_ROOTS = {'finmind-free': 'data_finmind', 'finlab-research': 'data_finlab'}
+VOLATILE_PRIVATE_PACK_ROOTS = {
+    'finmind-free': 'data_finmind', 'finlab-research': 'data_finlab',
+    'news-fulltext-local': 'data_news_fulltext',
+    'local-tw-public': 'data_tw_public',
+}
 LOCAL_MIGRATION_INDEX_RAM_BYTES = 4 * 1024**3
-# Bybit's public census has over four million entries. Storage bindings added
-# during packing can grow that index past the generic 4 GiB page limit.
+# Bybit's public census has over four million entries. Allow for routing
+# descriptors in its initial RAM/E placement estimate.
 BYBIT_PUBLIC_CENSUS_RAM_BYTES = 8 * 1024**3
 # These catalog owners can restore their disposable indexes in memory before
 # applying the existing E payload admission. The sealed census stays on E.
@@ -277,6 +283,8 @@ class _SourceEntry:
     # Scratch-index hint only: old immutable inventory member, not a path in
     # this physical E workspace. It is never serialized into the inventory.
     virtual_base_member: bool = False
+    # Scratch-only edge. The portable inventory still contains the unmodified receipt bytes.
+    finmind_report: tuple[str, int, str] | None = None
 
     def inventory_row(self) -> dict[str, Any]:
         row: dict[str, Any] = {
@@ -326,6 +334,7 @@ def _entry_record(entry: _SourceEntry) -> dict:
             **({'partitioned_head': True} if entry.partitioned_head else {}),
             **({'census_order': entry.census_order} if entry.census_order is not None else {}),
             **({'virtual_base_member': True} if entry.virtual_base_member else {}),
+            **({'finmind_report': entry.finmind_report} if entry.finmind_report else {}),
             **({'read_path': str(entry.read_path)} if entry.read_path is not None else {})}
 
 
@@ -338,6 +347,7 @@ def _entry_from_record(row: dict) -> _SourceEntry:
                         partitioned_head=row.get("partitioned_head", False),
                         census_order=row.get('census_order'),
                         virtual_base_member=row.get('virtual_base_member', False),
+                        finmind_report=tuple(row['finmind_report']) if row.get('finmind_report') else None,
                         read_path=Path(row["read_path"]) if row.get("read_path") is not None else None)
 
 
@@ -874,6 +884,199 @@ _ATOMIC_RECEIPT_PREFIXES = {
 }
 
 
+_FINMIND_REPORT_PREFIX = 'sponsor/report_files/receipts/'
+_FINMIND_REPORT = re.compile(
+    r'sponsor/report_files/receipts/([1-9][0-9]{3}|9[0-9]{5})/'
+    r'([2-9][0-9]{3})Q([1-4])-(financial_report|annual_report)\.json')
+
+
+def _finmind_report_identity(path):
+    # downloader.finmind_report_files._receipt and seed. Revisions are immutable.
+    match = _FINMIND_REPORT.fullmatch(path)
+    if match and int(match[2]) >= 2013 and (match[4] == 'financial_report' or match[3] == '4'):
+        return match
+    return None
+
+
+@dataclasses.dataclass(frozen=True)
+class _ReportRetry:
+    operation: Path
+    failure: tuple
+    member: str
+    anchor: str
+    binding: str
+    disk: str
+    routed: str | None
+
+
+def _finmind_report_retry(operation, source, failure, checkpoint):
+    """Recognize only the native failed attempt that superseded this exact census.
+
+    This proof never edits a record. It can permit the normal checksum-verified
+    checkpoint reader to reopen a rejected selection, never to publish one.
+    """
+    from datetime import datetime
+    from stockagent.data_sync.packed_object_placement import regular_document
+
+    if (not isinstance(failure, dict) or failure.get('error_type') != 'SnapshotError'
+            or not isinstance(operation, Path) or not operation.is_absolute()
+            or set(failure) != {'error', 'error_type', 'attempt_id', 'attempts', 'started_at_utc'}
+            or not isinstance(failure['attempt_id'], str)
+            or not re.fullmatch('[0-9a-f]{32}', failure['attempt_id'])
+            or type(failure['attempts']) is not int or failure['attempts'] < 1
+            or not isinstance(failure['error'], str) or source.name != 'data_finmind'
+            or checkpoint is None or checkpoint.volatile_scope is not None):
+        return None
+    prefix = 'source file changed while packing: ' + str(source) + '/'
+    member = failure['error'].removeprefix(prefix)
+    if not failure['error'].startswith(prefix) or not _finmind_report_identity(member):
+        return None
+    try:
+        receipt = regular_document(operation/'attempts/finmind-free'/(failure['attempt_id']+'.json'), limit=128*1024)
+        if (receipt.get('source') != str(source) or receipt.get('state') != 'waiting_retry'
+                or receipt.get('domain') != 'host_private'
+                or not all(receipt.get(k) == v for k,v in failure.items())
+                or not re.fullmatch('[0-9a-f]{64}', str(receipt.get('reader_publication_turn_sha256')))):
+            return None
+        start = datetime.fromisoformat(receipt['started_at_utc'])
+        end = datetime.fromisoformat(receipt['finished_at_utc'])
+        if start.tzinfo is None or end.tzinfo is None:
+            return None
+
+        def inspect(store):
+            if store is None or not store.record.exists() or not store.index.exists():
+                return None
+            marker = store._metadata(store.record)
+            index = store._metadata(store.index)
+            value = store._read_record()
+            if (not value or value.get('state') != 'superseded'
+                    or not start.timestamp() <= index.st_mtime <= marker.st_mtime <= end.timestamp()
+                    or not isinstance(value.get('summary'), dict)
+                    or type(value.get('bytes')) is not int or value['bytes'] != index.st_size
+                    or any(not re.fullmatch('[0-9a-f]{64}', str(field)) for field in
+                           (value.get('binding'), value.get('sha256'),
+                            value['summary'].get('stability_fingerprint_sha256')))
+                    or _source_stat(marker) != _source_stat(store.record.lstat())):
+                return None
+            return value
+
+        disk = inspect(checkpoint)
+        if not disk or disk['summary'].get('routed_source_hashes'):
+            return None
+        ram = inspect(checkpoint.memory_checkpoint)
+        cached = None
+        if (ram and checkpoint.memory_checkpoint.volatile_scope == str(checkpoint.root)
+                and ram['binding'] == checkpoint._memory_binding(disk['binding'])
+                and ram['summary'].get('routed_source_hashes') is True
+                and ram['summary']['stability_fingerprint_sha256'] == disk['summary']['stability_fingerprint_sha256']):
+            cached = ram['sha256']
+        return _ReportRetry(operation, tuple(sorted(failure.items())), member,
+                            receipt['reader_publication_turn_sha256'], disk['binding'], disk['sha256'], cached)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, SnapshotError):
+        return None
+
+
+def _resume_finmind_report(rows, checkpoint, proof, source, binding, anchor, progress):
+    """Use the original guarded reader, first routed RAM, then the frozen E inventory."""
+    if (binding != proof.binding or anchor != proof.anchor or
+            _finmind_report_retry(proof.operation, source, dict(proof.failure), checkpoint) != proof):
+        raise SnapshotError('FinMind report retry identity changed')
+    summary = None
+    if proof.routed:
+        memory = checkpoint.memory_checkpoint
+        summary = memory.load(rows, checkpoint._memory_binding(binding),
+                              progress('reading_cached_source_census'), repair_replaced_control=True)
+        if summary is not None:
+            if memory.receipt.get('sha256') != proof.routed or not summary.get('routed_source_hashes'):
+                raise SnapshotError('FinMind routed report proof changed')
+            checkpoint.receipt = checkpoint._read_record()
+    if summary is None:
+        summary = checkpoint.load(rows, binding, progress('reading_source_census_checkpoint'),
+                                  repair_replaced_control=True)
+    if summary is None or not checkpoint.receipt or checkpoint.receipt.get('sha256') != proof.disk:
+        raise SnapshotError('FinMind report checkpoint identity changed')
+    # No invented path, missing data, overrides, or inherited historical aliases.
+    member = rows.lookup(proof.member)
+    if (member is None or member.kind != 'file' or member.path != proof.member
+            or member.read_path is not None or member.partitioned_head or member.virtual_base_member
+            or not member.source_stat or not 0 < member.size <= 64 * 1024**2):
+        raise SnapshotError('FinMind failed receipt is outside its source census')
+    return summary
+
+
+def _physical_report_rows(rows, entries, before, prefixes, retained):
+    """Account once, while routing. Never relabel a retained member as a physical input."""
+    files = directories = size = 0
+    initial = before['logical_bytes']
+    outside = tuple(prefix + '/' for prefix in prefixes)
+    paths = frozenset(prefixes)
+    for entry in rows:
+        if entry.virtual_base_member or entry.path in paths or entry.path.startswith(outside):
+            raise SnapshotError('FinMind retry contains retained history in its source census')
+        if entry.kind == 'file':
+            files += 1
+            size += entry.size
+        elif entry.kind == 'directory':
+            directories += 1
+        else:
+            raise SnapshotError('FinMind retry has an unexpected physical member')
+        yield entry
+    try:
+        entries.confirm_resumed_count(files + directories, retained)
+    except ValueError as error:
+        raise SnapshotError(str(error)) from error
+    # Account for controls already observed by the bounded routing pipeline.
+    before.update(files=files, directories=directories, symlinks=0,
+                  logical_bytes=size + (before['logical_bytes'] - initial))
+
+
+def _finmind_report_binding(path, payload):
+    """Bind one stable-FD observation to its immutable report inside this publication."""
+    identity = _finmind_report_identity(path)
+    if not identity or not isinstance(payload, dict):
+        raise SnapshotError('invalid FinMind report observation')
+    ticker, year, quarter, category = identity.groups()
+    dataset = 'TaiwanStockFinancialReportFile'
+    digest = payload.get('sha256')
+    extension = payload.get('media_type')
+    size = payload.get('bytes')
+    if (payload.get('contract') != 'finmind_private_report_originals_v1'
+            or payload.get('state') != 'complete' or payload.get('dataset') != dataset
+            or payload.get('raw_source_publish') is not False
+            or payload.get('request') != {'dataset': dataset, 'data_id': ticker, 'year': int(year),
+                                          'quarter': int(quarter), 'report_category': category}
+            or type(payload['request']['year']) is not int or type(payload['request']['quarter']) is not int
+            or not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest)
+            or extension not in ('pdf', 'doc') or type(size) is not int or not 100 <= size <= 96 * 1024**2
+            or payload.get('object_path') != f'report_files/objects/{digest[:2]}/{digest}.{extension}'):
+        raise SnapshotError('invalid FinMind report observation')
+    return digest, size, extension
+
+
+def _verify_finmind_report(source, entry, entries):
+    if not entry.finmind_report or not _finmind_report_identity(entry.path):
+        raise SnapshotError('FinMind report observation has no binding')
+    digest, size, extension = entry.finmind_report
+    item = entries.lookup(f'sponsor/report_files/objects/{digest[:2]}/{digest}.{extension}')
+    path = Path(entry.path)
+    revision = entries.lookup((path.parent / 'revisions' / f'{path.stem}-{digest}.json').as_posix())
+    if (not all(e and e.kind == 'file' and not e.atomic_json_control and not e.read_path
+                and e.storage and e.sha256 and e.size > 0 for e in (item, revision))
+            or item.sha256 != digest or item.size != size):
+        # A successful revision can postdate the name census. The existing
+        # checkpoint error contract requires a new census before publication.
+        raise SnapshotError('source file changed while packing: FinMind report outside observed cohort')
+    # A revision can have an older check clock. Bind its exact bytes to the
+    # routed immutable member, then require the same request and report.
+    if revision.size > 64 * 1024**2:
+        raise SnapshotError('FinMind report revision exceeds its bound')
+    with _open_source_entry(source, revision) as handle:
+        raw = handle.read(revision.size + 1)
+    if (len(raw) != revision.size or hashlib.sha256(raw).hexdigest() != revision.sha256
+            or _finmind_report_binding(entry.path, json.loads(raw)) != entry.finmind_report):
+        raise SnapshotError('FinMind report revision differs from its selected object')
+
+
 def _is_atomic_json_control(source: Path, logical: str) -> bool:
     """Exact existing producer receipt/state scopes, never raw JSON by basename."""
     if not logical.endswith('.json'):
@@ -902,6 +1105,8 @@ def _is_atomic_json_control(source: Path, logical: str) -> bool:
         return _SHIOAJI_FUTURES_DAY_RECEIPT.fullmatch(logical) is not None
     if name == 'data_tej':
         return PurePosixPath(logical).parent.as_posix() == 'progress'
+    if name == 'data_finmind' and logical.startswith(_FINMIND_REPORT_PREFIX):
+        return _finmind_report_identity(logical) is not None
     return logical.startswith(_ATOMIC_RECEIPT_PREFIXES.get(name, ()))
 
 
@@ -997,11 +1202,13 @@ def _read_atomic_json_control(source: Path, entry: _SourceEntry) -> bytes:
             after = os.fstat(stream.fileno())
         if _source_stat(before)[:4] == _source_stat(after)[:4] and len(raw) == before.st_size:
             try:
-                json.loads(raw)
+                control = json.loads(raw)
             except ValueError:
                 if attempt == 2:
                     raise
                 continue
+            if source.name == 'data_finmind' and entry.path.startswith(_FINMIND_REPORT_PREFIX):
+                entry.finmind_report = _finmind_report_binding(entry.path, control)
             entry.size = len(raw)
             entry.mode = stat.S_IMODE(before.st_mode)
             entry.source_stat = _source_stat(before)
@@ -1047,6 +1254,31 @@ def _guard_observation_cohort(source: Path, entries: Iterable[_SourceEntry], roo
             progress(completed)
     if progress is not None:
         progress(completed)
+
+
+def _guard_merged_observation_cohort(source, entries, root_identity, physical_total, report):
+    """Recheck only the original physical rows after merging fixed history."""
+    def pulse(done, *, force=False):
+        report("rechecking_merged_physical_source", force=force,
+               phase_completed=done, phase_total=physical_total)
+
+    def physical_rows():
+        checked = 0
+        for scanned, entry in enumerate(entries, 1):
+            if not entry.virtual_base_member:
+                yield entry
+                # The guard has consumed and validated this row.
+                checked += 1
+            # History-only spans can also take minutes. The existing reporter
+            # throttles writes, without counting a skipped row as completed.
+            if scanned % 1024 == 0:
+                pulse(checked)
+        if checked != physical_total:
+            raise SnapshotError("physical cohort size changed during inventory merge")
+
+    pulse(0, force=True)
+    _guard_observation_cohort(source, physical_rows(), root_identity)
+    pulse(physical_total, force=True)
 
 
 def _copy_and_hash(source: Path, destination: Path, *, progress=None, source_reader=None) -> str:
@@ -1168,23 +1400,29 @@ def _seal_encoded_landing(temporary: Path, sealed: Path, digest: str, size: int)
 
 
 def _land_external_blob(staging: Path, dataset: str, path: Path, entry: _SourceEntry,
-                        digest: str) -> Path:
+                        digest: str, *, admission=None) -> tuple[Path, int | None]:
     """Keep one sealed SSD input per dataset/content when a cold install must retry.
 
     The caller owns that dataset's publication lock. Incomplete work has a
     separate name. Only the expected complete bytes can enter a D transaction.
     """
     sealed = staging / f'{dataset}-{digest}.sealed-blob'
+    growth = 0
     if os.path.lexists(sealed):
+        # Already allocated on E. Validate exactly this generation without
+        # asking another writer to surrender capacity for a nonexistent copy.
+        # A disappearance or mismatch fails the read, never writes unadmitted.
         _check_encoded_seal(sealed, digest, entry.size)
     else:
-        temporary = staging / f'blob-{uuid.uuid4().hex}.partial'
-        if _copy_publication_blob(path, temporary, size=entry.size, native_d=False) != digest:
-            raise SnapshotError(f'source file changed during SSD landing: {path}')
-        _ensure_source_stat(path, entry)
-        _seal_encoded_landing(temporary, sealed, digest, entry.size)
+        space = admission(staging, entry.size) if admission is not None else contextlib.nullcontext()
+        with space as growth:
+            temporary = staging / f'blob-{uuid.uuid4().hex}.partial'
+            if _copy_publication_blob(path, temporary, size=entry.size, native_d=False) != digest:
+                raise SnapshotError(f'source file changed during SSD landing: {path}')
+            _ensure_source_stat(path, entry)
+            _seal_encoded_landing(temporary, sealed, digest, entry.size)
     _ensure_source_stat(path, entry)
-    return sealed
+    return sealed, growth
 
 
 _NATIVE_PARTITIONED_AUTHORITY = Path('/srv/stockagent-packed/.local-state/private-history')
@@ -1890,6 +2128,33 @@ class _InventoryStagingLimit(SnapshotError):
     """The encoded inventory did not fit in its transient RAM stage."""
 
 
+class _InventoryWindow:
+    """Recheck real headroom as compressed batches arrive, never per input row."""
+
+    def __init__(self, tmpfs=None):
+        self.tmpfs = tmpfs
+        self.remaining = self.until_sample = 0
+        self.next_sample = 0.0
+
+    def consume(self, size):
+        if not size:
+            return
+        if size > min(self.remaining, self.until_sample) or time.monotonic() >= self.next_sample:
+            self.remaining = volatile_growth_bytes(self.tmpfs)
+            self.until_sample = 16 * 1024**2
+            self.next_sample = time.monotonic() + 1
+        if size > self.remaining:
+            raise _InventoryStagingLimit("inventory staging exceeds live memory or tmpfs headroom")
+        self.remaining -= size
+        self.until_sample -= size
+
+
+def _encoded_inventory_stage():
+    from stockagent.data_sync.packed_sqlite_delta import BLOCK, tmpfs_stage
+    limit = FINMIND_ENCODED_INVENTORY_RAM_BYTES
+    return tmpfs_stage(16 * BLOCK if limit is None else limit)
+
+
 class _InventoryDigestWriter:
     """Hash the sequential compressed bytes, including the gzip header/trailer.
 
@@ -1906,7 +2171,9 @@ class _InventoryDigestWriter:
     def write(self, block):
         view = memoryview(block)
         length = len(view)
-        if self.remaining is not None:
+        if isinstance(self.remaining, _InventoryWindow):
+            self.remaining.consume(length)
+        elif self.remaining is not None:
             if length > self.remaining:
                 raise _InventoryStagingLimit("encoded inventory exceeds its admitted RAM staging size")
             self.remaining -= length
@@ -2913,6 +3180,7 @@ def publish_packed_snapshot(
     volatile_bybit_metadata: bool = False,
     volatile_migration_metadata: bool = False,
     bybit_census_replaced_control: str | None = None,
+    finmind_report_retry: _ReportRetry | None = None,
     recovered_sqlite_sha256: str | None = None,
 ) -> ResolvedSnapshot:
     requested_file_chunk_bytes = file_chunk_bytes
@@ -3049,6 +3317,12 @@ def publish_packed_snapshot(
             dataset not in LOCAL_MIGRATION_RAM_DATASETS or sync_root not in _NATIVE_IMMUTABLE_ROOTS
             or staging_admission is None or write_admission is None)):
         raise SnapshotError('volatile migration metadata needs the enrolled local publication owner')
+    if finmind_report_retry is not None and (
+            not isinstance(finmind_report_retry, _ReportRetry) or dataset != 'finmind-free'
+            or source.name != 'data_finmind' or not private_partitioned_heads or not private_atomic_json_controls
+            or not private_observation_cohort or local_census_turn is None or census_checkpoint is None
+            or not finmind_history_anchor_sha256 or bybit_census_replaced_control is not None):
+        raise SnapshotError('FinMind report retry requires the enrolled private publisher')
     if bybit_census_replaced_control is not None:
         from stockagent.data_sync.partitioned_publication_heads import BYBIT_ATOMIC_CSV_ADDITIONS
         if (dataset != 'local-bybit' or source.name != 'data_bybit' or not private_partitioned_heads
@@ -3208,7 +3482,7 @@ def publish_packed_snapshot(
     def census(stack):
         selected_root = _source_stat(source.lstat())[:2] if included is not None or observed_cohort else None
         rows = stack.enter_context(MetadataRows(_entry_record, _entry_from_record,
-            memory_rows=METADATA_MEMORY_ROWS, volatile_index_bytes=census_ram))
+            memory_rows=METADATA_MEMORY_ROWS, volatile_index_bytes=census_ram, elastic_volatile=True))
         if census_checkpoint is not None:
             options = {
                 'contract':'source_census_checkpoint_v1','dataset':dataset,'source':str(source),
@@ -3227,8 +3501,12 @@ def publish_packed_snapshot(
             if volatile_scope is not None:
                 options['volatile_census_scope'] = volatile_scope
             binding = hashlib.sha256(_canonical_json_bytes(options)).hexdigest() if finmind or volatile_scope else legacy
-            summary = census_checkpoint.load(rows,binding,census_progress('reading_cached_source_census' if cache_routed_hashes
-                                                                          else 'reading_source_census_checkpoint'))
+            if finmind_report_retry is not None:
+                summary = _resume_finmind_report(rows, census_checkpoint, finmind_report_retry, source,
+                                                 binding, finmind_history_anchor_sha256, census_progress)
+            else:
+                summary = census_checkpoint.load(rows, binding, census_progress(
+                    'reading_cached_source_census' if cache_routed_hashes else 'reading_source_census_checkpoint'))
             if summary is None and finmind:
                 summary = census_checkpoint.load(rows,legacy,census_progress('reading_source_census_checkpoint'))
                 if summary is not None:
@@ -3260,7 +3538,7 @@ def publish_packed_snapshot(
                             # ordinal. Never invent it from a control capture.
                             rows.close()
                             rows = stack.enter_context(MetadataRows(_entry_record, _entry_from_record,
-                                memory_rows=METADATA_MEMORY_ROWS, volatile_index_bytes=census_ram))
+                                memory_rows=METADATA_MEMORY_ROWS, volatile_index_bytes=census_ram, elastic_volatile=True))
                             summary = None
                         else:
                             for entry in updated:
@@ -3318,7 +3596,12 @@ def publish_packed_snapshot(
     # Same-dataset heads remain exclusive. Hours of packing one source must not
     # block every other dataset. CAS promotion below never overwrites a winner.
     private_volatile_pack = (
-        VOLATILE_PRIVATE_PACK_ROOTS.get(dataset) == source.name and private_atomic_json_controls
+        VOLATILE_PRIVATE_PACK_ROOTS.get(dataset) == source.name
+        # A Taiwan daily publisher also needs its head contract and checkpoint.
+        and (private_atomic_json_controls or (dataset == 'news-fulltext-local'
+            and private_observation_cohort and census_checkpoint is not None))
+        and (dataset != 'local-tw-public' or (private_observation_cohort
+            and private_partitioned_heads and census_checkpoint is not None))
         and local_census_turn is not None and sync_root == _NATIVE_PARTITIONED_AUTHORITY
         and sealed_pack_hints is not None and write_admission is not None
     )
@@ -3407,6 +3690,9 @@ def publish_packed_snapshot(
             install_options['write_admission'] = write_admission
         if not census_before_D:
             selected_root, entries, before, census_binding = census(publication_locks)
+        # Keep the physical checkpoint immutable even if the full logical
+        # inventory or an observed control changes before a later failure.
+        before = dict(before)
         # Unrelated key creation must not invalidate this deliberately narrow
         # release, but replacing the actual source directory must never escape
         # the selected-file stability check.
@@ -3471,22 +3757,38 @@ def publish_packed_snapshot(
 
         split_frozen = bool(frozen_prefixes and guarded_previous and guarded_previous.manifest['schema_version'] in (
             PACKED_SNAPSHOT_SCHEMA_VERSION, CHUNKED_SNAPSHOT_SCHEMA_VERSION))
+        dense_prior = (split_frozen and volatile_finmind_metadata and census_ram
+                and entries.large_publication and not alias_mode and not recover_missing_base_objects
+                and len(entries) * 4 >= sum(guarded_previous.manifest['source'][k]
+                                           for k in ('files', 'directories', 'symlinks')))
+        if dense_prior and not previous_ram:
+            # The routed census is already resident. While consuming the prior,
+            # charge the actual compressed frames, not the future growth of
+            # a different SQLite index. Both refresh their own live windows.
+            if (volatile_growth_bytes() >= FINMIND_PREVIOUS_INVENTORY_RAM_BYTES
+                    and _finmind_retained_stage() is not None):
+                previous_ram = FINMIND_PREVIOUS_INVENTORY_RAM_BYTES
         retained_ram = FINMIND_RETAINED_INVENTORY_RAM_BYTES if split_frozen and previous_ram else 0
         if split_frozen:
             # These two indexes partition the same prior inventory. Charge
             # both to its one admitted RAM budget.
             previous_ram -= retained_ram
-        previous_files = publication_locks.enter_context(MetadataRows(
-            lambda row: row, lambda row: row, memory_rows=METADATA_MEMORY_ROWS,
-            volatile_index_bytes=previous_ram))
         retained_stage = _finmind_retained_stage() if retained_ram else None
+        # The validated inventory is path ordered. The dense publisher consumes two
+        # sequential scans. Keep random-access SQLite for cold or sparse lookups.
+        if dense_prior and previous_ram and retained_stage is not None:
+            previous_files = publication_locks.enter_context(_DensePreviousInventory(previous_ram, elastic=True))
+        else:
+            previous_files = publication_locks.enter_context(MetadataRows(
+                lambda row: row, lambda row: row, memory_rows=METADATA_MEMORY_ROWS,
+                volatile_index_bytes=previous_ram, elastic_volatile=True))
         if retained_stage is not None:
             retained_stream = publication_locks.enter_context(tempfile.TemporaryFile(dir=retained_stage))
-            virtual_base = _FrozenHistorySpool(retained_stream, retained_ram)
+            virtual_base = _FrozenHistorySpool(retained_stream, retained_ram, tmpfs=retained_stage)
         else:
             virtual_base = publication_locks.enter_context(MetadataRows(
                 _entry_record, _entry_from_record, memory_rows=METADATA_MEMORY_ROWS,
-                volatile_index_bytes=retained_ram))
+                volatile_index_bytes=retained_ram, elastic_volatile=True))
         previous_objects: dict[str, dict[str, Any]] = {}
         missing_base_objects: list[dict[str, Any]] = []
         previous_cex_staging = 0
@@ -3740,10 +4042,8 @@ def publish_packed_snapshot(
             if local_census_turn is not None or public_cex_observation:
                 hint_budget = (FINMIND_SEALED_HINTS_RAM_BYTES if volatile_finmind_metadata
                                else LOCAL_MIGRATION_INDEX_RAM_BYTES)
-                hint_ram = min(census_ram, hint_budget)
-                if hint_ram and not _metadata_ram_ready(hint_ram):
-                    hint_ram = 0
-                retry_files = publication_locks.enter_context(sealed_pack_hints.member_index(hint_ram))
+                retry_files = publication_locks.enter_context(
+                    sealed_pack_hints.publication_member_index(min(census_ram, hint_budget)))
                 sealed_pack_hints.load_into(retry_files, previous_objects, staging=staging_root, progress=report_hints)
             else:
                 sealed_pack_hints.load_into(previous_files if previous is None else None, previous_objects,
@@ -3863,8 +4163,12 @@ def publish_packed_snapshot(
 
             ordered = _resume_finmind_census_entries(source, ordered, entries, staging_rules,
                 partitioned_contract, census_checkpoint, adjust_resumed_original_size)
-        elif census_checkpoint is not None and private_atomic_json_controls and source.name in _TW_REVISED_ATOMIC_JSON_ROOTS:
+        elif (census_checkpoint is not None and private_atomic_json_controls
+              and (source.name in _TW_REVISED_ATOMIC_JSON_ROOTS
+                   or (dataset == 'finmind-free' and source.name == 'data_finmind'))):
             ordered = _reclassify_resumed_atomic_json(source, ordered)
+        if finmind_report_retry is not None:
+            ordered = _physical_report_rows(ordered, entries, before, frozen_prefixes, len(virtual_base))
         resume_hashes = cache_routed_hashes and before.get('routed_source_hashes') is True
 
         def verified_sha(entry):
@@ -4138,15 +4442,14 @@ def publish_packed_snapshot(
                         from stockagent.data_sync.completed_forward_capacity import CapacityDeferred
                         from stockagent.data_sync.workspace_volume import WorkspaceHeadroom
                         try:
-                            with staging_admission(staging_root, entry.size):
-                                _land_external_blob(staging_root, dataset, source_path, entry, digest)
+                            _land_external_blob(staging_root, dataset, source_path, entry, digest,
+                                                admission=staging_admission)
                         except (CapacityDeferred, WorkspaceHeadroom):
                             pass  # The source and the original D admission evidence remain available.
                     raise
             elif external_staging_device is not None:
-                space = staging_admission(staging_root, entry.size) if staging_admission is not None else contextlib.nullcontext()
-                with space as batch_E_growth:
-                    sealed = _land_external_blob(staging_root, dataset, source_path, entry, digest)
+                sealed, batch_E_growth = _land_external_blob(
+                    staging_root, dataset, source_path, entry, digest, admission=staging_admission)
                 already_present = install_pack(sealed, descriptor)
             else:
                 temporary = staging_root / f"blob-{uuid.uuid4().hex}.partial"
@@ -4329,6 +4632,8 @@ def publish_packed_snapshot(
             if entry.kind == 'file':
                 observed_logical_bytes += entry.size
             if entry.atomic_json_control:
+                if source.name == 'data_finmind' and entry.path.startswith(_FINMIND_REPORT_PREFIX):
+                    _verify_finmind_report(source, entry, entries)
                 observed_controls += 1
                 observed_digest.update(json.dumps({'path': entry.path, 'mode': entry.mode,
                     'size': entry.size, 'sha256': entry.sha256}, sort_keys=True,
@@ -4408,11 +4713,11 @@ def publish_packed_snapshot(
             can_stage_in_ram = bool(census_ram or (staging_admission is not None and entries.spilled))
             ram_limit_reached = False
             if can_stage_in_ram:
-                from stockagent.data_sync.packed_sqlite_delta import tmpfs_stage
-
-                limit = FINMIND_ENCODED_INVENTORY_RAM_BYTES
-                ram = tmpfs_stage(limit)
+                ram = _encoded_inventory_stage()
                 if ram is not None:
+                    limit = FINMIND_ENCODED_INVENTORY_RAM_BYTES
+                    if limit is None:
+                        limit = _InventoryWindow(ram)
                     with tempfile.TemporaryDirectory(dir=ram, prefix='stockagent-source-inventory-') as directory:
                         temporary = Path(directory)/'inventory.gz'
                         try:
@@ -4511,13 +4816,13 @@ def publish_packed_snapshot(
             # by the existing publication/retention locks and source fences.
             # Combine metadata only, preserving every old object reference.
             physical_counts = {key: before[key] for key in ('files', 'directories', 'symlinks', 'logical_bytes')}
+            physical_total = len(entries)
             _merge_virtual_base(entries, before, virtual_base)
             if isinstance(virtual_base, _FrozenHistorySpool):
                 virtual_base.close()
             inventory_sha, inventory_relpath, inventory_bytes, inventory_already_present = commit_inventory()
             if observed_cohort:
-                _guard_observation_cohort(source, (entry for entry in entries if not entry.virtual_base_member),
-                                          selected_root)
+                _guard_merged_observation_cohort(source, entries, selected_root, physical_total, report)
             else:
                 _, current_physical = _collect_entries(source, excluded_subtrees=excluded,
                     maximum_file_bytes=maximum_file_bytes, retain_entries=False, **selected_options)
@@ -4907,18 +5212,102 @@ def _retained_inventory_entry(row):
                         virtual_base_member=True)
 
 
+class _DensePreviousInventory:
+    """Ordered, immutable scratch for the second and third pass of a dense private refresh.
+
+    The original full validation and ordering checks run before exposing any hints.
+    Charge the frames to the existing previous-inventory allowance. Only one decoded
+    batch per active iterator is needed and a stopped partial comparison can close.
+    """
+    spilled=True
+    def __init__(self,budget,*,elastic=False):
+        if type(budget) is not int or budget<=0:raise ValueError('invalid inventory budget')
+        self._growth = _InventoryWindow() if elastic else None
+        try:
+            from msgspec import json as codec
+        except ImportError:
+            codec = None
+        self._codec = codec
+        self.budget=budget;self.pages=[];self.allocated=self.count=0
+        self.previous='';self.reading=self.closed=False
+    def __enter__(self):return self
+    def __exit__(self,*_):self.close()
+    def close(self):
+        self.pages.clear()
+        self.closed=True
+    def __len__(self):return self.count
+    def extend(self,rows):
+        # The full validator feeds batches of at most 8192 rows, each sorted strictly by path.
+        if self.closed or self.reading:raise ValueError('not collecting')
+        if not isinstance(rows,list) or len(rows)>8192:raise ValueError('unexpected batch size')
+        if not rows:return
+        last=self.previous
+        for row in rows:
+            path=row['path']
+            if type(path) is not str or path<=last:raise ValueError('invalid previous order')
+            last=path
+        try:
+            usefast=self._codec is not None
+            data=self._codec.encode(rows) if usefast else None
+        except (TypeError,ValueError,OverflowError,UnicodeError):
+            usefast=False
+        if not usefast:
+            data=json.dumps(rows,ensure_ascii=True,separators=(',',':'),allow_nan=False).encode('ascii')
+        encoded=zlib.compress(data,1)
+        charge=len(encoded)+512
+        if self._growth is not None:
+            self._growth.consume(charge)
+        elif self.allocated+charge>self.budget:
+            raise _InventoryStagingLimit('dense previous inventory exceeds its admitted RAM staging size')
+        self.pages.append((len(rows),len(data),hashlib.sha256(data).digest(),usefast,encoded))
+        self.allocated+=charge;self.count+=len(rows);self.previous=last
+    def __iter__(self):
+        if self.closed:raise ValueError('closed')
+        self.reading=True
+        total=0
+        for count,size,sha,quick,frame in self.pages:
+            d=zlib.decompressobj()
+            data=d.decompress(frame,size+1)
+            if not d.eof or d.unused_data or d.unconsumed_tail or len(data)!=size or hashlib.sha256(data).digest()!=sha:
+                raise ValueError('previous inventory frame identity')
+            group=self._codec.decode(data) if quick else json.loads(data)
+            if len(group)!=count:raise ValueError('previous inventory frame length')
+            total+=count
+            yield from group
+        if total!=self.count:raise ValueError('previous inventory not complete')
+    @contextlib.contextmanager
+    def ordered_file_hints(self):
+        if self.closed:raise ValueError('closed')
+        with contextlib.closing(iter(self)) as source:
+            files=(r for r in source if r['kind']=='file')
+            current=next(files,None);previous=''
+            def lookup(path):
+                nonlocal previous,current
+                if path<=previous:raise ValueError('ordered hint requests must be strictly increasing')
+                previous=path
+                while current is not None and current['path']<path:current=next(files,None)
+                if current is not None and current['path']==path:
+                    row=current;current=next(files,None);return row
+                return None
+            yield lookup
+    def take_file_hint(self,*_):raise ValueError('only for dense prior publication')
+
+
 class _FrozenHistorySpool:
     """The frozen side of the inventory only needs one ordered read."""
 
-    def __init__(self, stream, limit):
+    def __init__(self, stream, limit, *, tmpfs=None):
         self._stream, self._limit = stream, limit
+        self._growth = _InventoryWindow(tmpfs) if tmpfs is not None else None
         self._encoder = zlib.compressobj(level=1, wbits=31)
         self._count = 0
 
     def _write(self, payload):
         if not payload:
             return
-        if len(payload) + self._stream.tell() > self._limit:
+        if self._growth is not None:
+            self._growth.consume(len(payload))
+        elif len(payload) + self._stream.tell() > self._limit:
             raise _InventoryStagingLimit('frozen inventory exceeds its admitted RAM staging size')
         try:
             if self._stream.write(payload) != len(payload):

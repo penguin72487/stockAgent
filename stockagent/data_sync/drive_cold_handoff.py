@@ -114,6 +114,8 @@ def _closure(cold, plan, *, allow_missing=()):
         raise SnapshotError('D handoff requires fixed releases from one dataset')
     manifests = {_manifest_path(row) for row in releases}
     members = {item['relative']: item for item in plan['members']}
+    from stockagent.data_sync import private_recovery as recovery_guard
+    recovery_guard.fence(cold, members)
     retained = plan.get('retained_objects', [])
     if not isinstance(retained,list) or any(not isinstance(path,str) for path in retained):
         raise SnapshotError('D handoff has invalid retained objects')

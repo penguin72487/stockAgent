@@ -541,6 +541,7 @@ PHASES = {
     "counting_inventory_object_references": "整理清冊中的封包引用",
     "committing_complete_inventory": "提交完整來源清冊",
     "verifying_observation_cohort_stability": "核對固定觀測範圍的穩定性",
+    "rechecking_merged_physical_source": "合併歷史清冊後再次核對本機來源",
     "verifying_source_stability": "核對來源在處理期間保持一致",
     "source_fences_verified": "來源檢查完成；等待版本提交及冷庫還原",
     "nas_file_readback": "NAS 配對檔案讀回與驗證",

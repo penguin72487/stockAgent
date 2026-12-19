@@ -657,11 +657,17 @@ def main() -> int:
                          and json.loads((stage/'install.json').read_bytes()).get('state') == 'history_pending')
     # One new E archive set and at most one native read scratch. The ordinary
     # source can instead use the already SHA-checked, seekable D pack.
-    budget = stage_growth_budget(stage, dataset, expected, logical, files, largest_old_pack,
+    # Native exact scratch reads stop at 8 GiB. For larger current packs
+    # keep the existing verified, seekable D path even when E has spare room.
+    # The reader still checks the whole SHA and source signature before ZIP
+    # access. Only optional scratch is removed from this owner's E lease.
+    direct_pack = not args.historical_snapshot_id and not already_committed and largest_old_pack > 8 * 1024**3
+    decode_scratch = 0 if direct_pack else largest_old_pack
+    budget = stage_growth_budget(stage, dataset, expected, logical, files, decode_scratch,
                                  already_committed=already_committed,
                                  historical=bool(args.historical_snapshot_id))
     optional_read_scratch = 0 if (args.historical_snapshot_id or already_committed
-                                  or (stage/'prepared.json').is_file()) else largest_old_pack
+                                  or (stage/'prepared.json').is_file()) else decode_scratch
     # The sealed payload already occupies E. Do not let a lost seal trigger a rebuild
     # after admitting only bounded control writes for the install and cleanup.
     sealed_drain = (not args.historical_snapshot_id and budget <= 1024**3
@@ -746,7 +752,7 @@ def main() -> int:
                                                     config=admit_config, sealed_drain=sealed_drain or scratch_loan,
                                                     report=report, migration_scratch=scratch_loan or sealed_drain and borrow_reserve,
                                                     borrow_reserve=borrow_reserve)
-        allow_disk_scratch = allow_disk_scratch and (borrow_reserve or not scratch_loan)
+        allow_disk_scratch = allow_disk_scratch and not direct_pack and (borrow_reserve or not scratch_loan)
         if scratch_loan:
             # Recheck D after the native E admission. Keep the original D
             # install-lock and per-object checks for the eventual return.

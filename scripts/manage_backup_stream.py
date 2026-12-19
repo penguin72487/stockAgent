@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import stat
 from pathlib import Path
 import sys
 
@@ -13,6 +15,70 @@ sys.path.insert(0, str(ROOT))
 from stockagent.data_sync.backup_stream import BackupStream, capture_catalog  # noqa: E402
 from stockagent.data_sync.offhost_backup import private_json  # noqa: E402
 from stockagent.data_sync.desync_snapshots import SnapshotError  # noqa: E402
+
+
+class _NotificationStream(BackupStream):
+    """Only used by the existing timer's CLI. Its base method owns both lock spans."""
+
+    def _save_ledger(self, ledger: dict) -> None:
+        from downloader.artifact_io import iter_compact_json_bytes
+
+        path = self.ledger_path
+        try:
+            initial = path.lstat()
+        except FileNotFoundError:
+            return super()._save_ledger(ledger)
+
+        # Reuse is limited to an owner-private, ordinary single-link file.
+        # All other shapes get exactly the normal publication path.
+        if not (stat.S_ISREG(initial.st_mode) and stat.S_IMODE(initial.st_mode) == 0o600
+                and initial.st_uid == os.geteuid() and initial.st_nlink == 1):
+            return super()._save_ledger(ledger)
+
+        def identity(s):
+            return (s.st_dev, s.st_ino, s.st_mode, s.st_uid, s.st_gid, s.st_nlink,
+                    s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+
+        def stable(stream):
+            if not identity(initial) == identity(os.fstat(stream.fileno())) == identity(path.lstat()):
+                raise SnapshotError("backup ledger changed under notification lock")
+
+        def equal(stream):
+            for chunk in iter_compact_json_bytes(ledger):
+                view = memoryview(chunk)
+                for start in range(0, len(view), 1 << 20):
+                    part = view[start:start + (1 << 20)]
+                    if stream.read(len(part)) != part:
+                        return False
+            return stream.read(2) == b"\n"
+
+        flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_NOATIME
+        with os.fdopen(os.open(path, flags), "rb") as stream:
+            stable(stream)
+            same = equal(stream)
+            stable(stream)
+            if same:
+                # A prior replace could have succeeded before its directory sync.
+                os.fsync(stream.fileno())
+                directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+                stable(stream)
+                return
+        super()._save_ledger(ledger)
+
+
+def _notify_class():
+    if sys.platform == "linux" and sys.argv[1:] == ["notify-transport", "--idle-preflight", "--wait-for-owner"]:
+        try:
+            group = Path("/proc/self/cgroup").read_bytes().splitlines()
+        except OSError:
+            return BackupStream
+        if group == [b"0::/system.slice/stockagent-backup-notify.service"]:
+            return _NotificationStream
+    return BackupStream
 
 
 def main() -> None:
@@ -55,8 +121,9 @@ def main() -> None:
         print(json.dumps(BackupStream(config).publish_recovery_requests(wait_for_owner=args.wait_for_owner)))
     elif args.action == "notify-transport":
         try:
-            print(json.dumps(BackupStream(config).notify_transport(wait_for_owner=args.wait_for_owner,
-                                                                  idle_preflight=args.idle_preflight)))
+            queue = _notify_class()(config)
+            print(json.dumps(queue.notify_transport(wait_for_owner=args.wait_for_owner,
+                                                    idle_preflight=args.idle_preflight)))
         except BlockingIOError:
             print(json.dumps({"state": "existing_source_owner_busy", "operation": "transport_notification",
                               "NAS_backup_verified": False}))

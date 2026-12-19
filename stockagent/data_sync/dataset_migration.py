@@ -30,6 +30,7 @@ from stockagent.data_sync.desync_snapshots import (
 )
 from stockagent.data_sync.completed_forward_capacity import CapacityDeferred
 from stockagent.data_sync.local_migration_window import COMMITTED_STATES
+from stockagent.data_sync.sealed_install_evidence import archived_refresh_held, archived_root_held
 from stockagent.data_sync.packed_snapshots import (
     IncompleteIncrementalWorkspace, PackedPublicationBusy, UnsafeSnapshotSymlink, _check_packed_read_authority, _iter_inventory,
     _source_stat, _storage_extents, PAPER_JOURNAL_OBJECT,
@@ -2763,30 +2764,25 @@ def _private_preparation(entry: dict, args, source: Path, cold: Path, policy: di
 
 def _volatile_source_census(stack, provider, scope):
     from stockagent.data_sync.packed_snapshots import (
-        FINMIND_CENSUS_RAM_BYTES, LOCAL_MIGRATION_INDEX_RAM_BYTES, local_migration_metadata_ram_ready,
+        local_migration_metadata_ram_ready,
     )
     from stockagent.data_sync.packed_sqlite_delta import tmpfs_stage
     from stockagent.data_sync.packing_checkpoint import SourceCensusCheckpoint
 
-    if provider == 'openbb':
-        from stockagent.data_sync.packed_snapshots import local_migration_metadata_plan
-        limit, _ = local_migration_metadata_plan('local-openbb')
-        ram = tmpfs_stage(limit) if local_migration_metadata_ram_ready('local-openbb') else None
-    elif provider == 'finlab':
-        limit = LOCAL_MIGRATION_INDEX_RAM_BYTES
-        ram = tmpfs_stage(limit) if local_migration_metadata_ram_ready('finlab-research') else None
-    else:
-        # FinMind's reservation uses the SQLite image's actual allocated pages.
-        # The full in-memory census budget is an upper bound, not a tmpfs write.
-        limit = FINMIND_CENSUS_RAM_BYTES
-        ram = tmpfs_stage(256 * 1024**2)
+    dataset = {'openbb': 'local-openbb', 'finlab': 'finlab-research'}.get(provider)
+    if dataset and not local_migration_metadata_ram_ready(dataset):
+        return None
+    # Only establish the checkpoint root here. Admit each actual image below.
+    ram = tmpfs_stage(0)
     if ram is None:
         return None
     root = ram / f'stockagent-{provider}-source-census-{os.geteuid()}'
 
     @contextmanager
     def admit(directory, size):
-        if directory != root or size > limit or tmpfs_stage(size) != ram:
+        # The image size is known here. Recheck the actual bytes on the same
+        # tmpfs, even if the census outgrew the initial planning estimate.
+        if directory != root or type(size) is not int or size < 0 or tmpfs_stage(size) != ram:
             raise CapacityDeferred('filesystem_headroom_exhausted')
         yield 0  # Metadata only. This does not reserve or write E payload bytes.
 
@@ -2877,6 +2873,7 @@ def _private_publish(repo: Path, entry: dict, args, parent: Path, policy: dict, 
                 stopped=getattr(args,'stop_requested',lambda:False), progress=getattr(args,'publication_progress',None),
                 dataset=entry['dataset'])
         checkpoint = repair_replaced_control = None
+        report_retry = None
         args.reuse_control_generations = finlab_heads and local_turn is not None
         args.finmind_control_proofs = None
         if local_turn is not None:
@@ -2913,7 +2910,12 @@ def _private_publish(repo: Path, entry: dict, args, parent: Path, policy: dict, 
                     if repair_replaced_control:
                         args.bybit_checkpoint_repair_origin = failure
                         break
-            if repair_replaced_control is None:
+            if entry['dataset'] == 'finmind-free' and source == (repo/'data_finmind').resolve():
+                from stockagent.data_sync.packed_snapshots import _finmind_report_retry
+
+                report_retry = _finmind_report_retry(args.migration_state, source,
+                    getattr(args, 'previous_source_failure', None), checkpoint)
+            if repair_replaced_control is None and report_retry is None:
                 checkpoint.retire_superseded(progress=None if checkpoint.volatile_scope else reclaiming_census)
                 if checkpoint.memory_checkpoint is not None:
                     checkpoint.memory_checkpoint.retire_superseded()
@@ -3028,6 +3030,7 @@ def _private_publish(repo: Path, entry: dict, args, parent: Path, policy: dict, 
             merge_previous_missing_files=getattr(args, 'merge_previous_missing_files', False),
             **({'finmind_history_anchor_sha256': history_anchor} if history_anchor else {}),
             **({'bybit_census_replaced_control':repair_replaced_control} if repair_replaced_control else {}),
+            **({'finmind_report_retry':report_retry} if report_retry else {}),
             **({'expected_incremental_base': args.expected_incremental_base}
                if getattr(args, 'expected_incremental_base', None) is not None else {}),
             file_overrides={name: Path(row["path"]) for name, row in prepared["controls"].items()},
@@ -3781,6 +3784,10 @@ def _whole_root_refresh_schedule(repo: Path, entries: list[dict], policy: dict,
         if not isinstance(row, dict):
             ambiguous += 1
             continue
+        if (repo == Path('/root/stockAgent')
+                and archived_root_held(entry['dataset'], name, entry)):
+            closed += 1
+            continue
         if entry.get('closed_source_contract'):
             # Explicitly closed historical datasets have their own fixed
             # lifecycle; they are not daily incremental sources.
@@ -4210,6 +4217,13 @@ def _release_installed_D_budget(directory: Path, parent: Path, entry: dict, row:
     if legacy_writer_wait and size is not None and size != installed['bytes']:
         row['superseded_D_reservation'] = {'bytes':size,'sealed_attempt_id':attempt,'sealed_bytes':installed['bytes']}
     row['installed_D_seal'] = installed
+    # Retire only a measured wait for the exact digest just authenticated.
+    # Original failed-attempt receipts stay immutable. Other waits remain.
+    wait = row.get('capacity_wait')
+    if (isinstance(wait, dict) and wait.get('contract') == 'source_publication_capacity_v2'
+            and expected and expected == installed['encoded_sha256']
+            and type(size) is int and size == installed['bytes'] == wait.get('pending_D_object_bytes')):
+        row.pop('capacity_wait')
     row.pop('pending_D_object_bytes',None)
     row.pop('pending_D_object_sha256',None)
     row['retry_at_unix'] = 0
@@ -4228,6 +4242,50 @@ def _release_installed_D_budget(directory: Path, parent: Path, entry: dict, row:
                 row['E_metadata_ram_admission'] = plan
         except (OSError, SnapshotError, ValueError, AttributeError):
             pass
+    return True
+
+
+def _reconcile_public_install_before_selection(directory, parent, entries, rows, args, *,
+                                                restore_waiver, refresh_allowed, now):
+    """Retire one proven public reservation under the operation owner, without dispatch."""
+    from stockagent.data_sync.archive_schedule import RESUMABLE_SOURCE_PUBLICATIONS
+
+    if (not restore_waiver or directory.parent != MIGRATION_OPERATIONS
+            or parent != Path('/srv/stockagent-packed') or not refresh_allowed
+            or getattr(args, 'committed_recovery_only', False)
+            or getattr(args, 'allowed_unchanged_pending_datasets', None) is not None):
+        return False
+    # Limit the fast path to the enrolled public refresh. Private seal reconciliation
+    # can change scheduling lanes and must stay in the per-source admission path.
+    row = rows.get('binance') or {}
+    if archived_refresh_held('binance', row):
+        return False
+    retry = row.get('retry_at_unix')
+    size = row.get('pending_D_object_bytes')
+    refresh = row.get('freshness_refresh')
+    if ('binance' in RESUMABLE_SOURCE_PUBLICATIONS or row.get('state') != 'waiting_retry'
+            or row.get('domain') != 'shared' or 'snapshot_id' in row
+            or row.get('error_type') != '_PublicationObjectCapacity'
+            or not isinstance(refresh, dict) or refresh.get('source_root') != 'data_binance'
+            or refresh.get('contract') != 'stockagent.whole_root_refresh.v1'
+            or type(retry) not in (int, float) or not 0 <= retry <= now
+            or type(size) is not int or not 0 < size < 2**62
+            or not isinstance(row.get('pending_D_object_sha256'), str)
+            or not re.fullmatch('[a-f0-9]{64}', row['pending_D_object_sha256'])
+            or not isinstance(row.get('attempt_id'), str)
+            or not re.fullmatch('[a-f0-9]{32}', row['attempt_id'])):
+        return False
+    entry = next((item for item in entries if item['dataset'] == 'binance'), None)
+    if not entry or entry.get('publish') is not True or entry.get('source') != 'data_binance':
+        return False
+    try:
+        if (shutil.disk_usage(parent).free < _source_cold_minimum(parent)
+                or not _release_installed_D_budget(directory, parent, entry, row)):
+            return False
+    except OSError:
+        # A failed optional observation cannot block unrelated source admissions.
+        return False
+    row.pop('prepared_catalog_install_turn', None)
     return True
 
 
@@ -4315,6 +4373,43 @@ def _reauthenticated_finmind_anchor(workspace: Path) -> str | None:
             and recovery.get('manifest_sha256') == anchor and recovery.get('snapshot_id') == source['snapshot_id']):
         return anchor
     return None
+
+
+def _retry_dense_previous(row):
+    """Consume only a failed v3 previous-index attempt. Never override later limits."""
+    failure = row.get('last_failure') or {}
+    return (row.get('volatile_metadata_limit_reached') is True
+            and row.get('volatile_metadata_allocation_version') == 3
+            and failure.get('error_phase') == 'loading_previous_inventory'
+            and failure.get('error_site') == 'extend'
+            and failure.get('sqlite_error_code') == sqlite3.SQLITE_FULL
+            and failure.get('error_type') == 'OperationalError'
+            and 'E_capacity_wait' not in row and 'E_metadata_ram_admission' not in row)
+
+
+def _admit_dense_previous(row):
+    """Use an old v3 failure once, only inside an already admitted publication."""
+    if ('snapshot_id' in row or row.get('volatile_metadata_allocation_version') != 3
+            or row.get('volatile_metadata_handoff') is not None):
+        return None
+    # An intervening disk census may stop before the in-memory path is used.
+    # Capture this origin before replacing last_failure with that newer result.
+    for failure in (row, row.get('last_failure')):
+        if (isinstance(failure, dict) and _retry_dense_previous({**row, 'last_failure': failure})
+                and isinstance(failure.get('attempt_id'), str)
+                and re.fullmatch('[a-f0-9]{32}', failure['attempt_id'])):
+            break
+    else:
+        return None
+    from stockagent.data_sync.packed_snapshots import FINMIND_CENSUS_RAM_BYTES, _finmind_retained_stage
+    from stockagent.data_sync.packed_metadata import volatile_growth_bytes
+    try:
+        growth = volatile_growth_bytes()
+        if growth < FINMIND_CENSUS_RAM_BYTES or _finmind_retained_stage() is None:
+            return None
+    except (OSError, ValueError):
+        return None
+    return {'from_version':3, 'to_version':4, 'origin':failure['attempt_id'], 'growth_bytes':growth}
 
 
 def _source_precondition_wait(entry: dict, row: dict, datasets: dict, *, retry_seconds: float,
@@ -4411,7 +4506,7 @@ def _source_precondition_wait(entry: dict, row: dict, datasets: dict, *, retry_s
         can_encode_in_ram = False
         if available < required and phase in {None, 'committing_complete_inventory', 'packing_changed_small_files'}:
             from stockagent.data_sync.packed_snapshots import (
-                FINMIND_ENCODED_INVENTORY_RAM_BYTES, VOLATILE_PRIVATE_PACK_ROOTS, VOLATILE_SOURCE_PACK_BYTES,
+                _encoded_inventory_stage, VOLATILE_PRIVATE_PACK_ROOTS, VOLATILE_SOURCE_PACK_BYTES,
             )
             from stockagent.data_sync.packed_sqlite_delta import tmpfs_stage
 
@@ -4428,7 +4523,7 @@ def _source_precondition_wait(entry: dict, row: dict, datasets: dict, *, retry_s
                         and event.get('acceptance') is False and event.get('stage') == 'packing_changed_small_files'):
                     phase = workspace_wait['workspace_phase'] = event['stage']
             if phase == 'committing_complete_inventory':
-                can_encode_in_ram = tmpfs_stage(FINMIND_ENCODED_INVENTORY_RAM_BYTES) is not None
+                can_encode_in_ram = _encoded_inventory_stage() is not None
             elif (phase == 'packing_changed_small_files' and entry['dataset'] in VOLATILE_PRIVATE_PACK_ROOTS
                     and 0 < workspace_wait['requested_growth_bytes']
                     <= _source_workspace_growth(VOLATILE_SOURCE_PACK_BYTES) + CONTROL_HEADROOM_BYTES):
@@ -4794,6 +4889,11 @@ def migrate_catalog(repo: Path, args, catalog: list[dict]) -> dict:
                 if rebound is not row:
                     row.update(rebound)
                     rebound_any = True
+            if (pass_number == 0 and not stop_requested()
+                    and _reconcile_public_install_before_selection(
+                        directory, parent, entries, result['datasets'], args,
+                        restore_waiver=restore_waiver, refresh_allowed=refresh_allowed, now=time.time())):
+                rebound_any = True
             if rebound_any:
                 save()
             # Resume committed releases first, then untouched work. A repeatedly
@@ -4823,6 +4923,9 @@ def migrate_catalog(repo: Path, args, catalog: list[dict]) -> dict:
                 row = result["datasets"][entry["dataset"]]
                 if row['state'] in LOCAL_CAPTURE_STATES:
                     continue  # Only the original fenced callback can claim this in-flight dispatch.
+                # Keep the original attempt, sealed staging and retry clock intact.
+                if archived_refresh_held(entry['dataset'], row):
+                    continue
                 before_check=row.get('retry_at_unix')
                 if _missing_source_wait(entry,row,now=time.time(),retry_seconds=args.retry_seconds):
                     if row.get('retry_at_unix')!=before_check:
@@ -4955,6 +5058,10 @@ def migrate_catalog(repo: Path, args, catalog: list[dict]) -> dict:
                     result['last_source_had_no_baseline'] = entry['dataset'] in missing_baselines
                 if restore_waiver and 'snapshot_id' not in row and not row.get('freshness_refresh'):
                     result['last_historical_source_turn'] = 'E_preparation' if _pending_local_preparation(row) else 'source'
+                dense_turn = (entry['dataset'] == 'finmind-free' and bool(restore_waiver)
+                    and parent == Path('/srv/stockagent-packed')
+                    and getattr(args, 'local_census_turn', None) is not None)
+                handoff = _admit_dense_previous(row) if dense_turn else None
                 if row.get("error"):
                     row["last_failure"] = {key: row[key] for key in
                         ("error", "error_type", "error_errno", "error_site", "sqlite_error_code", "error_phase",
@@ -4974,9 +5081,12 @@ def migrate_catalog(repo: Path, args, catalog: list[dict]) -> dict:
                 run_args.previous_source_failure = row.get('last_failure')
                 run_args.bybit_checkpoint_repair_origin = row.get('bybit_checkpoint_repair_origin')
                 run_args.volatile_finmind_metadata = (entry['dataset'] == 'finmind-free'
-                    and ('E_metadata_ram_admission' in row or not row.get('volatile_metadata_limit_reached')
-                         and bool(restore_waiver) and parent == Path('/srv/stockagent-packed')
-                         and getattr(args, 'local_census_turn', None) is not None))
+                    and ('E_metadata_ram_admission' in row or handoff is not None
+                         or dense_turn and not row.get('volatile_metadata_limit_reached')))
+                if handoff is not None:
+                    # Record the change in scratch layout on this exact attempt only.
+                    row['volatile_metadata_handoff'] = {**handoff, 'attempt_id':row['attempt_id']}
+                    row['volatile_metadata_allocation_version'] = 4
                 run_args.volatile_bybit_metadata = (
                     entry['dataset'] == 'local-bybit' and parent == Path('/srv/stockagent-packed')
                     and getattr(args, 'local_census_turn', None) is not None
@@ -5246,7 +5356,8 @@ def migrate_catalog(repo: Path, args, catalog: list[dict]) -> dict:
                             row['volatile_metadata_exhausted_bytes'] = (FINMIND_METADATA_RAM_BYTES
                                 if run_args.volatile_finmind_metadata else sum(local_migration_metadata_plan(entry['dataset'])))
                             if run_args.volatile_finmind_metadata:
-                                row['volatile_metadata_allocation_version'] = FINMIND_METADATA_ALLOCATION_VERSION
+                                row['volatile_metadata_allocation_version'] = max(FINMIND_METADATA_ALLOCATION_VERSION,
+                                    row.get('volatile_metadata_allocation_version', 1))
                             if ram_admission := row.pop('E_metadata_ram_admission', None):
                                 row['E_capacity_wait'] = ram_admission
                         if (run_args.volatile_bybit_metadata and isinstance(error, sqlite3.Error)
@@ -5847,7 +5958,9 @@ def _advance_catalog_versions(repo, configuration, *, now, stop_requested, sched
         # 30-second delay, or hold the operation lock while sleeping.
         recovery_paused = not continuous_migration and _recovery_paused(args.recovery_pause_path)
         resumed = set(result.get('whole_root_refresh', {}).get('resuming_armed_sources', ()))
+        held_archive = {name for name, row in result['datasets'].items() if archived_refresh_held(name, row)}
         pending = [row for name, row in result['datasets'].items() if row['state'] not in COMMITTED_STATES
+                   and name not in held_archive
                    and not (recovery_paused and name not in verify_scoped and row.get('state') == 'recovery_deferred_user_migration')
                    and not (row.get('freshness_refresh') and 'snapshot_id' not in row and not permit_refresh and name not in resumed)
                    and (not committed_recovery_only or 'snapshot_id' in row)
@@ -5856,7 +5969,7 @@ def _advance_catalog_versions(repo, configuration, *, now, stop_requested, sched
         poll_clock = time.time()
         held_refresh = any(row.get('freshness_refresh') and 'snapshot_id' not in row and not permit_refresh
                            for row in result['datasets'].values())
-        default_delay = retry if (recovery_paused and result['state'] not in COMMITTED_STATES or held_refresh) else 0
+        default_delay = retry if (recovery_paused and result['state'] not in COMMITTED_STATES or held_refresh or held_archive) else 0
         remaining = min((row.get('retry_at_unix', 0) - poll_clock for row in pending), default=default_delay)
         delay = min(retry, max(0, math.ceil(remaining)))
         if refresh_interval is not None and permit_refresh:

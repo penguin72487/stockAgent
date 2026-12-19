@@ -329,10 +329,27 @@ def maintain_empty_metadata_scratch(root: Path, state: Path, *, apply=False, now
     return result
 
 
+def volatile_growth_bytes(tmpfs: Path | None = None) -> int:
+    """Additional bytes, never a total index size or a reservation.
+
+    The kernel already charges resident pages, tmpfs files and other jobs.
+    Re-sample at batch boundaries. Retain the codec's margin between samples.
+    """
+    from stockagent.data_sync.packed_sqlite_delta import BLOCK, resident_memory_headroom
+    try:
+        free = resident_memory_headroom()
+        if tmpfs is not None:
+            free = min(free, shutil.disk_usage(tmpfs).free)
+        return max(0, (free - 16 * BLOCK) // 2)
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
 class MetadataRows(Generic[T]):
     def __init__(self, encode: Callable[[T], dict], decode: Callable[[dict], T], *,
                  memory_rows: int = DEFAULT_METADATA_MEMORY_ROWS,
-                 memory_guard: Callable[[], bool] | None = None, volatile_index_bytes: int = 0):
+                 memory_guard: Callable[[], bool] | None = None, volatile_index_bytes: int = 0,
+                 elastic_volatile: bool = False):
         if type(memory_rows) is not int or memory_rows < 1:
             raise ValueError("metadata memory bound must be positive")
         if type(volatile_index_bytes) is not int or volatile_index_bytes < 0:
@@ -341,6 +358,12 @@ class MetadataRows(Generic[T]):
         self._limit = memory_rows
         self._memory_guard = memory_guard
         self._volatile_index_bytes = volatile_index_bytes
+        # Explicit limits on general-purpose readers remain strict. Only the
+        # publisher can request measured growth for a disposable RAM index.
+        self._elastic = bool(volatile_index_bytes and elastic_volatile)
+        self._next_update_check = 0
+        self._next_upsert_check = 0
+        self._resume_decision = None
         self._rows: list[T] = []
         self._buckets: dict[str, int] = {}
         self._hints: dict[str, T] | None = None
@@ -439,11 +462,32 @@ class MetadataRows(Generic[T]):
         self._rows.clear()
         self._positions = None
 
+    def use_publisher_headroom(self):
+        """Opt in before collecting the first disposable retry hint only."""
+        if self._db is not None or self._rows or self._count or not self._volatile_index_bytes:
+            raise ValueError("requires a new volatile publisher index")
+        self._elastic = True
+
+    def _set_volatile_window(self):
+        pages = self._db.execute("PRAGMA page_count").fetchone()[0]
+        extra = volatile_growth_bytes() // self._page_size
+        if not extra:
+            error = sqlite3.OperationalError("volatile index exhausted live memory headroom")
+            error.sqlite_errorcode = sqlite3.SQLITE_FULL
+            error.sqlite_errorname = "SQLITE_FULL"
+            raise error
+        limit = min(4294967294, pages + extra)  # SQLite's physical page ceiling
+        self._db.execute(f"PRAGMA max_page_count={limit}").fetchone()
+        self._next_update_check = self._db.total_changes + 8192
+
     def _open_index(self, *, volatile=False):
         self._db = sqlite3.connect(':memory:' if volatile else str(Path(self._scratch.name) / 'index.sqlite'))
         if volatile:
-            page_size = self._db.execute("PRAGMA page_size").fetchone()[0]
-            self._db.execute(f"PRAGMA max_page_count={max(1, self._volatile_index_bytes // page_size)}")
+            self._page_size = self._db.execute("PRAGMA page_size").fetchone()[0]
+            if self._elastic:
+                self._set_volatile_window()
+            else:
+                self._db.execute(f"PRAGMA max_page_count={max(1, self._volatile_index_bytes // self._page_size)}")
         self._db.execute("PRAGMA journal_mode=OFF")
         self._db.execute("PRAGMA synchronous=OFF")
         self._db.execute("PRAGMA temp_store=FILE")
@@ -485,6 +529,12 @@ class MetadataRows(Generic[T]):
             self._db.backup(output, pages=4096, progress=progress)
 
     def can_resume_volatile_census(self, size):
+        if self._elastic:
+            # Checkpoint calls twice for one image. Do not change routing
+            # between those calls: RAM-only images must never spill to E.
+            if self._resume_decision is None or self._resume_decision[0] != size:
+                self._resume_decision = size, 0 < size <= volatile_growth_bytes()
+            return self._resume_decision[1]
         return 0 < size <= self._volatile_index_bytes
 
     def resume_volatile_census(self, count, source: Path, progress):
@@ -492,7 +542,21 @@ class MetadataRows(Generic[T]):
             raise ValueError('a census index may only restore into an empty collector')
         self._open_index(volatile=True)
         with closing(sqlite3.connect(source.as_uri() + '?mode=ro&immutable=1', uri=True)) as index:
-            index.backup(self._db, pages=4096, progress=progress)
+            if self._elastic:
+                page = index.execute("PRAGMA page_size").fetchone()[0]
+                def checked(status, remaining, pages):
+                    if remaining * page > volatile_growth_bytes():
+                        error = sqlite3.OperationalError("census restore exhausted live memory headroom")
+                        error.sqlite_errorcode = sqlite3.SQLITE_FULL
+                        error.sqlite_errorname = "SQLITE_FULL"
+                        raise error
+                    if progress is not None:
+                        progress(status, remaining, pages)
+                index.backup(self._db, pages=4096, progress=checked)
+                self._page_size = page
+                self._set_volatile_window()
+            else:
+                index.backup(self._db, pages=4096, progress=progress)
         self._count = count
 
     def resume_census_index(self, count, copy):
@@ -508,6 +572,8 @@ class MetadataRows(Generic[T]):
 
     def _check_space(self):
         if self._db is not None and self._scratch is None:
+            if self._elastic:
+                self._set_volatile_window()
             return  # A volatile index has a SQLite page limit and no persistent scratch bytes.
         # A local statvfs check per 8192 rows is cheap. Recheck native backing
         # and enrollment at most once per minute, not once per database row.
@@ -563,8 +629,13 @@ class MetadataRows(Generic[T]):
             else:
                 self._rows[position] = value
         else:
-            if self._count % 8192 == 0:
+            # Input seals can contain the same path repeatedly. Unique row
+            # count may stall exactly on a sampling boundary (or one short).
+            # Count writes, including replacements, on this private database.
+            writes = self._db.total_changes
+            if writes >= self._next_upsert_check:
                 self._check_space()
+                self._next_upsert_check = writes + 8192
             record = self._record(value)
             inserted = self._db.execute("INSERT OR IGNORE INTO entries VALUES (?,?,?,?,?,?)", record)
             if inserted.rowcount:
@@ -621,6 +692,14 @@ class MetadataRows(Generic[T]):
 
     def __len__(self):
         return self._count
+
+    def confirm_resumed_count(self, physical: int, retained: int) -> None:
+        """Require an exact streamed count or a legacy receipt including retained history."""
+        if self._count == physical:
+            return
+        if self._db is None or retained < 1 or self._count != physical + retained:
+            raise ValueError('resumed physical census row count changed')
+        self._count = physical
 
     def _query(self, clause: str = "", parameters=()) -> Iterator[T]:
         return self._query_rows("SELECT path,data FROM entries " + clause + " ORDER BY path", parameters)
@@ -810,6 +889,8 @@ class MetadataRows(Generic[T]):
                 self._groups = None
             self._objects = None
         else:
+            if self._elastic and self._scratch is None and self._db.total_changes >= self._next_update_check:
+                self._set_volatile_window()
             path, kind, size, digest, bucket, payload = self._record(value, changed_bucket)
             if changed_bucket is None:
                 # Merely naming bucket in SET makes SQLite maintain the large
@@ -846,6 +927,8 @@ class MetadataRows(Generic[T]):
         def records():
             nonlocal count
             for value in values:
+                if self._elastic and self._scratch is None and self._db.total_changes >= self._next_update_check:
+                    self._set_volatile_window()
                 path, kind, size, digest, _, payload = self._record(value)
                 count += 1
                 yield kind, size, digest, payload, path

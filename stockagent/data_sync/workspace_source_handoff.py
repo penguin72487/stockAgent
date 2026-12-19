@@ -1497,13 +1497,19 @@ def mount_everywhere(value, *, verify_only=False):
                                    'marker_relative': marker_relative.as_posix(),
                                    'marker_sha256': marker_sha}
                         program = ('import scripts.workspace_source_handoff_namespace as h; h.main()')
-                        # The namespace helper and its imports use the stdlib
-                        # and this checkout only. Avoid site initialization for
-                        # every source/namespace pair while retaining a fresh
-                        # process, the pinned FDs and all mount/readback checks.
-                        child = subprocess.run([sys.executable, '-S', '-c', program], cwd=ROOT,
-                            pass_fds=descriptors, input=json.dumps(request),
-                            capture_output=True, text=True, timeout=90)
+                        # An active alias normally needs just the stdlib observer.
+                        # Keep the same locks, identities, FDs, independent stat and
+                        # deadline. Only a confirmed absent mount under the writer
+                        # lock can request the full attachment helper once.
+                        mounted_only = not verify_only and value.get('state') == 'active'
+                        deadline = time.monotonic() + 90
+                        for check in ((True, False) if mounted_only else (False,)):
+                            child = subprocess.run([sys.executable, '-S', '-c', program], cwd=ROOT,
+                                pass_fds=descriptors, input=json.dumps({**request, 'mounted_only': check}),
+                                capture_output=True, text=True, timeout=max(0, deadline - time.monotonic()))
+                            if not (check and child.returncode == 75 and child.stdout == ''
+                                    and child.stderr == 'source mount absent\n'):
+                                break
                         if child.returncode:
                             error = RuntimeError('source namespace handoff failed: ' + child.stderr[-1800:])
                             if providers.vanished_namespace_after_missing_attach(ns_inode, error):

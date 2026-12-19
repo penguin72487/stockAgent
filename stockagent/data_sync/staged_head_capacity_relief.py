@@ -337,6 +337,8 @@ def relieve(cold: Path, stage: Path, dataset: str, old_sha: str, *, catalog: Pat
             research_pin_root=retention_state/'research-pins')
         _require_only_own_pin(materialized, retention_state, known, dataset, old_sha, old_id, stage)
         deletable = {ref for ref, owners in references.items() if owners == {old_relative}}
+        from stockagent.data_sync import private_recovery as recovery_guard
+        deletable = recovery_guard.protect(cold, deletable)
         # Keep the original inventory and manifest so their source identities
         # remain inspectable while the standard D head is incomplete.
         deletable.discard(current.manifest['archive']['inventory']['relpath'])
@@ -499,6 +501,8 @@ def relieve_private(cold: Path, stage: Path, dataset: str, old_sha: str, *, publ
         _require_only_own_pin(materialized, retention_state, known, dataset, old_sha, old_id, stage,
                               locked_public=public_cold)
         deletable = {ref for ref, owners in references.items() if owners == {old_relative}}
+        from stockagent.data_sync import private_recovery as recovery_guard
+        deletable = recovery_guard.protect(cold, deletable)
         deletable.discard(current.manifest['archive']['inventory']['relpath'])
         if journal is None:
             install_path = stage/'install.json'

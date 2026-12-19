@@ -533,6 +533,8 @@ def retire(cold: Path, stage: Path, receipt: dict, *, catalog: Path, observation
             raise SnapshotError('history candidate gained a current head or research pin')
         retiring = {row['relative'] for row in candidates}
         deletable = {ref for ref, owners in references.items() if not (owners-retiring)}
+        from stockagent.data_sync import private_recovery as recovery_guard
+        deletable = recovery_guard.protect(cold, deletable)
         selected_histories = r._histories_many(cold, dataset,
             [(version['sha256'], version['snapshot_id']) for version in candidates])
         if journal is None:

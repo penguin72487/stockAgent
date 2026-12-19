@@ -805,6 +805,8 @@ def journalled_unlink(cold: Path, journal_path: Path, journal: dict, *, batch_si
                       parallel_objects=1, notify_syncthing=True):
     """Durably intent bounded exact batches; recover a partly unlinked batch."""
     items = journal['plan']['items']
+    from stockagent.data_sync import private_recovery as recovery_guard
+    recovery_guard.fence(cold, (item['relative'] for item in items))
     names = [item['relative'] for item in items]
     removed = journal.get('removed')
     pending = journal.get('pending')
@@ -1005,6 +1007,8 @@ def retire(cold: Path, stage: Path, receipt: dict, *, catalog: Path, observation
             raise SnapshotError('old release is pinned or local protection metadata is unknown')
         histories = _histories(cold, dataset, old_sha, old_id)
         deletable = sorted(ref for ref, owners in references.items() if not (owners-{old_relative}))
+        from stockagent.data_sync import private_recovery as recovery_guard
+        deletable = recovery_guard.protect(cold, deletable)
         if journal is None:
             # A user-directed E-first cutover may have already journalled
             # deletion of exact exclusive old objects to make room for this

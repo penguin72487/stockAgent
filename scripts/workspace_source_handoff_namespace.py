@@ -7,6 +7,8 @@ anything other than the enrolled C-side lock placeholder.
 """
 from __future__ import annotations
 
+from functools import cache
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,8 +16,26 @@ import stat
 import sys
 
 from scripts import provider_workspace_namespace as common
-from stockagent.data_sync.transport_namespace_handoff import MountAttributes, attach_tree, mount_api
-from stockagent.data_sync.workspace_relocation import digest
+
+
+class _AttachmentRequired(Exception):
+    """The read-only check found a missing mount while the owner holds its lock."""
+
+
+@cache
+def _transport():
+    # Preload in the authority. A pinned service may mask this checkout.
+    from stockagent.data_sync import transport_namespace_handoff
+    return transport_namespace_handoff
+
+
+def attach_tree(tree, target):
+    _transport().attach_tree(tree, target)
+
+
+def _marker_sha256(marker):
+    with os.fdopen(os.open(marker, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as source:
+        return hashlib.file_digest(source, 'sha256').hexdigest()
 
 
 def attach(request):
@@ -59,6 +79,8 @@ def attach(request):
     else:
         if request.get('verify_only'):
             raise RuntimeError('source mount attachment needs the writer lock')
+        if request.get('mounted_only'):
+            raise _AttachmentRequired
         if target.resolve(strict=True) != target or common.identity(target) != request['placeholder_identity']:
             raise RuntimeError('source handoff placeholder identity differs')
         if nested:
@@ -71,11 +93,12 @@ def attach(request):
             raise RuntimeError('source handoff placeholder lock inode differs')
         restrictions = os.statvfs(target).f_flag & 0xF
         if restrictions:
-            attrs = MountAttributes(restrictions, 0, 0, 0)
+            api = _transport()
+            attrs = api.MountAttributes(restrictions, 0, 0, 0)
             import ctypes
-            mount_api('mount_setattr', (tree, b'', 0x1000, ctypes.byref(attrs), ctypes.sizeof(attrs)),
-                      (ctypes.c_int, ctypes.c_char_p, ctypes.c_uint,
-                       ctypes.POINTER(MountAttributes), ctypes.c_size_t))
+            api.mount_api('mount_setattr', (tree, b'', 0x1000, ctypes.byref(attrs), ctypes.sizeof(attrs)),
+                          (ctypes.c_int, ctypes.c_char_p, ctypes.c_uint,
+                           ctypes.POINTER(api.MountAttributes), ctypes.c_size_t))
         try:
             attach_tree(tree, target)
         except OSError as error:
@@ -95,7 +118,7 @@ def attach(request):
     if request.get('marker_relative', 'download_summary.json') != expected_marker:
         raise RuntimeError('source handoff marker scope differs')
     marker = target / expected_marker
-    if marker.is_symlink() or digest(marker, no_follow=True) != request['marker_sha256']:
+    if marker.is_symlink() or _marker_sha256(marker) != request['marker_sha256']:
         raise RuntimeError('source handoff marker readback differs')
     return {'namespace_inode': namespace, 'target': str(target), 'verified': True,
             'destination_identity': request['destination_identity']}
@@ -108,8 +131,14 @@ def main():
     request = json.loads(raw)
     if os.fstat(request['namespace_fd']).st_ino != request['namespace_inode']:
         raise RuntimeError('source handoff pinned namespace FD differs')
+    if not request.get('verify_only') and not request.get('mounted_only'):
+        _transport()
     common.enter(request)
-    print(json.dumps(attach(request)))
+    try:
+        print(json.dumps(attach(request)))
+    except _AttachmentRequired:
+        print('source mount absent', file=sys.stderr)
+        raise SystemExit(75) from None
 
 
 if __name__ == '__main__':

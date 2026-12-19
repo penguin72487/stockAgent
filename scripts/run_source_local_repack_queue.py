@@ -1088,7 +1088,8 @@ def discover_latest_shared_objects(root: Path) -> list[dict]:
 
 
 def run_one_retirement(root: Path, *, on_selected=None, positive_pin_hints=None,
-                       observe_publication_scopes=None, batch_heads=None, refresh_positive_pins=None) -> bool:
+                       observe_publication_scopes=None, batch_heads=None, refresh_positive_pins=None,
+                       private_history_heartbeat=None) -> bool:
     """Let either scheduler attempt one retirement under the same local owner."""
     root = Path(root).absolute()
     if root.is_symlink() or not root.is_dir() or root.resolve(strict=True) != root:
@@ -1104,6 +1105,7 @@ def run_one_retirement(root: Path, *, on_selected=None, positive_pin_hints=None,
                                          positive_pin_hints=positive_pin_hints,
                                          observe_publication_scopes=observe_publication_scopes,
                                          refresh_positive_pins=refresh_positive_pins,
+                                         private_history_heartbeat=private_history_heartbeat,
                                          batch_heads=batch_heads)
     finally:
         os.close(descriptor)
@@ -1614,7 +1616,8 @@ def _next_history_turn(ready, turns):
 
 
 def _run_one_retirement_owned(root: Path, *, on_selected=None, positive_pin_hints=None,
-                              observe_publication_scopes=None, batch_heads=None, refresh_positive_pins=None) -> bool:
+                              observe_publication_scopes=None, batch_heads=None, refresh_positive_pins=None,
+                              private_history_heartbeat=None) -> bool:
     """Perform one exact retirement using the canonical storage owners."""
     from stockagent.data_sync import local_migration_window as window
 
@@ -1799,8 +1802,17 @@ def _run_one_retirement_owned(root: Path, *, on_selected=None, positive_pin_hint
             command.append('--history')
     if chosen['mode'] == 'prepared_history':
         command.append('--prepared-only')
+
+    def heartbeat():
+        save()
+        # The child and its queue lease continue across a scheduling handoff.
+        # Never equate heartbeats with progress or extend the child deadline.
+        if (private_history_heartbeat is not None and chosen['mode'] == 'history'
+                and chosen.get('private') is True):
+            private_history_heartbeat()
+
     try:
-        result = run_observed(command, on_heartbeat=save, timeout=RETIRE_CHILD_TIMEOUT_SECONDS)
+        result = run_observed(command, on_heartbeat=heartbeat, timeout=RETIRE_CHILD_TIMEOUT_SECONDS)
         if result.returncode == 0:
             value = json.loads(result.stdout)
             if (value.get('state') not in {'completed', 'no_unpinned_history', 'retained_unique_history'}

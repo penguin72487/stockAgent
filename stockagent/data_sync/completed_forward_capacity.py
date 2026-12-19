@@ -6,10 +6,10 @@ The namespace lock only serializes admission/reaping, never model or cold I/O.
 Reservations use kernel leases: a crash cannot leave a live reservation behind.
 Unknown data is counted and retained; no payload, receipt or pin is removed.
 
-Control records need atomic visibility, NOT fsync: a same-boot process crash
-leaves a reapable record, while a power loss releases every kernel lease. A
-missing record after reboot grants no old work new credit; admission counts
-actual files again. Payload/receipt durability remains the producer's duty.
+Private ephemeral reservations need atomic visibility. The shared E ledger
+also syncs the new record before rename: a surviving empty JSON file would
+block every producer after reboot. A missing record grants no old work new
+credit. Payload/receipt durability remains the producer's duty.
 """
 from __future__ import annotations
 
@@ -281,7 +281,12 @@ def reserve_capacity(root: Path, *, key: str, maximum_growth_bytes: int,
             raw = json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
             if len(raw) > MAX_RECORD_BYTES:
                 raise ValueError("reservation record exceeds its control bound")
-            atomic_write_bytes(path, raw, durable=False, mode=0o600)
+            durable = False
+            if root.name == 'capacity-leases':
+                from stockagent.data_sync.workspace_volume import CAPACITY_LEASE_DIRECTORY
+                parts = CAPACITY_LEASE_DIRECTORY.parts
+                durable = root.parts[-len(parts):] == parts
+            atomic_write_bytes(path, raw, durable=durable, mode=0o600)
             descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             _same_root(root, root_info)
