@@ -124,3 +124,7 @@ symbol、venue、calendar、corporate action 才是維度表。把高頻 fact �
 
 即使切換完成也不自動刪除 L0。刪除必須是另一個明確、可恢復、有 retention 與
 checksum release 證據的操作。
+
+## 工作庫的固定時間分區實作
+
+[2026-12-16 遷移手冊：實測、根集合證明、驗收及後續優化](storage_crypto_partition_delta_2026-12-16.md)

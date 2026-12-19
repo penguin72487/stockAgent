@@ -4,10 +4,10 @@ Use for portfolio outputs, execution clocks, fills, costs, settlement, cash, or 
 
 ## Portfolio Direction Intent
 
-The active baseline should support long/short portfolio weights when the user asks
-for multi-directional trading. Earlier experiments used long-only; always follow
-the latest explicit user intent and keep model, loss, and backtest settings
-aligned.
+Preserve the selected long/short and position semantics. A model may
+learn its exposure or use a specified control within the exact admissible
+action set. Treat versioned proxies below as local to their named experiments.
+No experiment changes broker authority or historical observations.
 
 Guidelines:
 

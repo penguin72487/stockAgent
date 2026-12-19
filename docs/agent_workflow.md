@@ -5,6 +5,8 @@
 
 ## 安裝與目前狀態
 
+已安裝的工作區可直接查任務。僅在需要建立或修復 launcher 時使用安裝器。
+
 ```bash
 bash scripts/install_agent_workflow.sh
 stockagent-agent doctor
@@ -107,8 +109,9 @@ run_fintech_python scripts/sync_codex_skills.py \
 
 ## 接手、執行與交付
 
-實作／維運的多步任務先查相關現況並建立紀錄。小型文字修改可直接完成，
-不強制全架構掃描或建立長任務。
+多步任務以能接續為準。保留原任務 ID、有效版本、寫入責任、驗收證據與下一個可執行動作。
+查單一任務時，`stockagent-agent task progress` 或原始收據可直接回答的部分不用重掃全機。
+查跨主機狀態時另核對當前實例與時鐘。以下命令各自獨立，查詢不會授權建立、重啟或結束工作。
 
 ```bash
 stockagent-agent task start repair-example \
@@ -117,6 +120,19 @@ stockagent-agent task start repair-example \
 stockagent-agent task show repair-example
 stockagent-agent task update repair-example --next '執行相關測試' --note '根因與修正範圍已定位'
 ```
+
+在支援 `scripts/agent_task_progress.py` 的 checkout，接續長任務時可先用唯讀查詢。
+
+```bash
+stockagent-agent task progress "$task_id" --include-next --evidence 2 --paths
+stockagent-agent task progress "$task_id" --if-known "$revision"
+stockagent-agent task progress "$task_id" --expect "$revision" --verify
+```
+
+第一次查詢取得 `revision`、下一步和最近的證據路徑。重查時可傳入上次回傳的
+`revision`，未變更就省略明細。需要核對任務原文時用 `--verify`。
+`--expect` 的版本不符會以狀態碼 3 結束，請重新讀取現況。查詢不啟動工作，
+也不查背景執行或驗證收據內容。開始寫入前仍須核對收據、實際持有者與進度。
 
 若 `stockagent-agent task --help` 列出 `handoff`，可用
 `stockagent-agent task handoff repair-example --refresh` 從本機任務收據建立或更新

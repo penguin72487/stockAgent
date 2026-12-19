@@ -1,6 +1,11 @@
 # Walk-forward and benchmark contracts
 
-Use for split ownership, model horizons, benchmark returns and stitched reporting. Resolve the requested experiment before applying its product-specific horizon or capital.
+Declare the dates, label maturity, account carry, capital and benchmark.
+Fit transformations on training rows only. Use inner validation for all
+selection, including search budgets, seeds, checkpoints, thresholds and
+architecture. Freeze the decision before confirmation. A repeatedly observed
+period supports retrospective comparisons only. Never adapt to the final test.
+Keep earlier causal history available as context without assigning its P&L twice.
 
 ## Intentional Walk-Forward Semantics
 

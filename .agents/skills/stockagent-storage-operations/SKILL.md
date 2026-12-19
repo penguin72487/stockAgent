@@ -5,17 +5,7 @@ description: "操作 StockAgent 四節點架構：penguin authority、D immutabl
 
 # StockAgent 四節點儲存維運
 
-## 先定位責任
-
-1. 找到本次 StockAgent checkout，讀取其 `AGENTS.md`、`docs/agents/storage.md`
-   的相關段落；環境／開機恢復另讀 `docs/agents/runtime.md`。先查 Git dirty work，
-   保留其他人的修改。lab203 的固定 worker 副本不一定是 Git checkout，不猜 repo 路徑。
-2. 依 `configs/data_sync/node_storage_roles.json`、本機已部署 unit／Supervisor、
-   mount 與程序辨認角色。共用路徑在不同節點有不同用途；hostname 或角色 JSON
-   本身不能證明冷庫有效，也不授權刪檔。
-3. 只查進度時執行唯讀入口。實作或維運的多步工作使用既有 `stockagent-agent`
-   task／run 收據接手原目標，依需要讀 `docs/agent_workflow.md`。先分析的要求維持分析；
-   已授權的修復直接完成，不把本 skill 當作額外批准流程。
+角色以 `configs/data_sync/node_storage_roles.json`、已部署 unit、程序、mount 及收據互證。lab203 固定副本未必是 Git checkout。進度查詢限唯讀。查閱 `docs/agents/storage.md` 相關段落，開機恢復另查 `docs/agents/runtime.md`。一個角色或同名路徑不足以放行刪除。
 
 | 節點／位置 | 保存與工作責任 |
 | --- | --- |
@@ -36,6 +26,12 @@ E 名稱回收需要固定 D 封裝、resolver 交接與來源引用重查。獨
 保留現行與舊版獨有鍵、所有指定版本與未知物件。來源版本／發布時間沿原收據，
 封裝時間另記。偶發空間或鎖等待先查哪個原 owner 能釋出下一批容量；以固定清冊
 跟進已完成量及阻礙，仍有容量或引用未知的部分維持待查。
+
+接手既有儲存任務時，若本庫有 `scripts/agent_task_progress.py`，先用
+`stockagent-agent task progress "$task_id" --include-next --evidence 2 --paths`
+取得下一步與收據位置。用 `--if-known "$revision"` 省略未變的任務內容。
+背景批次會在任務版本未變時繼續前進，每次仍應核對最新封口、實際持有者與
+目的槽餘量。若發現進度落差，用 `--verify` 核對任務原文，勿重發已有持有者的工作。
 
 ## 按任務載入
 
@@ -96,29 +92,6 @@ GPU、publisher 或下單，NAS 新 logical state 的獨立還原仍沿原備份
 `scripts/runtime_env.sh`／`run_fintech_python`，不硬編碼某台機器的 interpreter。
 沿用已有授權來源與 `publish: false` 限制，不把同步流程當作權限擴張。
 
-## 交付與維護
+## 驗收與移交
 
-此完整 skill 目錄放在 checkout 的 `.agents/skills/stockagent-storage-operations/`。
-其他節點帶入 `SKILL.md`、`agents/` 及 `references/` 全部成員後，從該 checkout
-使用 `$stockagent-storage-operations`。沒有完整 repo 的 lab203 agent 先用內附
-角色／本機 service 操作；需要未帶入的 topic contract 時取得對應固定版本再修改。
-現有 frozen code／runtime bundle 的 scope 不保證含 `.agents/skills` 或 `docs`，
-不要把 code receipt 或 NAS 備份完成當作 skill 已部署；以接收節點實際檔案與
-skill discovery 核對。讀取 skill 不應改寫既有 frozen code 的身分。
-NAS auxiliary 在 `include_documentation: true` 時會備份 Git-visible 的公開
-repo skills，包含完整本目錄；備份還原與其他節點實際啟用仍分開驗證。
-
-回報本次節點／資料版本／範圍、最新收據時間、實際完成 bytes／檔數、pending／
-deferred 原因與下一個 owner。分開說明可連線、傳輸收斂、檔案備份、語義還原、
-可回收、業務恢復；`active`、exit 0 或單批通過都不代表全系統完成。
-
-本 skill 是操作導航；維護中的程式、config 與 topic contract 建立當前實作。
-現行部署與完整 scope 見 `docs/ducklake_temporal_replication_2026-10-05.md`；
-固定清冊補傳與 NAS 去重進度修正見 `docs/nas_sync_catchup_2026-10-06.md`。
-傳送不等 NAS 驗收、個別失敗重傳與實際容量政策見
-`docs/nas_send_verify_parallel_2026-10-06.md`；不要把來源再次縮回四批 ACK 窗口。
-不用歷史「尚未採用」結論取代目前收據。
-它不固定硬體調校，也不宣稱全歷史、所有 cache 或實際 filesystem 格式遷移已完成。
-架構變更時先更新原契約／runbook，再同步修正此 skill 的入口、範例與 references。
-本機 USB 金鑰異機保管已由使用者確認完成，Windows 登出驗收已取消；沒有新範圍
-或矛盾時沿用，不重問、不把取消的驗收寫成通過。
+交付節點、資料版本、時間、已驗 bytes 或檔數、pending 原因與下一個 owner。連線、傳輸、備份、語義還原、可回收與業務恢復各憑本身證據。保留完整技能目錄與固定版本契約，技能送達不代表遠端啟用。個別 NAS ACK 失敗由原 owner 補傳，不恢復歷史四批 ACK 視窗。USB 金鑰異機保管已確認，Windows 登出驗收已取消。

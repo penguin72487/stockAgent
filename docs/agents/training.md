@@ -1,6 +1,6 @@
 # Shared training and checkpoint lifecycle
 
-Use when changing neural runners, distributed execution, resume, checkpoint identity or completion artifacts. Keep specialized product semantics inside the canonical lifecycle.
+This contract governs neural runners and resumable training. A bounded policy search can call the same financial engine directly. Record its input identities, budget, frozen selection and independent evaluation. Never present that as a completed neural fold.
 
 Cross-node training recovery uses the original `train.py --resume`, not a second
 trainer. Pin original source/config/runtime and source-release SHAs; preserve
@@ -9,8 +9,7 @@ with same-epoch curves. Weights-only transfer is not exact resume. A fresh targe
 must pass strict initialized CUDA and the original prepared/checkpoint ABI;
 do not change world size/global batch or silently substitute today's builder.
 New full checkpoint progress plus D readback, not Supervisor `running`, proves
-recovery acceptance. User chooses and confirms the destination; fence the old
-worker before launch. Scope and commands: [Vast training rescue](../vast_training_rescue_2026-10-13.md).
+recovery acceptance. Use the authorized target and fence the previous writer before launch. Scope and commands: [Vast training rescue](../vast_training_rescue_2026-10-13.md).
 
 ## Trainer Executor Boundaries
 

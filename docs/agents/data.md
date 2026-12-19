@@ -1,6 +1,10 @@
 # Panel, feature and crypto data contracts
 
-Read the relevant section for panel backends, feature availability, or crypto acquisition. Preserve data semantics and point-in-time gates. Hardware timings and provider observations require current verification before reuse.
+Choose by data owner and time of availability. [Finite requests](#finite-queries-through-canonical-provider-owners),
+[panel versions](#incremental-dataset-versions), [features](#feature-engineering-guardrails)
+and [opening observations](#observed-opening-reference-and-last-real-trade)
+have different acceptance evidence. A catalog entry, file date or later
+reconstruction cannot establish information availability at a decision.
 
 ## FinMind finite product source verification
 

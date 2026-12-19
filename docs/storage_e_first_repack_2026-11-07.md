@@ -2404,6 +2404,8 @@ dry-run 回報 `no_unpinned_history`，明列 `original_anchor_missing_without_s
 服務記錄十次共用發布鎖忙；鎖競爭可能影響吞吐，不能據此斷言
 死鎖或單憑錯誤次數估計總等待時間。
 
+<a id="2026-11-08-vast-容量測試回收與同步恢復"></a>
+
 ### 2026-11-08：Vast 容量測試回收與同步恢復
 
 21:35 左右，Vast 的既有 Syncthing 暫存裝置可用約 9.07 GiB，低於

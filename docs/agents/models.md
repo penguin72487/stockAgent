@@ -1,51 +1,40 @@
-# Precision and model defaults
+# Model choice and output contracts
 
-Use when selecting or changing a model, precision, or a new experiment baseline. Resolve the selected configuration and its inheritance first. Product-specific contracts and the latest explicit experiment settings govern. Historical config examples and measured timings are not universal model restrictions.
+## Open research
+
+A reproduction preserves the named config, data, horizon, initial capital,
+precision and action ABI. Existing defaults still resolve through the config
+loader. For a new research question, choose a falsifiable policy class.
+A zero position, finite decision rule, optimizer or learned representation
+is admissible under the same point-in-time information and account rules.
+Neither a historical control nor a particular neural architecture is
+a prerequisite. Report the simplest supported candidate and the uncertainty
+of any claimed improvement. Never tune on a final period or its aggregate.
+
+Record costs, candidate budget, stopping rule, splits and the tie-break before
+using results. Include an information-removal control and a matched comparison
+for each mechanism credited with an improvement. Distinguish bits or state
+size from measured training time. A short run cannot establish minimality.
 
 ## Current Baseline Precision Recommendation
 
-The baseline should use BF16 AMP, not FP16.
-
-Recommended baseline config:
-
-```yaml
-environment:
-  device: cuda
-  use_tensor_cores: true
-  amp_dtype: bf16
-```
-
-Implementation expectations:
-
-- `stockagent.training.trainer._resolve_amp_dtype("bf16")` must resolve to `torch.bfloat16`.
-- Main train/eval/profile model forward and loss computation should run inside `_autocast_context(device, amp_dtype)`.
-- BF16 AMP should leave `GradScaler` disabled. `GradScaler` is only for FP16:
-  - `GradScaler(enabled=device.type == "cuda" and amp_dtype == torch.float16)`
-- Masked score/logit sentinels must be dtype-safe. Do not use fixed `-1e9`
-  in model hotpaths, because it overflows FP16 AMP; use a representable finite
-  mask fill such as `finite_mask_fill_value(scores)`.
-- It is normal and desirable that some tensors remain FP32:
-  - model parameters
-  - input storage tensors
-  - portfolio weights after configured bounded activation + L1 normalization
-  - loss/backtest accumulation and numerically sensitive finance metrics
-- Do not force the entire pipeline to permanent BF16 storage just to satisfy "BF16"; use AMP for compute and keep sensitive reductions stable.
+The prior GPU reference uses BF16 AMP. Preserve FP32 parameters and stable
+financial reductions unless a separately versioned precision experiment
+establishes appropriate tolerances. Autocast the selected forward/loss path.
+`_resolve_amp_dtype("bf16")` resolves to `torch.bfloat16`. GradScaler is for
+enabled FP16 AMP only. Use dtype-safe finite mask sentinels. A new precision
+or runtime needs its own numerical and workflow evidence.
 
 ## Current Main Model Recommendation
 
 ### Default Training Baseline And Immediate Fold Reports
 
-Unless the user explicitly selects another baseline, new strategy training
-configs use the architecture/data baseline in
-`configs/markets/tw_day_trade_daily_multi_basis_projection_l1_tplus2_close_capital10m.yaml`
-and its completed OFAT control at
-`artifacts/ablations/tw_day_trade_daily_multi_basis_projection_l1_tplus2_close_commission20_panel_history_v3_ofat_capital10m/baseline`
-as the default training standard. Inherit its model, multi-basis inputs,
-TWD 10M execution capital, panel-history walk-forward,
-BF16/DDP, fee, settlement, 1000-epoch, and epoch-curve settings unless the
-strategy or the user explicitly overrides a field. Product-specific data,
-execution, eligibility, settlement, and accounting contracts remain
-authoritative and must not be replaced by Taiwan stock-day-trade semantics.
+Reproduction references for the historical OFAT and its Taiwan stock variant
+are `configs/markets/tw_day_trade_daily_multi_basis_projection_l1_tplus2_close_capital10m.yaml`
+and `artifacts/ablations/tw_day_trade_daily_multi_basis_projection_l1_tplus2_close_commission20_panel_history_v3_ofat_capital10m/baseline`.
+Their multi-basis input, 10M TWD, panel history, BF16/DDP, 1,000 epochs and
+`financial_transformer` are scoped to that recipe. Resolve live defaults
+from the effective config. Preserve train/eval/inference output compatibility.
 
 For the 2026-10-03 futures-margin handoff, the user requires a rendered loss
 plot after every epoch: `record_epoch_curve: true`, `curve_plot_interval: 1`,
@@ -54,8 +43,7 @@ Reuse the canonical plotter and include `plot_epoch_curves.py` in the exact
 source/wheel release. Preserve this output policy when optimizing speed;
 JSONL rows alone do not prove that images were rendered.
 
-For new single-target Taiwan stock day-trade training, the historical
-`projection_l1` output is no longer the active policy contract. Use
+For the single-target Taiwan stock learned-cash deployment, the selected policy is
 `portfolio_output_mode: learned_cash` with
 `center_long_short_logits: false`, as pinned by
 `configs/deployments/tw_day_trade_last_last_only_training_vastai1t.yaml`.
@@ -65,15 +53,11 @@ volume capacity—chooses long gross, short gross, net exposure, total gross, an
 cash. Candidate count and arbitrary stock-logit scale therefore cannot force
 gross to one. Do not substitute legacy `cash_l1`: its one cash score still
 competes against an unscaled sum over S stocks. Preserve old projection/cash-L1
-code and configs for exact historical artifact replay. New stock day-trade
-configs default to learned cash; an explicitly selected legacy-policy experiment
-may use its declared action ABI with a compatible artifact root and validation.
-Do not silently substitute that experiment for the default. Product-specific models
+code and configs for exact historical artifact replay. Independent research can compare action ABIs with a distinct identity and validation. Product-specific models
 whose validated action ABI still requires projection-L1 are not silently
 migrated by this stock-policy rule.
 
-For full-stock-context nearby single-stock-futures day trade, the product-
-specific default is
+For the full-stock-context nearby stock-futures minute reproduction, use
 `configs/markets/tw_stock_futures_day_trade_0845_minute.yaml`.
 It inherits the common 1000-epoch/BF16/walk-forward standard and all 98
 prior-completed stock features. The 08:45 daily decision excludes the 09:00
@@ -85,7 +69,7 @@ missing minute history must fail closed, never substitute a daily OPEN/CLOSE lab
 v1/v2, 09:00 sidecar v3, and 09:00 daily proxy v4/v5 remain incompatible
 reproducibility controls. See `docs/tw_stock_futures_day_trade_minute.md`.
 
-The user's 2026-09-07 historical-data request additionally authorizes
+The historical 2026-09-07 experiment used
 `configs/markets/tw_stock_futures_day_trade_0845_historical.yaml`: contract v2
 uses official same-physical-contract daily OPEN/CLOSE for unavailable early
 minutes strictly before `tw_stock_futures_day_trade_daily_proxy_before`
@@ -139,8 +123,3 @@ inference pass. The required plot set is:
 For isolated-fold training, the orchestration parent must reload all completed
 fold results and refresh these plots after each child succeeds; a one-fold child
 must not overwrite the cumulative report with only its local fold.
-
-The default active model is `financial_transformer`. Use another model only
-when the user or a strategy config explicitly overrides `training.model_name`.
-`transformer_base_portfolio` remains available as an explicit scalable-model
-alternative, but it is not the default baseline.

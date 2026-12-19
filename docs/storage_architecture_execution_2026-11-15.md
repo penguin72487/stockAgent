@@ -149,3 +149,7 @@ browser-acceptance、large-service-consumer-audit 分別保存盤點、量測、
 累計 21.41 GiB 回收均可見。瀏覽器沒有 JavaScript 錯誤，三個角色只呈現一次，
 較長的版本／增量規則預設收合。這些證據證明本輪部署和觀測接續，不是整體資料
 已遷移或未知資料已驗收。每小時空索引維護及分鐘查找／回收 timer 都維持啟用。
+
+## 續篇：Binance / OKX 單主版與增量分區
+
+[2026-12-16 遷移手冊：實測、根集合證明、驗收及後續優化](storage_crypto_partition_delta_2026-12-16.md)

@@ -4,13 +4,13 @@ Use for environment, Windows supervision, test selection, or GPU job setup. Comm
 
 ## Agent workflow
 
-For multi-step implementation/operations, start with `stockagent-agent status`
-and a task record. Update its next action and evidence at milestones; resume the
-same task after interruption. Use `status --architecture` only when the task needs
-the full configuration inventory. Read a task-relevant summary of status rather
-than loading every task's Git baseline and run history into context; the filtered
-example in the workflow document preserves access to the full records.
-Small text edits do not require this setup.
+For multi-step operations keep one resumable task with owner, objective, next
+action and evidence at meaningful milestones. Use the narrowest observation
+that resolves the question. A known task can use `stockagent-agent task
+progress ID` or the original receipt. Use `status` to discover broader
+system state and `status --architecture` for configuration inventory.
+A snapshot needs a timestamp, stale or foreign-host state needs direct
+verification. A read-only answer or small text change needs no new worker.
 
 The launcher sources the canonical runtime. Long foreground commands may use
 its tmux/systemd supervision; GPU jobs, training acceptance, source receipts and

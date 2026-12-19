@@ -1,5 +1,23 @@
 # Data storage and synchronization contracts
 
+## Scope and evidence
+
+This file is a reference by owner and data version. Select the affected
+paragraphs by exact owner, mount and operation. Dated measurements and retired
+layouts only describe those generations. A status query never needs a GC,
+transfer or migration. For conflicting observations, verify the current
+enrollment and actual mount and retain the stricter protection until resolved.
+
+| Requested outcome | Evidence to check |
+|---|---|
+| Current placement, growth or recovery | Capacity rules below and [physical ownership](#physical-layer-ownership) |
+| Archive or restore | [Backup boundary](#selected-ducklake--temporal--nas-archive-boundary), [readback](#acceptance-and-reporting) |
+| Train, return or release | [Training ownership](#training-node-placement-and-completed-result-retention), [leases](#cold-receive-materialization-and-leases) |
+| Resolve writers | [Publication](#multi-writer-publication-and-conflict-resolution) |
+| Reclaim or retire | [Destructive operations](#destructive-migration-and-retirement) and the specific source owner's recovery proof |
+
+## Current local placement
+
 Penguin's 2026-11-18 local placement policy selects one permanent cold copy
 on D. Use C for active services and E for daily increments, pack preparation
 and leased decoded reads. The existing placement owner drains all registered

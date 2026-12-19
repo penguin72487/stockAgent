@@ -44,7 +44,9 @@
 configs、Git refs 與 systemd 產生 AI 可讀清單的唯讀命令。
 
 Agent 的狀態查詢、任務紀錄與長命令操作使用
-[Agent 工作流程](docs/agent_workflow.md)：安裝後先執行 `stockagent-agent status`。
+[Agent 工作流程](docs/agent_workflow.md)。已知任務 ID 時，可查原始收據或使用
+支援單一任務查詢的啟動器執行 `stockagent-agent task progress "$task_id"`。
+需要全機概況時再用 `stockagent-agent status`。
 
 其他 agent 操作四節點儲存架構可使用
 [`stockagent-storage-operations` skill](.agents/skills/stockagent-storage-operations/SKILL.md)。
@@ -1195,7 +1197,8 @@ sudo ./scripts/install_artifact_dedup_service.sh
 ## 自動增量冷儲存與安全回收
 
 penguin 的 D 是唯一冷資料權威；Vast 不發布 cold head，也不常駐整份冷 payload。
-新完成的 `markets`／`ablations` 由既有 ingress 每 5 分鐘巡檢，通過 lifecycle、
+新完成的 `markets`／`ablations` 由 `stockagent-remote-cold-artifact-ingress.timer`
+排程，前次服務結束 5 分鐘後再檢查。通過 lifecycle、
 穩定與容量門檻後增量回傳；完整 D 解碼核 SHA、前後同步檢查與新鮮 ACK 都通過，
 才允許回收遠端熱原值。使用中的資料、唯一來源、未完成工作與失敗證據保留。
 這不是「所有 artifacts 按年齡刪除」，也不是又複製一份完整 snapshot。
@@ -1219,13 +1222,13 @@ stockagent-data gc --dry-run
 不代表所有在途資料已冷恢復；詳細責任、限制、安裝／停用、恢復指令見
 [自動冷儲存與安全回收](docs/automatic_cold_storage.md)。
 
-本次 Vast 全量 `markets`／`ablations` 及不使用 cache 的一次性壓縮保存，
-執行、精確 prefix 續傳與新路徑恢復見
+2026-10-04 的 Vast 全量回傳是一次性保存，`stockagent-vast-bulk-return.timer`
+[已於 2026-11-09 移除](docs/vast_verification_decommission_2026-11-09.md)。
+查舊批次進度可用 `run_fintech_python scripts/status_vast_bulk_return.py`。
+收到壓縮檔仍須另外核對 D 冷驗證與來源回收。舊批次的精確 prefix 續傳與新路徑恢復見
 [全量壓縮回傳與安全回收](docs/vast_bulk_compressed_return_2026-10-04.md)。
 四節點角色、硬體完整流程實測、D pack 還原與五分鐘回收排程見
 [2026-10-05 儲存架構優化](docs/four_node_storage_optimization_2026-10-05.md)。
-進度可用 `run_fintech_python scripts/status_vast_bulk_return.py`；收到壓縮檔不等於
-完成 D 冷驗證或來源回收。日常增量發布與七日 GC 不變。
 
 ## 磁碟壓力與可重建快取
 

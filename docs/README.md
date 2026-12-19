@@ -43,7 +43,7 @@ Syncthing 驗收、下載、訓練與服務操作的日常指令；本頁負責�
 - [`four_node_storage_architecture_2026-10-04.md`](four_node_storage_architecture_2026-10-04.md)：
   penguin／Vast／lab203／NAS 的檔案系統實測、資料權責、完成產物自動回傳與精確 cold 重建 ACK 後的受控回收。
 - [`four_node_storage_optimization_2026-10-05.md`](four_node_storage_optimization_2026-10-05.md)：
-  四節點清冊、CPU quota／雙 socket 實測、D 原生完整還原、縮短共用鎖、訓練機角色及舊 cache 自動重試；保留未完成遷移的界線。
+  四節點清冊、CPU quota／雙 socket 實測、D 原生完整還原、縮短共用鎖與訓練機角色。舊 cache 回傳重試流程已退役。
 - [`lab203_complete_backup_rollout_2026-10-04.md`](lab203_complete_backup_rollout_2026-10-04.md)：全量冷庫盤點、明確放棄已缺歷史、硬體實測與 NAS ACK 後有界傳輸回收。
 - [`lab203_automatic_backup_2026-10-04.md`](lab203_automatic_backup_2026-10-04.md)：持續自動同步／NAS 檔案驗收；固定程式一次安裝後，自動派送 packed 與新 PostgreSQL 邏輯狀態的還原任務、重試及回傳。
 - [`lab203_parallel_backup_2026-10-04.md`](lab203_parallel_backup_2026-10-04.md)：四批並行來源與接收管線、來源完整流程實測、失敗獨立重排，以及 lab203 固定 v10 修正升級與實際 NAS 並行度量測。
@@ -71,7 +71,9 @@ Syncthing 驗收、下載、訓練與服務操作的日常指令；本頁負責�
 - [`vast_bulk_compressed_return_2026-10-04.md`](vast_bulk_compressed_return_2026-10-04.md)：
   一次性整根 tar/zstd 回 D、Windows 原生 binary I/O、cache 精確去重、續傳和逐根冷驗證回收。
 - [`vast_sync_cleanup_acceleration_2026-10-04.md`](vast_sync_cleanup_acceleration_2026-10-04.md)：
-  共用鎖交接、精確批次掃描、Vast 索引傳輸實測與四個真實來源回收證據；歷史回傳和 NAS 補齊持續運作。
+  共用鎖交接、精確批次掃描、Vast 索引傳輸實測與當時的回傳、NAS 補齊及四個來源回收紀錄。
+- [Vast 驗證與歷史回傳退役紀錄](vast_verification_decommission_2026-11-09.md)：
+  舊批次的來源與收據保留，完成狀態須逐批查證。訓練成果回傳見[自動冷保存](automatic_cold_storage.md)。
 - [`packed_dataset_storage.md`](packed_dataset_storage.md)：現行 packed 冷庫、增量 pack/blob、
   多寫者 head、materialize、lease 與非持久 Vast 的 index-only edge cache；
   penguin 以現行儲存契約的 D 槽單份主冷庫為準，舊 C retention 不再啟用。

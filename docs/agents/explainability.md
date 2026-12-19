@@ -9,6 +9,11 @@ Use when changing attribution, feature screening, cross-asset analysis or walk-f
 
 ## Explainability Contract
 
+The following coverage, method and selection defaults govern the named
+explanation reports. They do not prescribe which features a new strategy
+must learn. Attribution that uses final test outcomes cannot feed model
+selection. Keep sample-limited findings scoped to their observed support.
+
 The user wants detailed model explainability to detect strange rules and judge strategy trustworthiness.
 
 Expected explainability workflow:
