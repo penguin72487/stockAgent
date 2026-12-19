@@ -262,6 +262,8 @@ def retire(plan: dict, result: dict, *, cold: Path, destination: Path, journal: 
            catalog: Path, observation: Path, extra_locks: tuple[Path, ...],
            authority_guard, apply: bool) -> dict:
     rows = closed_E_handoff(plan, result, destination)
+    from stockagent.data_sync import private_recovery as recovery_guard
+    recovery_guard.fence(cold, (row['relative'] for row in rows))
     authority_guard()
     with ExitStack() as stack:
         stack.enter_context(_try_publication_lock(cold/'.local-state/locks/publish-retention-global.lock'))

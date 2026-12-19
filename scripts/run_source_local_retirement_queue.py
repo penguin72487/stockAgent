@@ -18,7 +18,7 @@ from scripts.run_source_local_repack_queue import (
     positive_pin_hint_applies, prepared_installer_busy,
     retirement_cooldown_active, run_one_retirement,
 )
-from scripts import retire_staged_cold_objects
+from scripts import retire_staged_cold_objects, source_local_positive_hints as positive_hints
 from stockagent.data_sync import (packed_retention, packed_snapshots, repack_retirement, retirement_turn,
                                   staged_head_capacity_relief, stream_repack,
                                   superseded_repack_history, workspace_volume)
@@ -71,8 +71,31 @@ def _foreign_head_recovery_pending(root):
     return False
 
 
-def _ready_native_D_turn(cold, stamp, version_root):
-    """Yield between retirements to an original, capacity-admitted writer."""
+def _finished_census(operation, dataset, report):
+    """Require the same attempt's complete checkpoint before sharing a long turn."""
+    from stockagent.data_sync.packed_object_placement import regular_document
+
+    phases = regular_document(operation/'publication'/(dataset+'.phases.json'), limit=128*1024)
+    if (report.get('dataset') != dataset or report.get('acceptance') is not False
+            or not isinstance(report.get('attempt_id'), str)
+            or re.fullmatch('[a-f0-9]{32}', report['attempt_id']) is None
+            or phases.get('contract') != 'stockagent.catalog_publication_phases.v1'
+            or phases.get('dataset') != dataset or phases.get('attempt_id') != report['attempt_id']
+            or phases.get('phase') != 'waiting_D_publication_turn'):
+        return False
+    for name in ('saving_cached_source_census', 'reading_cached_source_census',
+                 'sealing_source_census_checkpoint', 'reading_source_census_checkpoint'):
+        record = phases['phases'].get(name, {})
+        done, size = record.get('completed_bytes'), record.get('total_bytes')
+        if (type(done) is type(size) is int and 0 < done == size
+                and datetime.fromisoformat(record['last_observed_at_utc']) <=
+                    datetime.fromisoformat(phases['observed_at_utc']) <= datetime.fromisoformat(report['observed_at_utc'])):
+            return True
+    return False
+
+
+def _ready_native_D_turn(cold, stamp, version_root, *, after_census=False):
+    """Yield to an original, capacity-admitted writer."""
     from scripts.run_private_subset_reuse_queue import _current_operation
     from stockagent.data_sync import dataset_migration as migration
     from stockagent.data_sync.archive_schedule import PRIVATE_CENSUS_ROOTS, SOURCE_PUBLICATION_RUNWAY, source_write_budget
@@ -90,6 +113,8 @@ def _ready_native_D_turn(cold, stamp, version_root):
         retry = row.get('retry_at_unix')
         measured = row.get('pending_D_object_bytes')
         live_wait = row.get('state') == 'processing'
+        if after_census and (not live_wait or row.get('domain') != 'host_private'):
+            return False
         if live_wait:
             report = regular_document(operation/'publication'/(dataset+'.json'), limit=128*1024)
             at = datetime.fromisoformat(report['observed_at_utc'])
@@ -100,7 +125,11 @@ def _ready_native_D_turn(cold, stamp, version_root):
                     or report.get('stage') != 'waiting_D_publication_turn'
                     or not all(owner.get(k) == v for k, v in migration.migration_process_identity(owner['pid']).items())):
                 return False
+            if after_census and not _finished_census(operation, dataset, report):
+                return False
             measured = report.get('batch_D_encoded_bytes', measured)
+            if after_census and measured is not None and not (type(measured) is int and 0 < measured < 2**62):
+                return False
         elif (dataset != 'local-bybit' or active not in (None, dataset) or row.get('freshness_refresh')
               or any(value.get('state') in {'processing', 'recovery', 'preparing_local_controls', 'preparing_local_sqlite'}
                      for name, value in datasets.items() if name != dataset)
@@ -429,9 +458,39 @@ def _retirement_work_pending(root, *, now=time.time, fixed_only=False, domain=No
         return False
 
 
+class _HistoryTurn:
+    """Lend the scheduling slot once, without cancelling the comparison."""
+    def __init__(self, cold, versions):
+        self.cold = Path(cold)
+        self.versions = Path(versions)
+        self.released = False
+        self.offer = None
+        self.report = None
+
+    def heartbeat(self):
+        if self.released or self.offer is None:
+            return
+        with ExitStack() as held:
+            try:
+                if not _ready_native_D_turn(self.cold, time.time(), self.versions, after_census=True):
+                    return
+                private = self.cold/'.local-state/private-history/.local-state/locks'
+                if private.resolve(strict=True) != private:
+                    return
+                # This existing exclusive inode is required by the private child
+                # for the initial census and every removal. Skip a busy boundary.
+                held.enter_context(retire_staged_cold_objects._existing_lock(
+                    private/'publish-retention-global.lock'))
+            except (OSError, ValueError, OverflowError, SnapshotError):
+                return
+            self.released = True
+            self.offer()
+        self.report('released')
+
+
 def run_pressure_turn(root, cold, workspace, *, run=run_batch, busy=None, other_busy=None, guard=lambda: None,
                       monotonic=time.monotonic, sleep=time.sleep, free_bytes=None, wait_seconds=600,
-                      observe=lambda _state: None):
+                      observe=lambda _state: None, history_turn=None):
     """Give ready retirement a bounded turn after current D owners finish.
 
     This only coordinates scheduling. Every child still independently obtains
@@ -478,7 +537,8 @@ def run_pressure_turn(root, cold, workspace, *, run=run_batch, busy=None, other_
         except (OSError, ValueError, TypeError, SnapshotError):
             pass  # Observability cannot authorize or stop the canonical owner.
     try:
-        with retirement_turn.reservation(root):
+        with ExitStack() as reservation:
+            reservation.enter_context(retirement_turn.reservation(root))
             start = monotonic()
             next_scope_check = start + 5
             priority_checks = 0
@@ -526,10 +586,27 @@ def run_pressure_turn(root, cold, workspace, *, run=run_batch, busy=None, other_
                             if probe() or higher_priority(force=True):
                                 return 0
                             report('retiring')
-                            return run(root, publication_busy=probe)
+                            if history_turn is None:
+                                return run(root, publication_busy=probe)
+
+                            # Only drop the two fairness locks. The child
+                            # keeps its queue owner, deadline, comparisons,
+                            # publication checks and original final locks.
+                            def offer():
+                                owner.close()
+                                reservation.close()
+
+                            history_turn.offer = offer
+                            history_turn.report = report
+                            try:
+                                return run(root, publication_busy=probe)
+                            finally:
+                                history_turn.offer = None
+                                history_turn.report = None
                         break
             finally:
-                report('released')
+                if history_turn is None or not history_turn.released:
+                    report('released')
     except packed_snapshots.PackedPublicationBusy:
         return 0
     # End the reservation before letting the independent queue run. Its own
@@ -584,6 +661,9 @@ def prefetch_positive_pins(root, workspace, *,
                 or root.is_symlink() or root.resolve(strict=True) != root
                 or path.is_symlink() or not path.is_file() or path.stat().st_size > 4*1024*1024):
             return None
+        index = os.environ.get(positive_hints.ENV)
+        status_id = positive_hints.generation(path) if index else None
+        prepared_ids = {}
         status = json.loads(path.read_bytes())
         entries = status.get('entries') if isinstance(status, dict) else None
         if (not isinstance(status, dict)
@@ -624,15 +704,35 @@ def prefetch_positive_pins(root, workspace, *,
                         or prepared_bytes+size > MAX_PIN_PREFETCH_PREPARED_BYTES):
                     continue
                 prepared_bytes += size
+                if index:
+                    if type(row.get('private', False)) is not bool or positive_hints._pending(stage):
+                        continue
+                    stamp = positive_hints.generation(prepared_path)
                 prepared = stream_repack._prepared_metadata(stage, name, digest)
                 if not isinstance(prepared.get('old_snapshot_id'), str):
                     continue
                 snapshot_id = packed_snapshots.validate_slug(prepared.get('old_snapshot_id'), 'old snapshot')
-                candidates[(name, digest, row.get('private') is True)] = snapshot_id
+                key = (name, digest, row.get('private') is True)
+                if index:
+                    if (name != row['dataset'] or digest != row['old_manifest_sha256']
+                            or snapshot_id != prepared['old_snapshot_id']
+                            or stamp != positive_hints.generation(prepared_path)):
+                        continue
+                    prepared_ids[key] = stamp
+                candidates[key] = snapshot_id
             except (OSError, ValueError, KeyError, TypeError, SnapshotError):
                 continue
         if len(candidates) < 2:
             return None  # One child cannot amortize a separate pin census.
+        if index:
+            hints = positive_hints.observe(
+                candidates, prepared_ids, index=index, workspace=workspace,
+                materialized=Path(materialized), retention=Path(retention_state), now=now,
+                max_age=PIN_HINT_MAX_AGE_SECONDS)
+            if positive_hints.generation(path) != status_id:
+                return None
+            if hints:
+                return hints
         protected, _, _ = packed_retention._local_protected_snapshot_ids(
             Path(materialized), set(candidates.values()),
             research_pin_root=Path(retention_state)/'research-pins',
@@ -664,6 +764,15 @@ def _batch_pin_reader(root, workspace):
             else:
                 hints = prefetch_positive_pins(root, workspace, private_only=True)
                 coverage = {'private'}
+        if hints and '_recheck_positive_controls' in hints:
+            # Check both retirement journals and the exact prepared and pin
+            # generations on reuse. Never give an old observation a new time.
+            narrowed = hints['_recheck_positive_controls']()
+            if narrowed and 'public' in busy:
+                narrowed['keys'] = frozenset()
+            if narrowed and 'private' in busy:
+                narrowed['private_keys'] = frozenset()
+            return narrowed
         return hints
 
     return read
@@ -951,6 +1060,7 @@ def main():
                 ordinary_deferred = E_available + reclaim.D_return_budget(D_available) < request['available_bytes']
     # Nothing is persisted or carried into another timer invocation.
     batch_heads = {}
+    history_turn = _HistoryTurn(cold, Path('/var/lib/stockagent/lakehouse-control/dataset-versions'))
 
     def run_selected(_root):
         nonlocal ordinary_attempted
@@ -966,7 +1076,7 @@ def main():
                 return True
         return run_one_retirement(_root, on_selected=prepare_selected_history, positive_pin_hints=pin_hints,
                                   observe_publication_scopes=publication_scopes, batch_heads=batch_heads,
-                                  refresh_positive_pins=read_pins)
+                                  refresh_positive_pins=read_pins, private_history_heartbeat=history_turn.heartbeat)
     from scripts.run_bounded_storage_maintenance import TradingPriorityGuard
     from stockagent.data_sync.dataset_migration import migration_process_identity
     guard = TradingPriorityGuard()
@@ -988,8 +1098,9 @@ def main():
             'completion_proved': False}, durable=False)
         last_observation.update(state=state, at=now)
     print({'retirement_attempts': run_pressure_turn(root, Path(config['cold_root']),
-          Path(config['mount_point']), guard=guard.check, observe=observe_turn,
+          Path(config['mount_point']), guard=guard.check, observe=observe_turn, history_turn=history_turn,
           run=lambda path, publication_busy: run_batch(path, run=run_selected,
+                                                       priority_pending=lambda p: history_turn.released or _priority_handoff_pending(p),
                                                        publication_busy=publication_busy))}, flush=True)
 
 

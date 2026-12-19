@@ -4884,6 +4884,27 @@ def _merge_defaults(raw: dict[str, Any]) -> dict[str, Any]:
     adaptive = phase_model_config.get("adaptive_market_manifest_path")
     adaptive_digest = phase_model_config.get("adaptive_market_manifest_sha256")
     rate = phase_model_config.get("decision_rate_mode", "off")
+    control = isinstance(rate, str) and rate.startswith("state_")
+    if control and rate != "state_control" and trading["execution_mode"] != "tw_stock_context_futures_portfolio":
+        raise ValueError("prior risk budgets require the physical futures calendar")
+    if control and trading["execution_mode"] == "tw_stock_context_futures_portfolio" and (
+            score_mode != "off" or budget_mode != "full" or underlying_score != "off"
+            or not phase_model_config["futures_causal_account_policy"]
+            or not phase_model_config["futures_account_state_feedback"]
+            or phase_model_config["futures_residual_signal_context"]
+            or phase_model_config["futures_feature_rms_normalization"]
+            or phase_model_config["futures_beta_notional_cap"] is not None or net_cap is not None):
+        raise ValueError("state control requires prior margin observations and physical account feedback")
+    if isinstance(rate, str) and (rate.startswith("jepa_") or control) and (
+            training["multi_gpu_strategy"] != "distributed_data_parallel"
+            or training["ddp_trajectory_gradient_sync"] != "trajectory"
+            or training["loss_type"] != "log_utility"
+            or (trading["execution_mode"] == "tw_day_trade" and not (
+                training["day_trade_training_annual_episodes"] and training["day_trade_annual_episode_sharding"]
+                and training["day_trade_optimizer_step_per_trajectory"]))
+            or (trading["execution_mode"] == "tw_stock_context_futures_portfolio"
+                and not training["futures_portfolio_optimizer_step_per_trajectory"])):
+        raise ValueError("market JEPA and state control require the owned DDP log-utility trajectory")
     if rate != "off":
         from stockagent.models.decision_rate import PROFILES, SPAN
         if isinstance(rate, str) and rate in SPAN and (

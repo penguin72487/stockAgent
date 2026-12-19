@@ -511,6 +511,21 @@ def publication_boundary(locks, deadline, *, on_wait=None, admitted=None):
     """
     locks = tuple(locks)
     first = locks[0] if locks else None
+    # The activity gate is always the outermost acquisition. Keep this
+    # admission slot on late contention so new work cannot overtake a
+    # waiting cutover. Never park catalog, scheduler or publication locks
+    # while waiting on a different owner. A rejected admission must release
+    # the activity gate, allowing running workflows to reach a checkpoint.
+    if first is not None and first.name == 'activity-lease.lock' and len(locks) > 1:
+        if len(set(locks)) != len(locks):
+            raise ValueError('duplicate storage owner')
+        while True:
+            with publication_boundary([first], deadline, on_wait=on_wait) as entry:
+                with publication_boundary(locks[1:], deadline, on_wait=on_wait) as owners:
+                    if admitted is None or admitted():
+                        yield {**entry, **owners}
+                        return
+            time.sleep(min(2, max(0, deadline-time.monotonic())))
     first_handle = None
     with ExitStack() as waited:
         while True:

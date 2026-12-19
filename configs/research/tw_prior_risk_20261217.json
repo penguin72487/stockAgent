@@ -1,0 +1,62 @@
+{
+  "id": "tw_prior_risk_20261217_v2",
+  "abi": "state_rms_reachable_v2",
+  "instance": 64811964,
+  "priority": "tail_after_control_203_and_existing_gpu_work",
+  "order": [
+    "0845/state_risk",
+    "0900/state_risk",
+    "0845/state_trend",
+    "0900/state_trend",
+    "0845/state_reversal",
+    "0900/state_reversal"
+  ],
+  "generations": [
+    204,
+    205,
+    206,
+    207,
+    208,
+    209
+  ],
+  "previous_completed": "tw_state_control_20261216_v1",
+  "predecessor_digest": "9b7e7d06b09a0d710c16ee60798e169627a0e60bf3c48e89c24e15fede99d0f3",
+  "baselines": {
+    "0845": "0845/state_control",
+    "0900": "0900/state_control"
+  },
+  "fold": {
+    "0845": 14,
+    "0900": 14
+  },
+  "only_last": true,
+  "patience": 100,
+  "epochs": 1000,
+  "capital": 10000000,
+  "seed": 42,
+  "width": 64,
+  "pretrained": false,
+  "training": "2011-2024, independent random initialization",
+  "validation": "2025 previously used, exploratory",
+  "test": "2026 descriptive only, never for selection",
+  "objective": "log_utility",
+  "risk": {
+    "gross_rms_budget": 0.02,
+    "floor": 0.005,
+    "unobserved": 0.1,
+    "tilt": 0.5,
+    "signal": "mean tanh(prior log change / prior rms) on eligible observed contracts, prior settlement only",
+    "signs": {
+      "state_risk": 0,
+      "state_trend": 1,
+      "state_reversal": -1
+    }
+  },
+  "decision_rule": "Match both clocks. Compare unchanged control against state_risk, then directional variants against state_risk. A variant must reduce absolute drawdown and improve Sharpe on each clock with no loss of mean log utility on either. Otherwise no promotion. Check Sortino and turnover separately. No refit or final-test ranking.",
+  "budget": {
+    "jobs": 6,
+    "max_epochs_total": 6000,
+    "world_size": 2,
+    "stop": "100 consecutive epochs without qualifying validation improvement, or epoch 1000 per arm. No extra search. Abort on integrity error."
+  }
+}

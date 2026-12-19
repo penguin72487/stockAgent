@@ -19,6 +19,13 @@ if [[ "${1:-}" == "work" ]]; then
   shift
   exec /bin/bash "$agent_repo/scripts/stockagent-control.sh" "$@"
 fi
+# Read-only task progress has no dispatcher. Preserve the queued runner's code identity.
+if [[ "${1:-}" == task && "${2:-}" == progress ]]; then
+  source "$agent_repo/scripts/runtime_env.sh" --stockagent-defer-brief-activation "$agent_repo/scripts/runtime_env.sh"
+  shift 2
+  run_fintech_python "$agent_repo/scripts/agent_task_progress.py" "$@"
+  exit 0
+fi
 if [[ "${1:-}" == status && "${2:-}" == --brief ]]; then
   # Never use this path for execution, full status, or index maintenance.
   source "$agent_repo/scripts/runtime_env.sh" --stockagent-defer-brief-activation "$agent_repo/scripts/runtime_env.sh"

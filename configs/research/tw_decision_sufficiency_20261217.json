@@ -1,0 +1,93 @@
+{
+  "version": 1,
+  "goal": "minimize decision representation under equal net-log training budgets",
+  "tapes": [
+    "0845",
+    "0900"
+  ],
+  "training_years": [
+    2019,
+    2020
+  ],
+  "validation_years": [
+    2021,
+    2022,
+    2023
+  ],
+  "locked_confirmation": [
+    2024,
+    2025
+  ],
+  "excluded_from_research": [
+    2026
+  ],
+  "capital_twd": 10000000,
+  "reset": "calendar year flat at open, mark open positions as in canonical v7 research contract",
+  "arms": [
+    "constant",
+    "bit",
+    "magnitude",
+    "relative_bit",
+    "relative",
+    "relative_hold",
+    "interaction"
+  ],
+  "rounds": [
+    [
+      "constant",
+      "bit",
+      "magnitude"
+    ],
+    [
+      "relative_bit",
+      "relative",
+      "relative_hold"
+    ],
+    [
+      "interaction"
+    ]
+  ],
+  "parameters": [
+    [
+      1,
+      0.12
+    ],
+    [
+      -1,
+      0.12
+    ],
+    [
+      1,
+      0.24
+    ],
+    [
+      -1,
+      0.24
+    ]
+  ],
+  "selection": "mean day log bp over clocks and dates; max within training per arm, then near-best inner validation within 1 bp/day by smallest state; include cash with zero utility as first choice; single shared parameter for clocks",
+  "tie_order": [
+    "cash",
+    "constant",
+    "bit",
+    "relative_bit",
+    "magnitude",
+    "relative",
+    "relative_hold",
+    "interaction"
+  ],
+  "near_best_bp": 1,
+  "block_days": 20,
+  "replicates": 2000,
+  "seed": 617330,
+  "max_year_replays": 182,
+  "clock_year_runs_per_arm": 26,
+  "train_seconds_per_arm": 900,
+  "max_cpu_workers": 4,
+  "max_total_worker_seconds": 6300,
+  "stopping": "three locked rounds or replay/compute cap, no confirmation feedback or retries for low metrics",
+  "ablation": "direction; magnitude; prior market residual; actual holdings plus cost band; interaction with prior OI",
+  "risk": "online high/low realized prior settlement dispersion threshold from 2019-2020 only",
+  "reference": "flat and long fixed risk with same execution rules",
+  "summary": "dates paired across clocks; confirmation evaluated once after lock including all fixed ablations; no 2026 returns"
+}
