@@ -108,7 +108,8 @@ def test_financial_actor_sparse_training_and_window_equivalence(tmp_path):
 
 
 @pytest.mark.filterwarnings("ignore:Sparse CSR tensor support")
-@pytest.mark.parametrize("mode", ["direct", "adaptive4", "small", "span_open", "span_variable"])
+@pytest.mark.parametrize("mode", ["direct", "adaptive4", "small", "span_open", "span_variable",
+                                  "jepa_relative", "jepa_level", "jepa_utility"])
 def test_dated_contract_scores_depend_on_coded_stock_inputs(tmp_path,mode):
     from stockagent.data.tw_stock_context_futures_portfolio import TW_STOCK_CONTEXT_FUTURES_MODEL_FEATURE_COLUMNS
     from stockagent.models.financial_transformer_futures import FinancialTransformerFuturesModel
@@ -140,6 +141,9 @@ def test_dated_contract_scores_depend_on_coded_stock_inputs(tmp_path,mode):
     assert actions[...,0][~mask].count_nonzero()==0
     (actions[...,0]*torch.randn_like(actions[...,0])).sum().backward()
     for name, p in model.named_parameters():
+        if "decision_rate.world.teacher." in name:
+            assert not p.requires_grad and p.grad is None
+            continue
         if "decision_rate." in name or name.endswith((".mix", ".basis")):
             assert p.grad is not None and torch.isfinite(p.grad).all() and p.grad.norm()>0, name
 

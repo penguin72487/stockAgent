@@ -193,6 +193,46 @@ def test_unindexed_capture_pieces_include_old_capture_and_missing_manifest_dates
     assert again == rows and second.hits >= 3 and second.footer_reads == 0
 
 
+def test_spent_budget_keeps_pending_only_for_same_capture_and_directory(tmp_path, monkeypatch):
+    import stockagent.live.data_monitor_inventory as footer
+
+    hour = tmp_path / "ticks/trade_date=2026-07-23/hour=09"
+    hour.mkdir(parents=True)
+    (hour / "capture=old-worker=0-part=1-100.parquet").write_bytes(b"fixture")
+    scan, opened = ticks.os.scandir, []
+
+    def track(path):
+        if isinstance(path, Path) and path == hour:
+            opened.append(path)
+        return scan(path)
+
+    monkeypatch.setattr(ticks.os, "scandir", track)
+    monkeypatch.setattr(footer, "parquet_footer_count", lambda path: 1)
+
+    def audit(last, owners, expired=True):
+        cache = ticks._Sources(last, audit_seconds=1)
+        cache.audit_deadline = ticks.time.monotonic() + (-30 if expired else 30)
+        rows = ticks._unindexed_capture_parts(tmp_path, "captures", "ticks", "taiwan_equity", owners, cache)
+        assert not cache.errors
+        assert bool(cache.audit_pending) == expired
+        return {"version": ticks.VERSION, "sources": cache.current}, rows
+
+    first, original = audit({}, {})
+    assert len(opened) == 1
+    second, deferred = audit(first, {})
+    assert len(opened) == 1 and deferred == original
+    owners = {1: (None, {"worker_index": 1, "capture_id": "other"})}
+    third, _ = audit(second, owners)
+    assert len(opened) == 2
+    (hour / "capture=old-worker=0-part=2-100.parquet").write_bytes(b"new")
+    stamp = hour.stat().st_mtime_ns + 2_000_000_000
+    ticks.os.utime(hour, ns=(stamp, stamp))
+    fourth, _ = audit(third, owners)
+    assert len(opened) == 3
+    _, resumed = audit(fourth, owners, expired=False)
+    assert len(opened) == 4 and resumed[-1]["count"] == 2
+
+
 def test_cold_footer_audit_resumes_within_budget_and_compacts_finished_hours(tmp_path, monkeypatch):
     import stockagent.live.data_monitor_inventory as footer
 
@@ -363,3 +403,121 @@ def test_status_can_refresh_during_observer_enrollment_without_certifying_old_mi
     assert confirmed["fresh"] and confirmed["source_sequence"] == 19
     catalog["collection"]["source_errors"] = 1
     assert producer._bar_publication_evidence(catalog, frame)["state"] == "partial_source"
+
+
+def _capture_audit(root, previous, records, deadline=None):
+    cache = ticks._Sources(json.loads(json.dumps(previous)))
+    cache.audit_deadline = ticks.time.monotonic() + 30 if deadline is None else deadline
+    rows = ticks._unindexed_capture_parts(root, "sample", "ticks", "taiwan_equity", records, cache)
+    return rows, {"version": ticks.VERSION, "sources": cache.current}, cache
+
+
+def test_capture_index_late_receipts_only_reopen_matching_pair_and_directory(tmp_path):
+    def part(day, worker, rows):
+        folder = tmp_path / f"ticks/trade_date={day}/hour=09"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"capture=shared-worker={worker}-part=1-123.parquet"
+        pl.DataFrame({"v": list(range(rows))}).write_parquet(path)
+        return path
+    first = part("2026-06-10", 0, 3)
+    second = part("2026-06-11", 1, 7)
+    part("2026-06-12", 0, 13)
+    previous = {}
+    for capture, worker, count, reads in [
+        ("other", 0, 23, 3), ("other", 1, 23, 0), ("shared", 0, 7, 0),
+        ("shared", 1, 16, 2), (None, None, 23, 1),
+    ]:
+        records = {1: ("2026-06-21", {"capture_id": capture, "worker_index": worker})} if capture else {}
+        rows, previous, cache = _capture_audit(tmp_path, previous, records)
+        assert not cache.errors and cache.footer_reads == reads
+        assert rows == _capture_audit(tmp_path, {}, records)[0]
+        assert rows[0]["count"] == count
+    first.replace(first.with_name("renamed.parquet"))
+    pl.DataFrame({"v": [1, 2]}).write_parquet(first)
+    rows, previous, cache = _capture_audit(tmp_path, previous, {})
+    assert (cache.footer_reads, rows[0]["count"]) == (2, 25)
+    second.unlink()
+    rows, previous, cache = _capture_audit(tmp_path, previous, {})
+    assert (cache.footer_reads, rows[0]["count"]) == (0, 18)
+    assert all("members" not in item["value"] for item in previous["sources"].values())
+
+
+def test_capture_index_legacy_windows_are_half_open_worker_scoped_and_use_file_stamps(tmp_path):
+    for i, (worker, stamp) in enumerate([(0, 999999999), (0, 1000000000), (0, 1999999999),
+                                          (0, 2000000000), (1, 1000000000)]):
+        hour = tmp_path / f"book_events/trade_date=2026-03-11/hour={i:02d}"
+        hour.mkdir(parents=True)
+        pl.DataFrame({"v": [i]}).write_parquet(hour / f"worker={worker}-part=0-{stamp}.parquet")
+    state = {}
+    for worker, second, expected, reads in [
+        (0, 8, 5, 5), (0, 7, 5, 0), (0, 1, 3, 0),
+        (1, 1, 4, 2), (0, 2, 4, 1), (None, None, 5, 1),
+    ]:
+        clock = f"1970-01-01T00:00:0{second}+00:00"
+        owners = {1: (None, {"worker_index": worker, "started_at_utc": clock,
+                             "finished_at_utc": clock})} if worker is not None else {}
+        rows, state, cache = _capture_audit(tmp_path, state, owners)
+        assert rows == _capture_audit(tmp_path, {}, owners)[0]
+        assert (rows[0]["count"], cache.footer_reads, cache.errors) == (expected, reads, 0)
+
+
+def test_pending_capture_reclassifies_already_counted_members_before_resuming(tmp_path, monkeypatch):
+    from stockagent.live import data_monitor_inventory as footer
+
+    hour = tmp_path / "ticks/trade_date=2026-10-21/hour=10"
+    hour.mkdir(parents=True)
+    for i in range(4):
+        (hour / f"capture=s{i}-worker=0-part=1-123.parquet").touch()
+    clock, seen = [0], []
+
+    def count(path):
+        seen.append(path.name)
+        clock[0] += 1
+        return 2
+
+    monkeypatch.setattr(ticks.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(footer, "parquet_footer_count", count)
+    rows, state, _ = _capture_audit(tmp_path, {}, {}, deadline=2)
+    assert rows[0]["known_count"] == 4 and rows[0]["count"] is None
+    claimed = seen[0].split("-")[0].split("=")[1]
+    owners = {1: (None, {"capture_id": claimed, "worker_index": 0})}
+    rows, state, cache = _capture_audit(tmp_path, state, owners, deadline=2)
+    assert rows[0]["known_count"] == 2 and rows[0]["count"] is None and cache.footer_reads == 0
+    rows, state, cache = _capture_audit(tmp_path, state, owners)
+    assert rows[0]["count"] == 6 and cache.footer_reads == 2 and len(set(seen)) == len(seen)
+    rows, _, cache = _capture_audit(tmp_path, state, {})
+    assert rows[0]["count"] == 8 and cache.footer_reads == 4
+
+
+def test_capture_index_preserves_v2_and_rejects_corrupt_or_moving_evidence(tmp_path, monkeypatch):
+    from stockagent.live import data_monitor_inventory as footer
+
+    hour = tmp_path / "ticks/trade_date=2026-10-21/hour=10"
+    hour.mkdir(parents=True)
+    part = hour / "capture=demo-worker=0-part=1-123.parquet"
+    part.touch()
+    key = "unindexed-v2:sample:ticks:2026-10-21:hour=10:" + ticks._CaptureScope({}).key
+    old = {"version": ticks.VERSION, "sources": {key: {"signature": [[str(hour), ticks._signature(hour)]],
+           "value": {"files": 1, "invalid": 0, "count": 3, "pending": False}}}}
+    monkeypatch.setattr(footer, "parquet_footer_count", lambda path: 3)
+    rows, state, cache = _capture_audit(tmp_path, old, {}, deadline=0)
+    assert rows[0]["known_count"] == 3 and cache.footer_reads == 0
+    rows, state, cache = _capture_audit(tmp_path, state, {})
+    assert rows[0]["count"] == 3 and cache.footer_reads == 0
+    entry = next(v["value"] for k, v in state["sources"].items() if ":hour=10" in k)
+    entry["dependencies"] = [[], []]
+    owners = {1: (None, {"capture_id": "other", "worker_index": 1})}
+    rows, state, cache = _capture_audit(tmp_path, state, owners)
+    assert rows[0]["count"] == 3 and cache.footer_reads == 1
+
+    def change(path):
+        (hour / "changed.parquet").touch()
+        return 3
+
+    monkeypatch.setattr(footer, "parquet_footer_count", change)
+    rows, state, cache = _capture_audit(tmp_path, {}, {})
+    assert cache.errors == 1 and rows[0]["count"] is None
+    assert not any(":hour=10" in k for k in state["sources"])
+    monkeypatch.setattr(footer, "parquet_footer_count", lambda path: None)
+    rows, _, cache = _capture_audit(tmp_path, state, {})
+    assert rows[0]["count"] is None and rows[0]["invalid_files"] == 2

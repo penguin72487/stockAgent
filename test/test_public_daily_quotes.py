@@ -722,3 +722,86 @@ def test_inventory_retries_failed_venue_and_does_not_cache_premature_absence(tmp
     with source.read_view([dict(row, session_date=future)], live_inventory=True) as view:
         assert not view.session(future)
     assert future not in source._live_projection[0][1]
+
+
+@pytest.mark.parametrize("clock", [pa.date32(), pa.date64(), pa.string(), pa.large_string()])
+@pytest.mark.parametrize("stats", [True, False])
+def test_verified_quote_batch_filters_exact_sessions_without_reordering_receipts(tmp_path, monkeypatch, clock, stats):
+    import polars as pl
+    from stockagent.data.partitioned_parquet import ParquetSource
+
+    dates = [DAY, DAY, DAY, "2026-09-22", "2026-09-23", "2026-09-23", None, "2026-09-24"]
+    if pa.types.is_date(clock):
+        dates = [datetime.fromisoformat(day).date() if day else None for day in dates]
+    table = pa.table({
+        "date": pa.array(dates, type=clock),
+        "symbol": pa.array(["2330", "2330", None, "2330", "0050", "X", "0050", "0050"],
+                           type=pa.large_string()),
+        "price": ["-0", "0", "2", "3", None, "5", "6", "7"],
+        "unrequested": ["unused"] * 8,
+    }).replace_schema_metadata({b"source": b"fixture"})
+    path = tmp_path / "batch.parquet"
+    pq.write_table(table, path, row_group_size=2, write_statistics=stats)
+    calls, scan = [], pl.scan_parquet
+
+    def record(*args, **kw):
+        calls.append(kw.get("parallel"))
+        return scan(*args, **kw)
+
+    monkeypatch.setattr(pl, "scan_parquet", record)
+    with ParquetSource(path) as source:
+        query = dict(start=DAY, end="2026-09-23", columns=["price", "date", "symbol"],
+                     symbol_column="symbol", symbols={"2330", "0050"},
+                     exact_sessions={DAY, "2026-09-23", "2026-09-24"})
+        original = quote_module.read_verified_date_projection(source, **query)
+        projected = quote_module.read_verified_date_projection(source, **query, prefiltered_quote_batch=True)
+        assert projected.equals(original, check_metadata=True)
+        assert projected["price"].to_pylist() == ["-0", "0", None]
+    assert calls == ([] if pa.types.is_date(clock) else ["prefiltered"])
+
+
+def test_verified_quote_batch_does_not_change_other_consumers_or_numeric_columns(tmp_path, monkeypatch):
+    import polars as pl
+    from stockagent.data.partitioned_parquet import ParquetSource
+
+    path = tmp_path / "nonstandard.parquet"
+    pq.write_table(pa.table({"date": [DAY], "symbol": ["2330"], "price": [0.0]}), path)
+    monkeypatch.setattr(pl, "scan_parquet", lambda *a, **kw: pytest.fail("unrelated projection"))
+    with ParquetSource(path) as source:
+        query = dict(start=DAY, end=DAY, symbol_column="symbol", symbols={"2330", "0050"})
+        base = quote_module.read_verified_date_projection(source, columns=["date"], **query)
+        assert base["date"].to_pylist() == [DAY]
+        data = quote_module.read_verified_date_projection(
+            source, columns=["price"], prefiltered_quote_batch=True, **query)
+        assert data["price"].to_pylist() == [0.0]
+
+
+def test_quote_batch_conflicting_rows_across_working_members_and_flat_predecessor(tmp_path, monkeypatch):
+    import polars as pl
+    from stockagent.data import working_parquet
+
+    monkeypatch.setattr(working_parquet, "admit_source_growth", lambda *a, **kw: {"state": "admitted"})
+    src = source_at(tmp_path, [official_row(收盤價="900")])
+    path = tmp_path / "twse_daily_ohlcv.parquet"
+    current = [official_row(), official_row(證券代號="0050"), official_row(收盤價="2490"),
+               official_row(date="2026-09-22", 證券代號="0050", _downloaded_at_utc="2026-09-23T09:00:00Z")]
+    working_parquet.store_table(path, pa.Table.from_pylist(current), source_identity={"origin": "unit"},
+                                partition_rows=2)
+    calls, scan = [], pl.scan_parquet
+
+    def record(members, **kw):
+        calls.append(len(members))
+        return scan(members, **kw)
+
+    monkeypatch.setattr(pl, "scan_parquet", record)
+    rows = [{"symbol": "2330", "session_date": DAY}, {"symbol": "0050", "session_date": "2026-09-22"}]
+    with src.read_view(rows) as view:
+        assert "2330" not in view.session(DAY)
+        assert view.session(DAY)["0050"]["close"] == 2480.0
+        assert view.session("2026-09-22")["0050"]["close"] == 2480.0
+    assert calls == [2] and not src._sessions
+    with src.read_view(rows, live_inventory=True) as view:
+        assert "2330" not in view.session(DAY)
+        assert view.session("2026-09-22")["0050"]["close"] == 2480.0
+    # The separate live inventory cache still uses its original batch reader.
+    assert calls == [2]

@@ -7,11 +7,54 @@ import torch
 from stockagent.data.factorized_panel import FactorizedPanelFeatures, FactorizedPanelSlab, write_array_block
 from stockagent.data.decision_prefix import prefix_bank
 from stockagent.models.decision_rate import SPAN,install
+from stockagent.models.decision_control import DIRECTIONS
+from stockagent.models.financial_transformer_futures import FinancialTransformerFuturesModel
 from stockagent.models.financial_transformer import FinancialTransformerModel
 from stockagent.training.checkpoint_contract import _project_temporal_basis_model_config
 from stockagent.research.decision_description import frontier, workflow_receipt, describe_encoder
+from stockagent.models.market_jepa import diagnostics
+from stockagent.research.jepa_evaluation import score_split
 
 pytestmark=pytest.mark.filterwarnings("ignore:Sparse CSR tensor support")
+
+
+def test_frozen_split_prediction_has_no_block_seams_or_missing_tail(tmp_path):
+    features = source(tmp_path)
+    rows = np.arange(272, 313)
+    alive = np.ones((330, 9), dtype=bool)
+    alive[289:294,2] = False
+    model = actor("jepa_relative", 128, 7)
+    world = model.decision_rate.world
+    slab = FactorizedPanelSlab(features, np.arange(rows[0]-6, rows[-1]+1))
+    with world.recording() as packet:
+        z = model.forward_from_panel_slab(slab, torch.from_numpy(alive[rows]))
+    aux,stats = world.objective(packet[0], torch.ones(len(rows)), rows)
+    ((z*torch.arange(9)).sum()+aux).backward()
+    assert world.forecast[-1].weight.grad.norm()>0 and world.decode.weight.grad.norm()>0
+    assert all(p.grad is None for p in world.teacher.parameters())
+    with pytest.raises(ValueError,match="frozen"):
+        score_split(model,features,alive,rows)
+    model.eval()
+    expected = diagnostics(stats.tolist())
+    for block in (7,41):
+        metrics = score_split(model,features,alive,rows,block=block)
+        for key,value in expected.items():
+            assert metrics[key] == pytest.approx(value, rel=1.e-4, abs=1.e-6), key
+        assert [metrics[f"jepa_{h}d_pairs"] for h in (1,5,20)] == [40,36,21]
+        assert metrics["factor_effective_rank"] >= 1
+        # Before the first optimizer step online and EMA encoders agree.
+        for what in ("asset", "factor", "raw"):
+            key = f"jepa_5d_{what}"
+            assert metrics[key+"_online_skill"] == pytest.approx(metrics[key+"_skill"],abs=1.e-4)
+    with torch.no_grad():
+        for p in world.forecast.parameters():
+            p.zero_()
+        world.teacher.project[1].weight.mul_(-1)
+    hold = score_split(model,features,alive,rows)
+    assert hold["jepa_1d_raw_online_skill"] == pytest.approx(0.)
+    assert abs(hold["jepa_1d_raw_skill"]) > 1.e-5
+    with pytest.raises(ValueError,match="contiguous"):
+        score_split(model,features,alive,rows[::2])
 
 
 def source(root,change=None):
@@ -34,14 +77,26 @@ def source(root,change=None):
 
 def actor(mode,width=64,transport=7):
     torch.manual_seed(728)
-    m=FinancialTransformerModel(lookback=transport,num_features=25,num_symbols=9,d_model=width,
+    # Use the real account adapter for the futures-only allocation policies.
+    # The dense causal oracle and all instrument rows remain unchanged.
+    futures = mode in DIRECTIONS
+    model_type = FinancialTransformerFuturesModel if futures else FinancialTransformerModel
+    account = dict(
+        portfolio_mode="long_short", center_long_short_logits=False,
+        futures_denomination_hard_projection=False, futures_margin_budget_output=True,
+        futures_margin_amount_context=True, futures_notional_score_coordinates=True,
+        futures_account_state_feedback=True, futures_causal_account_policy=True,
+    ) if futures else {}
+    m=model_type(lookback=transport,num_features=25,num_symbols=9,d_model=width,
         attention_mode="market_token",temporal_layers=0,temporal_heads=4,cross_heads=4,
         num_market_tokens=2,market_layers=1,head_hidden_dim=16,use_symbol_pos=False,use_time_pos=False,
         dropout=0.,input_dropout=0.,candle_dropout=0.,candle_projection_fp32=True,
         factorized_compact_projection=True,factorized_sparse_projection=True,
         factorized_sparse_cache_bytes=1024**2,factorized_input_compile=False,
-        portfolio_output_mode="projection_l1",return_aux=False)
+        portfolio_output_mode="projection_l1",return_aux=False,**account)
     install(m,mode)
+    if futures:
+        assert m.decision_control.futures and m.decision_control.allocation==mode
     return m
 
 
@@ -179,6 +234,44 @@ def test_measured_description_handles_history_and_precision(tmp_path,mode):
         assert record["z"]["bits"]==40*9*64*32
     else:
         assert record["precision_counts"]["32"]==40
+
+
+def test_control_replays_only_dense_mix_with_identical_gradients(tmp_path, monkeypatch):
+    from stockagent.models import causal_envelope as ca
+    from stockagent.training.trainer import _PanelSlabForwardWrapper
+    from torch.utils.checkpoint import checkpoint
+
+    features = source(tmp_path)
+    model = actor("state_control",64,32)
+    wrapped = _PanelSlabForwardWrapper(model)
+    targets = np.arange(252,264)
+    slab = FactorizedPanelSlab(features,np.arange(targets[0]-31,targets[-1]+1))
+    mask = torch.ones(len(targets),9,dtype=torch.bool)
+    original = ca.project_factorized_sparse_rows
+    calls = []
+    def count(*args,**kw):
+        calls.append(tuple(args[1].rows))
+        return original(*args,**kw)
+    monkeypatch.setattr(ca,"project_factorized_sparse_rows",count)
+    def run():
+        calls.clear()
+        model.zero_grad(set_to_none=True)
+        y = wrapped(slab,mask)
+        y.square().sum().backward()
+        grads = {k:p.grad.clone() for k,p in model.named_parameters() if p.grad is not None}
+        return y.detach(),grads,list(calls)
+    actual,grads,new_calls = run()
+    model.factorized_encoder_checkpoint=False
+    def replay(m,inputs):
+        def inner(_):
+            return m.decision_rate.source_rows(m,inputs.source,inputs.rows[31:])
+        return checkpoint(inner,m.candle_encoder.candle_query,use_reentrant=False)
+    monkeypatch.setattr(model.decision_rate,"encode_slab",replay)
+    expected,oracle,old_calls = run()
+    assert new_calls and old_calls==new_calls*2 and grads.keys()==oracle.keys()
+    torch.testing.assert_close(actual,expected,atol=0,rtol=0)
+    for name in grads:
+        torch.testing.assert_close(grads[name],oracle[name],atol=0,rtol=0)
 
 
 def test_utility_time_and_cost_are_independent():

@@ -10,6 +10,56 @@ from stockagent.data_sync.desync_snapshots import SnapshotError
 from stockagent.data_sync.packed_backup import signature
 
 
+def test_attribution_reuses_mount_only_in_local_read_census(monkeypatch, tmp_path):
+    from contextlib import contextmanager
+    from stockagent.data_sync import cold_primary
+
+    canonical = attribution.Path('/srv/stockagent-workspace/migration/d-cold-object-staging-v1')
+    events = []
+
+    @contextmanager
+    def guard(root):
+        assert root == attribution.Path('/srv/stockagent-packed')
+        events.append('enter')
+        yield
+        events.append('exit')
+
+    value = ({}, [{'error_type': 'StagedRecoveryGenerationChanged'}])
+    def observe(root):
+        events.append(root)
+        return value
+
+    monkeypatch.setattr(cold_primary, 'pin_read_batch', guard)
+    monkeypatch.setattr(attribution, 'collect', observe)
+    monkeypatch.setattr(attribution.Path, 'is_dir', lambda path: path == canonical/'retired-originals-v1')
+    assert attribution._collect_for_attribution(tmp_path) is value
+    assert attribution._collect_for_attribution(canonical) is value
+    assert events == [tmp_path, 'enter', canonical, 'exit']
+    monkeypatch.setattr(attribution.Path, 'is_dir', lambda _: False)
+    assert attribution._collect_for_attribution(canonical) is value
+    assert events[-2:] == ['exit', canonical]
+
+
+def test_attribution_does_not_publish_if_mount_changes_on_exit(monkeypatch):
+    from contextlib import contextmanager
+    from stockagent.data_sync import cold_primary
+
+    @contextmanager
+    def unstable(_):
+        yield
+        raise SnapshotError('mount changed')
+
+    root = attribution.Path('/srv/stockagent-workspace/migration/d-cold-object-staging-v1')
+    monkeypatch.setattr(attribution.Path, 'is_dir', lambda path: path == root/'retired-originals-v1')
+    monkeypatch.setattr(attribution.Path, 'is_symlink', lambda path: False)
+    monkeypatch.setattr(cold_primary, 'pin_read_batch', unstable)
+    monkeypatch.setattr(attribution, 'collect', lambda _: ({}, []))
+    monkeypatch.setattr(attribution, 'atomic_write_json', lambda *a, **kw: pytest.fail('no projection'))
+    monkeypatch.setattr(attribution, '_refresh_recovery_candidates', lambda *a: pytest.fail('no handoff'))
+    with pytest.raises(SnapshotError, match='mount changed'):
+        attribution._run_owned(root)
+
+
 def test_local_lookup_setting_is_scoped_and_strict(tmp_path, monkeypatch):
     monkeypatch.setattr(attribution, 'ROOT', tmp_path)
     config = tmp_path/'configs/data_sync/staged_object_attribution.json'

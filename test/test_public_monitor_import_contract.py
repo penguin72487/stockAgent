@@ -65,7 +65,29 @@ def test_collectors_and_public_readers_share_rules_not_copies():
     assert collector.WIDE_INSTITUTIONAL is dashboard.FINMIND_DERIVED_WIDE is catalog.WIDE_INSTITUTIONAL
     assert dashboard.FINMIND_SPONSOR_SOURCES is scheduling.SOURCES
     assert dashboard.FINMIND_SESSION_DAY_DATASETS is scheduling.SESSION_DAY_DATASETS
-    assert len(catalog.ALL_DATASETS) == len(set(catalog.ALL_DATASETS)) == 69
+    assert len(catalog.ALL_DATASETS) == len(set(catalog.ALL_DATASETS)) == 71
+
+
+def test_finmind_monitor_lists_complement_history_under_its_actual_owner(tmp_path: Path):
+    from downloader import finmind_catalog as catalog
+    from downloader import finmind_supplemental as supplemental
+    from stockagent.live import data_monitor_dashboard as dashboard
+
+    rows = dashboard._finmind_complement_sources(tmp_path, now=datetime(2026, 12, 12, tzinfo=UTC), service={})
+    assert [row["id"] for row in rows] == [f"finmind:{name}" for name in catalog.ALL_DATASETS]
+    by_id = {row["id"]: row for row in rows}
+    # Borrowing fees ignore end_date. Concentration supports a history range per stock.
+    for name, shape in {
+        "TaiwanStockDayTradingBorrowingFeeRate": ("market", "day"),
+        "TaiwanStockBrokerDailyConcentration": ("stocks", "history"),
+    }.items():
+        source = supplemental.SOURCES[name]
+        assert (source.universe, source.grain) == shape
+        assert name not in catalog.SNAPSHOTS
+        row = by_id[f"finmind:{name}"]
+        assert row["finmind_owner"] == "finmind_complement"
+        assert row["registry_alias"] is False
+        assert row["status"] == "waiting"  # An empty workspace has no completed partitions.
 
 
 @pytest.mark.parametrize("streak", (True, False, None, 0, -3, "4", 1))

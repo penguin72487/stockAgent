@@ -52,7 +52,8 @@ def test_producer_seals_reuse_unchanged_bytes_and_restore_both_fixed_versions(tm
     first = _write_stream(root, [1, 2, 3, 4, 5, 6])
     old = packed.publish_packed_snapshot(cold, 'feed', root, node_id='test', pack_layout='source-dataset-v1')
     old_parts = json.loads(Path(first['immutable_manifest']).read_bytes())['members']
-    old_paths = {part['path'] for part in old_parts}
+    archived = Path(first['immutable_manifest'])
+    old_paths = {part['path'] for part in old_parts} | {archived.relative_to(root).as_posix()}
     second = _write_stream(root, [1, 2, 3, 4, 5, 9, 10, 11])
     assert second['reused_rows'] == 3
 
@@ -70,8 +71,8 @@ def test_producer_seals_reuse_unchanged_bytes_and_restore_both_fixed_versions(tm
         expected_incremental_base=(old.manifest['snapshot_id'], old.manifest_sha256), progress=events.append)
     assert not set(reads) & old_paths
     assert new.manifest['archive']['producer_seal_reuse'] == {
-        'files': 2, 'logical_bytes': sum(part['bytes'] for part in old_parts)}
-    assert any(event.get('producer_seal_reused_files') == 2 for event in events)
+        'files': 3, 'logical_bytes': archived.stat().st_size + sum(part['bytes'] for part in old_parts)}
+    assert any(event.get('producer_seal_reused_files') == 3 for event in events)
     for expected, release in (([1, 2, 3, 4, 5, 6], old), ([1, 2, 3, 4, 5, 9, 10, 11], new)):
         assert packed.verify_packed_snapshot(cold, release, reconstruct_all=True)['independently_reconstructed_files'] > 0
         restored = packed.fetch_packed_snapshot(cold, tmp_path / 'restored', release)
@@ -90,13 +91,13 @@ def test_incomplete_batch_is_not_reusable_until_committed(enrolled_source):
         _write_stream(root, [1, 2, 3, 4], before_commit=stop_before_commit)
     with closing(sqlite3.connect(index)) as db:
         assert db.execute('SELECT COUNT(*) FROM batches').fetchone() == (1,)
-        assert db.execute('SELECT COUNT(*) FROM members').fetchone() == (1,)
+        assert db.execute('SELECT COUNT(*) FROM members').fetchone() == (2,)
     assert (root / 'series.parquet.manifest.json').read_bytes() == Path(first['immutable_manifest']).read_bytes()
     retry = _write_stream(root, [1, 2, 3, 4])
     assert retry['written_payload_bytes'] == 0
     with closing(sqlite3.connect(index)) as db:
         assert db.execute('SELECT COUNT(*) FROM batches').fetchone() == (2,)
-        assert db.execute('SELECT COUNT(*) FROM members').fetchone() == (2,)
+        assert db.execute('SELECT COUNT(*) FROM members').fetchone() == (4,)
 
 
 def test_seal_requires_same_generation_prior_digest_and_boot(enrolled_source, monkeypatch):
@@ -469,3 +470,179 @@ def test_scheduled_finmind_publication_reuses_owner_sample_with_its_own_byte_gua
         assert deferred['state'] == 'deferred' and deferred['reason'] == 'physical_backing_reserve'
         sample.update(state='deferred', reason='capacity_sample_expired')
         assert working_parquet.admit_source_growth(root, 1, wait_for_sample=False)['reason'] == 'capacity_sample_expired'
+
+
+def _free_day(root, day, value):
+    from datetime import datetime, UTC
+    from downloader import download_finmind_free as free
+
+    rows = [{'date': f'{day} {s // 3600:02}:{s // 60 % 60:02}:{s % 60:02}', 'TAIEX': value}
+            for s in range(9 * 3600, 13 * 3600 + 30 * 60 + 1, 5)]
+    return free._record_session(root, 'TaiwanVariousIndicators5Seconds', day, rows,
+                                now=datetime(2026, 10, 20, 12, value, tzinfo=UTC))
+
+
+def _proof_entry(path, root):
+    import hashlib
+    info = path.lstat()
+    entry = packed._SourceEntry(path.relative_to(root).as_posix(), 'file', info.st_mode & 0o777, info.st_size,
+                                source_stat=source_seals.generation(info))
+    return entry, {'size': info.st_size, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+
+
+def test_free_published_days_reuse_only_unchanged_and_restore_both_versions(tmp_path, enrolled_source, monkeypatch):
+    from datetime import date
+    import pyarrow.parquet as pq
+
+    root, index = enrolled_source
+    cold = tmp_path / 'D'
+    monkeypatch.setattr(packed, '_NATIVE_IMMUTABLE_ROOTS', frozenset({cold}))
+    kept = _free_day(root, date(2026, 10, 15), 1)
+    prior = _free_day(root, date(2026, 10, 16), 2)
+    source = root / 'market_intraday'
+    changed = root / prior['parquet_path']
+    before = changed.lstat()
+    first = packed.publish_packed_snapshot(cold, 'feed', source, node_id='test', pack_layout='source-dataset-v1')
+    now = _free_day(root, date(2026, 10, 16), 3)
+    assert now['parquet_path'] == prior['parquet_path'] and now['sha256'] != prior['sha256']
+    assert not before.st_mode & 0o222 and changed.lstat().st_ino != before.st_ino
+    with closing(sqlite3.connect(index)) as db:
+        assert db.execute('SELECT count(*) FROM writer_commits').fetchone() == (3,)
+        assert db.execute('SELECT count(*) FROM free_stamps').fetchone() == (2,)
+        assert db.execute('SELECT sha FROM free_stamps WHERE path=?',
+                          (os.fsencode(now['parquet_path']),)).fetchone() == (now['sha256'],)
+        assert not db.execute('PRAGMA foreign_key_check').fetchall()
+    events = []
+    second = packed.publish_packed_snapshot(cold, 'feed', source, pack_layout='source-dataset-v1',
+        require_previous_files_present=True, expected_incremental_base=(first.manifest['snapshot_id'],
+        first.manifest_sha256), progress=events.append)
+    assert second.manifest['archive']['producer_seal_reuse'] == {
+        'files': 1, 'logical_bytes': kept['parquet_size_bytes']}
+    assert any(event.get('producer_seal_reused_files') == 1 for event in events)
+    for release, expected in ((first, 2), (second, 3)):
+        assert packed.verify_packed_snapshot(cold, release, reconstruct_all=True)['independently_reconstructed_files'] == 2
+        restored = packed.fetch_packed_snapshot(cold, tmp_path / 'restore', release)
+        rows = pq.ParquetFile(restored / changed.relative_to(source)).read()
+        assert set(rows['TAIEX'].to_pylist()) == {expected}
+
+
+def test_free_master_sealed_retry_idempotent_replay_and_old_writer(enrolled_source):
+    from datetime import datetime, UTC
+    from downloader import download_finmind_free as free
+    from downloader.artifact_io import atomic_write_json
+
+    root, index = enrolled_source
+    value = free._record_master(root, [{'stock_id': '2330'}], now=datetime(2026, 10, 20, tzinfo=UTC))
+    path = root / value['parquet_path']
+    receipt = root / 'receipts' / free.MASTER_DATASET / '2026-10-20.json'
+    seal = source_seals.hash_sealed_member(path)
+    entry, hint = _proof_entry(path, root)
+    original = index.read_bytes()
+    assert source_seals.index_finmind_receipt(root, receipt, value, sealed=seal)
+    assert original == index.read_bytes()
+    with ExitStack() as stack:
+        reader = source_seals.open_source_seals(stack, root)
+        rows = list(packed._publication_file_routes(root, [entry], None, previous=None,
+            file_chunk_bytes=None, file_chunking='fixed-v1', loose_file_threshold_bytes=2**20,
+            native_d_io=False, previous_hint_lookup=lambda _: None, retry_hint_lookup=lambda _: hint,
+            source_seals=reader))
+        assert rows[0][4] and reader.reused_members == 1
+    changed = {**value, 'rows': 9}
+    atomic_write_json(receipt, changed)
+    assert source_seals.index_finmind_receipt(root, receipt, changed)
+    with closing(sqlite3.connect(index)) as db:
+        assert db.execute('SELECT count(*) FROM writer_commits').fetchone() == (2,)
+        assert db.execute('SELECT count(*) FROM free_stamps').fetchone() == (1,)
+
+
+@pytest.mark.parametrize('damage', ['same_size', 'same_bytes_new_inode', 'hardlink', 'symlink',
+                                    'writable', 'prior', 'missing', 'bad_boot', 'control', 'override'])
+def test_free_reject_stale_or_ineligible_stamp(enrolled_source, damage):
+    from datetime import date
+
+    root, index = enrolled_source
+    value = _free_day(root, date(2026, 10, 15), 1)
+    path = root / value['parquet_path']
+    entry, hint = _proof_entry(path, root)
+    old = path.stat()
+    if damage == 'same_size':
+        path.chmod(0o600)
+        with path.open('r+b') as out:
+            out.write(b'BAD!')
+        path.chmod(old.st_mode & 0o777)
+        os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
+    elif damage == 'same_bytes_new_inode':
+        other = root / 'other'
+        other.write_bytes(path.read_bytes())
+        other.chmod(old.st_mode & 0o777)
+        os.utime(other, ns=(old.st_atime_ns, old.st_mtime_ns))
+        os.replace(other, path)
+    elif damage == 'hardlink':
+        os.link(path, root / 'another')
+    elif damage == 'symlink':
+        other = root / 'other'
+        os.replace(path, other)
+        path.symlink_to(other)
+    elif damage == 'writable':
+        path.chmod(0o600)
+    elif damage == 'prior':
+        hint['sha256'] = '0' * 64
+    elif damage == 'missing':
+        with closing(sqlite3.connect(index)) as db, db:
+            db.execute('DELETE FROM writer_commits')
+    elif damage == 'control':
+        entry.atomic_json_control = True
+    elif damage == 'override':
+        entry.read_path = path
+    with ExitStack() as stack:
+        reader = source_seals.open_source_seals(stack, root)
+        if damage == 'bad_boot':
+            reader.boot = 'other'
+        assert not reader.match(entry, hint)  # old census
+        entry.source_stat = source_seals.generation(path.lstat())
+        assert not reader.match(entry, hint)
+        assert reader.reused_members == 0
+
+
+def test_free_optional_stamp_failure_rolls_back_whole_delta(enrolled_source):
+    from datetime import date
+    from downloader.artifact_io import atomic_write_json
+
+    root, index = enrolled_source
+    value = _free_day(root, date(2026, 10, 15), 1)
+    receipt = root / 'receipts' / value['dataset'] / '2026-10-15.json'
+    path = root / value['parquet_path']
+    stale = source_seals.hash_sealed_member(path)
+    changed = {**value, 'rows': 9}
+    atomic_write_json(receipt, changed)
+    assert not source_seals.index_finmind_receipt(root, receipt, value, sealed=stale)
+    os.link(path, root / 'another')
+    assert not source_seals.index_finmind_receipt(root, receipt, changed, sealed=stale)
+    with closing(sqlite3.connect(index)) as db, db:
+        assert db.execute('SELECT count(*) FROM writer_commits').fetchone() == (1,)
+        db.execute("CREATE TRIGGER stop BEFORE INSERT ON free_stamps BEGIN SELECT RAISE(ABORT,'stop'); END")
+    day = _free_day(root, date(2026, 10, 16), 2)
+    assert (root / day['parquet_path']).is_file()
+    with closing(sqlite3.connect(index)) as db:
+        assert db.execute('SELECT count(*) FROM writer_commits').fetchone() == (1,)
+        assert db.execute('SELECT count(*) FROM free_stamps').fetchone() == (1,)
+
+
+def test_only_exact_declared_immutable_generation_can_match(enrolled_source):
+    root, index = enrolled_source
+    result = _write_stream(root, [1, 2, 3, 4])
+    path = Path(result['immutable_manifest'])
+    entry, hint = _proof_entry(path, root)
+    pointer, _ = _proof_entry(root / 'series.parquet.manifest.json', root)
+    with ExitStack() as stack:
+        reader = source_seals.open_source_seals(stack, root)
+        assert reader.match(entry, hint)
+        assert not reader.match(pointer, hint)
+        assert not reader.match(entry, {**hint, 'sha256': '0' * 64})
+        entry.atomic_json_control = True
+        assert not reader.match(entry, hint)
+    with closing(sqlite3.connect(index)) as db, db:
+        db.execute('UPDATE batches SET manifest_sha=?', ('f' * 64,))
+    entry.atomic_json_control = False
+    with ExitStack() as stack:
+        assert not source_seals.open_source_seals(stack, root).match(entry, hint)
