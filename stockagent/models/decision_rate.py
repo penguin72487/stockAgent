@@ -32,9 +32,18 @@ PROFILES = {
     "span_32": Profile(0, 32, 0),
     "span_variable": Profile(0, 2, 1),
     "span_open": Profile(0, 32, 0),
+    "jepa_level": Profile(0, 32, 0),
+    "jepa_relative": Profile(0, 32, 0),
+    "jepa_utility": Profile(0, 32, 0),
+    "state_control": Profile(0, 32, 0),
 }
 
 SPAN = {"span_full": None, "span_256": 256, "span_32": 32, "span_variable": None, "span_open": None}
+SPAN.update({name:None for name in PROFILES if name.startswith("jepa_")})
+CONTROL_MODES = ("state_control", "state_risk", "state_trend", "state_reversal")
+for _mode in CONTROL_MODES:
+    SPAN[_mode] = None
+    PROFILES[_mode] = PROFILES["state_control"]
 
 
 class FactoredWeight(nn.Module):
@@ -162,7 +171,14 @@ def install(model, mode: str):
         # No unused date/issuer tables in a price for the deployable state.
         model.register_parameter("symbol_position", None)
         model.register_parameter("time_position", None)
+        if mode in CONTROL_MODES:
+            from stockagent.models.decision_control import install_control
+            install_control(model, mode=mode)
+            return
         model.decision_rate = CausalEnvelope(model.d_model, mode)
+        if mode.startswith("jepa_"):
+            from stockagent.models.market_jepa import MarketJEPA
+            model.decision_rate.world = MarketJEPA(model.d_model,mode)
         return
     if model.lookback != 32:
         raise ValueError("legacy decision rate needs 32 factorized observations")

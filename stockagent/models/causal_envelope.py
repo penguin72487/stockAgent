@@ -49,7 +49,7 @@ class CausalEnvelope(DecisionRate):
         super().__init__(width,mode)
         self.horizon = SPAN[mode]
         self.mode = mode
-        self.open_history = mode in {"span_variable","span_open"}
+        self.open_history = mode in {"span_variable","span_open"} or mode.startswith("jepa_")
         del self.windows
 
     def pack(self,h):
@@ -141,6 +141,13 @@ class CausalEnvelope(DecisionRate):
                 tail = 0.
         old = historical_boundaries(rows[0])[1:] if self.open_history else ()
         earlier = [(b,_anchor_projection(model,slab,b)) for b in old]
+        if (self.mode == "state_control" and model.training and torch.is_grad_enabled()
+                and getattr(model, "factorized_encoder_checkpoint", True)):
+            # Keep the small projected sequence. Recompute only dense time mixing,
+            # never the immutable CSR projection or the historical anchor upload.
+            def mix(projected, prior):
+                return self._mix(candle, projected, loc, prior, boundary, start, earlier, tail)
+            return checkpoint(mix, p, anchor, use_reentrant=False)
         return self._mix(candle,p,loc,anchor,boundary,start,earlier,tail)
 
     def source_rows(self,model,features,targets):
@@ -156,6 +163,8 @@ class CausalEnvelope(DecisionRate):
     def encode_slab(self,model,slab):
         targets = slab.rows[model.lookback-1:]
         with torch.autocast(slab.device.type,enabled=False):
+            if self.mode == "state_control":
+                return self.source_rows(model, slab.source, targets)
             def features(_):
                 h = self.source_rows(model,slab.source,targets)
                 return self.decode(self.pack(h).value)

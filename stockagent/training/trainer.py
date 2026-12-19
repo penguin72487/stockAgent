@@ -19606,6 +19606,7 @@ def _replay_taiwan_stitched_deployment(
                 policy_width = futures_account_policy_width(
                     config.training.financial_transformer.futures_net_notional_cap,
                     config.training.financial_transformer.futures_beta_notional_cap,
+                    state_control=getattr(config.training.financial_transformer, "decision_rate_mode", "").startswith("state_"),
                     output_mode=config.training.financial_transformer.portfolio_output_mode,
                     market_only=config.training.financial_transformer.futures_market_only_score_mode != "off")
                 if dated_source is not None:
@@ -23286,6 +23287,11 @@ def _train_epoch_windowed_tensor_ddp(
     world_size = _distributed_world_size()
     rank = _distributed_rank()
     policy_model = model.module if day_trade_annual_episode_sharding else model
+    jepa = getattr(getattr(_unwrap_model(model), "decision_rate", None), "world", None)
+    if jepa is not None:
+        if not optimizer_step_per_trajectory or gradient_only or return_tape is not None:
+            raise RuntimeError("market JEPA needs one ordinary training trajectory")
+        jepa_stats = None
     physical_source = None if execution_runtime is None else execution_runtime.day_trade_carry_source
     physical_previous: DayTradeCarryState | None = None
     verify_futures_account_binding(split, futures_account_source)
@@ -23609,7 +23615,7 @@ def _train_epoch_windowed_tensor_ddp(
                 "model_forward_cuda_s",
                 device,
                 enabled=profile_timing,
-            ):
+            ), (jepa.recording() if jepa is not None else nullcontext()) as captured:
                 if use_panel_slab:
                     model_output = policy_model(
                         batch["feature_slab"],
@@ -23936,6 +23942,20 @@ def _train_epoch_windowed_tensor_ddp(
                 # Dense synchronization averages ranks; compensate once so an
                 # uneven 6/5-account split still has the global date weighting.
                 loss_for_backward = loss_for_backward * world_size
+        if jepa is not None:
+            if not use_panel_slab or len(captured)!=1:
+                raise RuntimeError("missing market JEPA forward")
+            packet = captured.pop()
+            offset = global_start-local_start if episode_spans is not None else 0
+            count = global_end-global_start if episode_spans is not None else local_end-local_start
+            aux,stats = jepa.objective(packet,batch["sample_mask"],
+                batch["feature_slab"].rows[_unwrap_model(model).lookback-1:],
+                offset=offset,count=count)
+            del packet
+            jepa_stats = stats if jepa_stats is None else jepa_stats + stats
+            # The financial loss is already rank-normalized. JEPA sees only
+            # locally owned pairs, so compensate the DDP mean exactly once.
+            loss_for_backward = loss_for_backward + aux*(world_size/float(trajectory_valid_rows))
 
         next_prev = (aux_outputs or {}).get("_final_weights")
         portfolio_prev_futures_carry_state = _detach_portfolio_state((aux_outputs or {}).get("_final_futures_carry_state"))
@@ -24241,6 +24261,13 @@ def _train_epoch_windowed_tensor_ddp(
                 lr_scheduler_interval=lr_scheduler_interval,
                 batch_index=num_batches,
             )
+            if jepa is not None:
+                from stockagent.models.market_jepa import diagnostics
+                jepa.update_target()
+                if jepa_stats is None:
+                    raise RuntimeError("empty market JEPA trajectory")
+                dist.all_reduce(jepa_stats,op=dist.ReduceOp.SUM)
+                timing.multiobjective_diagnostics.update(diagnostics(jepa_stats.cpu().tolist()))
     gradient_norm_stats[5].copy_(portfolio_prev_alive.to(dtype=torch.float32))
     gradient_norm_values = gradient_norm_stats.detach().cpu().tolist()
     timing.gradient_norm_before_clip_sum = float(gradient_norm_values[0])

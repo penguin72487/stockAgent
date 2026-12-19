@@ -104,7 +104,8 @@ def test_margin_backward_fingerprint_preserves_forward_replay(monkeypatch):
     c = load_config('configs/markets/tw_futures_v8_margin_verified_2011_capital100m_tx_front_roll_gradient_v3.yaml')
     new_training = _training_checkpoint_contract(c)
     forward = _trading_checkpoint_contract(c)
-    assert new_training['futures_margin_backward_contract_version'] == 6
+    assert new_training['futures_margin_backward_contract_version'] == m.MARGIN_TRAINING_GRADIENT_CONTRACT_VERSION
+    assert forward['taiwan_stock_context_futures_portfolio']['training_gradient_contract_version'] == 12
     monkeypatch.setattr(m, 'MARGIN_TRAINING_GRADIENT_CONTRACT_VERSION', 5)
     assert _training_checkpoint_contract(c) != new_training
     assert _trading_checkpoint_contract(c) == forward

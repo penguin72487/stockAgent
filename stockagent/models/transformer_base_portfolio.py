@@ -4004,6 +4004,13 @@ class TransformerBasePortfolioModel(nn.Module):
         portfolio_context: dict[str, torch.Tensor] | None = None,
         _risk_calibration_inputs_only: bool = False,
     ):
+        if hasattr(self, "decision_control"):
+            if _risk_calibration_inputs_only or return_scores:
+                raise ValueError("state control supplies final decisions only")
+            return self.decision_control(
+                stock_embeddings, mask_bool, portfolio_context, temperature=temperature,
+                return_aux=return_aux is True or (return_aux is None and self.return_aux and self.return_aux_details),
+            )
         self._require_compact_explainability_mode()
         safe_mask = _safe_attention_mask(mask_bool)
         collect_aux = bool(

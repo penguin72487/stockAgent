@@ -74,6 +74,75 @@ def test_envelope_is_bound_to_completed_predecessor_when_started(tmp_path,monkey
     assert view["current"]==cases[0] and view["effective_planned_cases"]==191
 
 
+def test_jepa_requires_completed_atg_and_unmodified_terminal_folds(tmp_path, monkeypatch):
+    req = tmp_path / monitor.JEPA_PRIORITY
+    req.parent.mkdir(parents=True)
+    req.write_bytes(b"approved")
+    digest = hashlib.sha256(req.read_bytes()).hexdigest()
+    monkeypatch.setattr(monitor, "JEPA_DIGEST", digest)
+    path = tmp_path / monitor.JEPA_STUDY / "queue-progress.json"
+    path.parent.mkdir(parents=True)
+    order = [["prior", "other"]]*177 + [[k, "decision_envelope"] for k in monitor.ENVELOPE_ORDER]
+    queue = dict(jobs={k: {"state": "complete"} for k in monitor.ENVELOPE_ORDER})
+    cases = monitor.JEPA_ORDER
+    jobs = {k: dict(position=i, state="queued", fold=10 if k.startswith("cash0900/") else 14)
+            for i,k in enumerate(cases,192)}
+    q = dict(request_sha256=digest, case_order=cases, current=None, state="queued", jobs=jobs)
+    path.write_text(json.dumps(q))
+    view, sequence = monitor._decision_rate_queue(tmp_path, queue, order, jepa=True)
+    assert len(sequence) == 200 and sequence[:191] == order
+    assert [p[0] for p in sequence[191:]] == cases
+    for key in cases:
+        root = monitor.scheduled_artifact_root(key, "market_jepa", view)
+        run = monitor.live_key_for_path(root.relative_to("artifacts"))
+        assert detail.experiment_folds(run) == (jobs[key]["fold"],)
+    for broken in ("predecessor", "fold", "digest"):
+        queue["jobs"][monitor.ENVELOPE_ORDER[-1]]["state"] = "running" if broken=="predecessor" else "complete"
+        jobs[cases[0]]["fold"] = 14 if broken=="fold" else 10
+        if broken=="digest":
+            req.write_bytes(b"modified")
+        path.write_text(json.dumps(q))
+        assert monitor._decision_rate_queue(tmp_path,queue,order,jepa=True) == (queue,order)
+
+
+def test_control_waits_without_replacing_current_jepa_or_reordering(tmp_path,monkeypatch):
+    req = tmp_path / monitor.CONTROL_PRIORITY
+    req.parent.mkdir(parents=True)
+    req.write_bytes(b"state control")
+    digest = hashlib.sha256(req.read_bytes()).hexdigest()
+    monkeypatch.setattr(monitor, "CONTROL_DIGEST", digest)
+    path = tmp_path / monitor.CONTROL_STUDY / "queue-progress.json"
+    path.parent.mkdir(parents=True)
+    order = [["prior", "other"]]*191 + [[k, "market_jepa"] for k in monitor.JEPA_ORDER]
+    queue = dict(current=monitor.JEPA_ORDER[0], jobs={k: {"state": "queued"} for k in monitor.JEPA_ORDER})
+    queue["jobs"][monitor.JEPA_ORDER[0]]["state"]="running"
+    cases = monitor.CONTROL_ORDER
+    jobs = {k: dict(position=i, state="queued", fold=10 if k.startswith("cash0900/") else 14)
+            for i,k in enumerate(cases,201)}
+    q = dict(request_sha256=digest, case_order=cases, current=None, state="queued", jobs=jobs)
+    path.write_text(json.dumps(q))
+    view, sequence = monitor._decision_rate_queue(tmp_path, queue, order, control=True)
+    assert len(sequence)==203 and sequence[:200]==order and view["current"]==queue["current"]
+    assert [p[0] for p in sequence[200:]]==cases
+    for k in cases:
+        root=monitor.scheduled_artifact_root(k, "state_control", view)
+        run=monitor.live_key_for_path(root.relative_to("artifacts"))
+        assert detail.experiment_folds(run)==(jobs[k]["fold"],)
+    jobs[cases[0]]["state"]="trainer_running"
+    q.update(state="trainer_running",current=cases[0])
+    path.write_text(json.dumps(q))
+    assert monitor._decision_rate_queue(tmp_path,queue,order,control=True)==(queue,order)
+    for j in queue["jobs"].values():
+        j["state"]="complete"
+    view, sequence = monitor._decision_rate_queue(tmp_path,queue,order,control=True)
+    assert view["current"]==cases[0] and view["effective_planned_cases"]==203
+    bad=order.copy()
+    bad[191],bad[192]=bad[192],bad[191]
+    assert monitor._decision_rate_queue(tmp_path,queue,bad,control=True)==(queue,bad)
+    req.write_bytes(b"changed")
+    assert monitor._decision_rate_queue(tmp_path,queue,order,control=True)==(queue,order)
+
+
 def test_adaptive_priority_preserves_numbers_and_cash_terminal_fold(tmp_path, monkeypatch):
     req = tmp_path / monitor.ADAPTIVE_PRIORITY
     req.parent.mkdir(parents=True)

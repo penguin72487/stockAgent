@@ -3668,7 +3668,9 @@ def run_backtest_torch(
                     final_equity_scale=result.final_equity_scale,
                     settlement_default=default, default_reason_history=reasons,
                     futures_margin_audit=decision_rows(result.margin_audit_history),
-                    futures_contract_quantities_history=(quantities if result.margin_audit_history is not None else None),
+                    # The integer book is an execution result. Omitting the
+                    # optional margin diagnostics must not hide existing lots.
+                    futures_contract_quantities_history=quantities,
                     futures_residual_contract_quantities_history=decision_rows(result.residual_contract_quantities_history),
                     execution_mode=mode, settlement_ledger_unit="contract_quantity",
                     futures_account_calendar_result=dual,
@@ -3736,7 +3738,8 @@ def run_backtest_torch(
                 futures_margin_audit=result.margin_audit_history,
                 futures_contract_quantities_history=(
                     result.contract_quantities_history
-                    if result.margin_audit_history is not None else None
+                    if int(execution.size(-1)) in MARGIN_EXECUTION_WIDTHS
+                    and not futures_portfolio_training_surrogate_only else None
                 ),
                 futures_residual_contract_quantities_history=result.residual_contract_quantities_history,
                 execution_mode=mode,

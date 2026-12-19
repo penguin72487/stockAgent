@@ -414,6 +414,8 @@ def _forward_factorized_slab_uncached(model,slab,mask,*,temperature=None,return_
             if mask.shape != (len(slab.rows) - model.lookback + 1, slab.size(1)):
                 raise ValueError("unaligned causal envelope decision dates")
             embeddings = codec.encode_slab(model, slab).masked_fill(~safe_mask.unsqueeze(-1), 0.)
+            if hasattr(codec, "world"):
+                embeddings = codec.world(embeddings,mask)
             if _return_embeddings:
                 return embeddings
             return _factorized_head_output(model, embeddings, mask, temperature=temperature,

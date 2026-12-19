@@ -48,9 +48,13 @@ FUTURES_BETA_EXPOSURE_PACKET_WIDTH = FUTURES_ACCOUNT_PACKET_WIDTH + 2
 FUTURES_PROJECTION_L1_PACKET_WIDTH = FUTURES_ACCOUNT_PACKET_WIDTH + 3
 # V5 stores the batch-projected margin budget and causal eligibility only.
 FUTURES_MARKET_ONLY_PACKET_WIDTH = 2
+# V6: flat-account request, eligibility, prior IM, cap, center, friction band.
+FUTURES_CONTROL_PACKET_WIDTH = 6
 
 
 def futures_account_policy_version(packet_width: int) -> int:
+    if packet_width == FUTURES_CONTROL_PACKET_WIDTH:
+        return 6
     if packet_width == FUTURES_MARKET_ONLY_PACKET_WIDTH:
         return 5
     if packet_width == FUTURES_ACCOUNT_PACKET_WIDTH:
@@ -65,7 +69,12 @@ def futures_account_policy_version(packet_width: int) -> int:
 
 
 def futures_account_policy_width(net_notional_cap: float | None, beta_notional_cap: float | None = None,
-                                 *, output_mode: str = "score_entmax_log_cash", market_only: bool = False) -> int:
+                                 *, output_mode: str = "score_entmax_log_cash", market_only: bool = False,
+                                 state_control: bool = False) -> int:
+    if state_control:
+        if market_only or output_mode != "projection_l1" or net_notional_cap is not None or beta_notional_cap is not None:
+            raise ValueError("state control requires its own signed margin budget")
+        return FUTURES_CONTROL_PACKET_WIDTH
     if market_only:
         if output_mode != "projection_l1" or net_notional_cap is not None or beta_notional_cap is not None:
             raise ValueError("market-only L1 packets require an unconstrained signed score model")
@@ -85,7 +94,7 @@ def futures_account_policy_width(net_notional_cap: float | None, beta_notional_c
 
 
 def is_futures_account_policy_packet(value: torch.Tensor, *, exact_futures: bool = False) -> bool:
-    if value.ndim == 3 and exact_futures and value.size(-1) == FUTURES_MARKET_ONLY_PACKET_WIDTH:
+    if value.ndim == 3 and exact_futures and value.size(-1) in (FUTURES_MARKET_ONLY_PACKET_WIDTH, FUTURES_CONTROL_PACKET_WIDTH):
         return True
     return value.ndim == 3 and value.size(-1) in (
         FUTURES_ACCOUNT_PACKET_WIDTH, FUTURES_NET_EXPOSURE_PACKET_WIDTH,
@@ -234,6 +243,12 @@ def resolve_futures_account_policy(
     saved_selector: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Resolve one action using the same output map as the market-only policy."""
+    if packet_row.size(-1) == FUTURES_CONTROL_PACKET_WIDTH:
+        if return_selector or saved_selector is not None:
+            raise ValueError("state control has no Entmax selector")
+        from stockagent.models.decision_control import resolve_control
+        return resolve_control(packet_row, quantities, previous_equity, alive, advance,
+                               previous_inventory_marks, detach_state=detach_state)
     if packet_row.size(-1) == FUTURES_MARKET_ONLY_PACKET_WIDTH:
         if return_selector or saved_selector is not None:
             raise ValueError("market-only L1 does not use an Entmax selector")

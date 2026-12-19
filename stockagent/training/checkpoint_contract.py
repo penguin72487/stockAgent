@@ -224,6 +224,13 @@ def _project_temporal_basis_model_config(
         if projected["decision_rate_mode"] in SPAN:
             from stockagent.models.causal_envelope import CONTRACT
             projected["decision_rate_contract"].update(CONTRACT, horizon=SPAN[projected["decision_rate_mode"]])
+            if projected["decision_rate_mode"].startswith("jepa_"):
+                from stockagent.models.market_jepa import CONTRACT as JEPA_CONTRACT
+                projected["decision_rate_contract"]["jepa"] = dict(JEPA_CONTRACT)
+            if projected["decision_rate_mode"].startswith("state_"):
+                from stockagent.models.decision_control import control_contract
+                projected["decision_rate_contract"].update(
+                    control=control_contract(projected["decision_rate_mode"]), selection="unquantized")
     if projected.get("adaptive_market_manifest_path") is None:
         projected.pop("adaptive_market_manifest_path", None)
         projected.pop("adaptive_market_manifest_sha256", None)
@@ -1885,7 +1892,7 @@ def _trading_checkpoint_contract(config: ExperimentConfig) -> dict[str, Any]:
         if trading.tw_futures_portfolio_capital_basis == "initial_margin":
             from stockagent.data.tw_futures_margin import (
                 MARGIN_FEATURE_COLUMNS, MARGIN_AMOUNT_FEATURE_COLUMNS,
-                MARGIN_ACCOUNTING_CONTRACT_VERSION, MARGIN_TRAINING_GRADIENT_CONTRACT_VERSION,
+                MARGIN_ACCOUNTING_CONTRACT_VERSION,
             )
             margin_features = (
                 MARGIN_AMOUNT_FEATURE_COLUMNS
@@ -1897,7 +1904,12 @@ def _trading_checkpoint_contract(config: ExperimentConfig) -> dict[str, Any]:
                 "candidate_clock": "prior_completed_prices_and_rules_known_before_0845",
                 "accounting": "integer_initial_margin_budget_with_causal_corporate_inventory_v2",
                 "accounting_contract_version": MARGIN_ACCOUNTING_CONTRACT_VERSION,
-                "training_gradient_contract_version": MARGIN_TRAINING_GRADIENT_CONTRACT_VERSION,
+                # Frozen legacy descriptor of the v12 surrogate below. These
+                # fields are already included in deployed v7 trading hashes.
+                # Only _training_checkpoint_contract tracks the active adjoint,
+                # so a gradient-only change invalidates optimizer resume without
+                # breaking identical inference or changing any existing v12 hash.
+                "training_gradient_contract_version": 12,
                 "integer_training_surrogate": "physical_executed_inventory_anchored_backward_terminal_obligation_scope_v12",
                 "integer_training_forward": "exact_integer_margin_account_v7_unfilled_risk_carry",
                 "unfilled_risk_liquidation_policy": "retain_whole_contracts_mark_pnl_retry_if_margin_requires_no_extra_penalty",
@@ -1916,6 +1928,7 @@ def _trading_checkpoint_contract(config: ExperimentConfig) -> dict[str, Any]:
                 packet_width = futures_account_policy_width(
                     config.training.financial_transformer.futures_net_notional_cap,
                     config.training.financial_transformer.futures_beta_notional_cap,
+                    state_control=getattr(config.training.financial_transformer, "decision_rate_mode", "").startswith("state_"),
                     output_mode=config.training.financial_transformer.portfolio_output_mode,
                     market_only=config.training.financial_transformer.futures_market_only_score_mode != "off")
                 section["candidate_feature_columns"] += list(FUTURES_ACCOUNT_OBSERVATION_COLUMNS)
@@ -1930,6 +1943,11 @@ def _trading_checkpoint_contract(config: ExperimentConfig) -> dict[str, Any]:
                 }
                 if config.training.financial_transformer.portfolio_output_mode == "projection_l1":
                     section["causal_account_policy"]["output_projection"] = "unscaled_signed_margin_l1_ball_v1"
+                if futures_account_policy_version(packet_width) == 6:
+                    section["causal_account_policy"].update(
+                        state_columns=["carried_margin_per_nav", "locked_margin_per_nav"],
+                        initialization="two_stage_learned_control_v1",
+                        output_projection="two_stage_box_prox_margin_budget_v1")
                 if getattr(config.training.financial_transformer,"futures_one_lot_manifest_path",None):
                     section["causal_account_policy"].update(
                         output_projection="quarter_margin_signed_buy_sell_cash_probabilities_v1",

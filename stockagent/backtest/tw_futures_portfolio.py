@@ -1706,7 +1706,7 @@ def _run_tw_futures_portfolio_integer_torch_impl(
     """
 
     from stockagent.models.futures_account_policy import (
-        FUTURES_MARKET_ONLY_PACKET_WIDTH, FUTURES_PROJECTION_L1_PACKET_WIDTH,
+        FUTURES_MARKET_ONLY_PACKET_WIDTH, FUTURES_PROJECTION_L1_PACKET_WIDTH, FUTURES_CONTROL_PACKET_WIDTH,
         is_futures_account_policy_packet, resolve_futures_account_policy,
     )
     account_policy = target_weights if is_futures_account_policy_packet(target_weights, exact_futures=True) else None
@@ -1738,7 +1738,8 @@ def _run_tw_futures_portfolio_integer_torch_impl(
     weights = surrogate_weights.detach()
     training_shadow = bool(surrogate_weights.requires_grad and torch.is_grad_enabled())
     use_saved_selector = (training_shadow and account_policy is not None
-                          and account_policy.size(-1) not in (FUTURES_PROJECTION_L1_PACKET_WIDTH, FUTURES_MARKET_ONLY_PACKET_WIDTH)
+                          and account_policy.size(-1) not in (FUTURES_PROJECTION_L1_PACKET_WIDTH, FUTURES_MARKET_ONLY_PACKET_WIDTH,
+                                                            FUTURES_CONTROL_PACKET_WIDTH)
                           and _env_truthy("STOCKAGENT_FUTURES_POLICY_IMPLICIT_ENTMAX", "0"))
     execution = integer_execution.to(device=weights.device, dtype=torch.float32)
     margin_mode = int(execution.size(-1)) in margin.MARGIN_EXECUTION_WIDTHS
