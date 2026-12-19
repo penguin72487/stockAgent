@@ -29,7 +29,7 @@ from downloader.finmind_pacing import CancellableFinMindLimiter
 from stockagent.data_sync.completed_forward_capacity import CapacityDeferred
 
 CONFIG = Path(__file__).resolve().parents[1] / 'configs/finmind_json_pipeline.json'
-CONTRACT_VERSION = 33  # Use verified slack to recover idle slots in the shared hourly quota.
+CONTRACT_VERSION = 34  # One cold receipt lookup window per claimed US minute cohort.
 LOCAL_PREFLIGHT_ERRORS = frozenset({'local_traffic_busy', 'local_traffic_unavailable'})
 # A fully occupied 180 ms clock already consumes an entire SponsorPro hour.
 # Allow up to six starts/s only with at least one minute of verified slack
@@ -315,6 +315,19 @@ def run_batch(connection, executor, sessions, root, current, account, budget, re
     started = time.monotonic()
     jobs = {}
     publishing = set()
+    receipt_windows = {}
+    receipt_lock = threading.Lock()
+    receipt_stats = {'verified': 0, 'isolated': 0, 'busy': 0, 'failed': 0,
+                     'verified_paths': 0, 'peak_verified_paths': 0}
+
+    def report_receipt_window(count, outcome):
+        # One event per actual cold lookup, never a filename or response body.
+        with receipt_lock:
+            receipt_stats[outcome] += 1
+            if outcome == 'verified':
+                receipt_stats['verified_paths'] += count
+                receipt_stats['peak_verified_paths'] = max(receipt_stats['peak_verified_paths'], count)
+
     option_jobs = {}
     peak_inflight = peak_publications = 0
     attempts = accepted = nonempty = rows_total = failures = cancelled = preflight_holds = 0
@@ -452,6 +465,7 @@ def run_batch(connection, executor, sessions, root, current, account, budget, re
         done, _ = wait(waiting, timeout=1, return_when=FIRST_COMPLETED)
         for future in done:
             task = jobs.pop(future)
+            receipt_window = receipt_windows.pop(future, None)
             publication_done = future in publishing
             publishing.discard(future)
             option = future in option_jobs
@@ -479,6 +493,16 @@ def run_batch(connection, executor, sessions, root, current, account, budget, re
                     context = correction_context(connection, task)
                     options = {'request_metadata': metadata,
                                **({'correction': context} if context else {})}
+                    if task.dataset == 'USStockPriceMinute':
+                        if receipt_window is None:
+                            # Only outstanding fetches in this owner's current
+                            # window. Never claim another key or wait to fill it.
+                            peers = {job: pending for job, pending in jobs.items()
+                                     if job not in publishing and job not in receipt_windows
+                                     and pending.dataset == task.dataset}
+                            receipt_window = worker._ClaimedReceipts(root, (task, *peers.values()), report_receipt_window)
+                            receipt_windows.update(dict.fromkeys(peers, receipt_window))
+                        options['receipt_window'] = receipt_window
                     if publication_workers > 1:
                         published = sessions.publisher(publication_workers).submit(
                             _publish, worker._store, root, task, rows, worker._now(),
@@ -550,6 +574,7 @@ def run_batch(connection, executor, sessions, root, current, account, budget, re
         'mixed_due_releases': mixed and not option_attempts,
         'download_workers': workers, 'claimed_attempts': attempts, 'cancelled_before_request': cancelled,
         'publication_workers': publication_workers, 'peak_publications': peak_publications,
+        'retained_receipt_windows': receipt_stats,
         'peak_inflight_responses': peak_inflight,
         'calls': calls, 'accepted_requests': accepted_requests, 'accepted_tasks': accepted,
         'option_turns': option_attempts, 'option_window_checkpoints': option_checkpoints,

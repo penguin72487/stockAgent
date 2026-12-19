@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 import threading
 import time
@@ -79,20 +80,64 @@ def _http_error(response, limiter, *, stage):
     raise SourceError('report_' + stage + '_http_' + str(code), retry_after=300)
 
 
+def _report_stamp(path):
+    # Sponsor's worker root is resolved by main(). Never follow a redirected
+    # receipt, revision directory, temporary destination or special file.
+    if path.resolve() != path.absolute():
+        raise ValueError('report_path_redirected')
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError('report_path_not_regular')
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _report_bytes(path, stamp):
+    if stamp is None:
+        return None
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        opened = os.fstat(fd)
+        if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+                or (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns) != stamp
+                or opened.st_size > MAX_BYTES):
+            raise ValueError('report_receipt_changed')
+        raw = stream.read(opened.st_size + 1)
+        if len(raw) != opened.st_size or _report_stamp(path) != stamp:
+            raise ValueError('report_receipt_changed')
+        return raw
+
+
+def _matches(row, receipt):
+    if not isinstance(receipt, dict) or not isinstance(receipt.get('request'), dict):
+        return False
+    request = receipt['request']
+    # Preserve existing v1 identities that omit the redundant dataset label.
+    return (receipt.get('contract') == CONTRACT and receipt.get('state') == 'complete'
+            and receipt.get('dataset', DATASET) == DATASET and request.get('dataset', DATASET) == DATASET
+            and all(str(request[k]) == str(row[v]) for k, v in (
+                ('data_id', 'stock_id'), ('year', 'year'), ('quarter', 'quarter'),
+                ('report_category', 'category'))))
+
+
 def _accepted(root, row):
     """Verify the retained receipt and return its exact file generation."""
     try:
-        receipt = json.loads(_receipt(root, row).read_text())
-        request = receipt['request']
-        if (receipt.get('contract') != CONTRACT or receipt.get('state') != 'complete'
-                or any(str(request[k]) != str(row[v]) for k, v in (
-                    ('data_id', 'stock_id'), ('year', 'year'), ('quarter', 'quarter'),
-                    ('report_category', 'category')))):
+        path = _receipt(root, row)
+        observed = _report_stamp(path)
+        if observed is None:
+            return None
+        receipt = json.loads(_report_bytes(path, observed))
+        if not _matches(row, receipt):
             return None
         relative = Path(receipt['object_path'])
         if relative.is_absolute() or '..' in relative.parts:
             return None
         path = root / relative
+        if path.resolve() != path.absolute():
+            raise ValueError("report_object_redirected")
         observed = signature(path)
         if observed[2] != receipt['bytes'] or sha256_file(path) != receipt['sha256'] or signature(path) != observed:
             return None
@@ -160,6 +205,42 @@ def _next_rows(con,now,limit):
     return selected
 
 
+class _Rechecked(dict):
+    """Carry the in-memory proof from this fetch only. Never serialize a path or inode."""
+
+    def __init__(self, result, path, stamp):
+        super().__init__(result)
+        self.path, self.stamp = path, stamp
+
+
+def _observation_only(current, row, result):
+    """Only the Sponsor SQLite owner may advance time without publishing a new head."""
+    if not isinstance(result, _Rechecked) or not current:
+        return False
+    if result.path.resolve() != result.path.absolute() or signature(result.path) != result.stamp:
+        raise ValueError('cached_report_changed_before_commit')
+    prior = json.loads(current)
+    if not _matches(row, prior):
+        raise ValueError('report_identity_mismatch')
+    # Preserve the existing repair of noncanonical receipt encodings.
+    if current != (json.dumps(prior, ensure_ascii=False, indent=2) + '\n').encode('utf-8'):
+        return False
+
+    def stable(doc):
+        excluded = {'source_checked_at_utc', 'next_check_at_utc', 'unchanged'}
+        return json.dumps({k: v for k, v in doc.items() if k not in excluded},
+                          sort_keys=True, allow_nan=False)
+
+    # All other fields count, including ETag, object, media type, source
+    # identity and future fields. Never infer equality from unchanged alone.
+    if stable(prior) != stable(result):
+        return False
+    checked = datetime.fromisoformat(result['source_checked_at_utc'])
+    if checked.tzinfo is None or result['next_check_at_utc'] != _next_check(row, checked):
+        raise ValueError('report_refresh_schedule_mismatch')
+    return True
+
+
 def fetch(root, row, token, limiter, *, session=None):
     from downloader.finmind_storage_objects import _safe_object_url
     from downloader.download_finmind_free import _record_request_start
@@ -197,8 +278,9 @@ def fetch(root, row, token, limiter, *, session=None):
                 path = root / previous['object_path']
                 if signature(path) != previous_generation:
                     raise ValueError('cached_report_changed_during_refresh')
-                return {**previous, **result, 'state': 'complete', 'unchanged': True,
-                        'next_check_at_utc': _next_check(row, checked)}
+                refreshed = {**previous, **result, 'state': 'complete', 'unchanged': True,
+                             'next_check_at_utc': _next_check(row, checked)}
+                return _Rechecked(refreshed, path, previous_generation) if previous.get('etag') else refreshed
             if response.status_code != 200:
                 _http_error(response, limiter, stage='object')
             folder = root / 'report_files/.incoming'
@@ -226,6 +308,7 @@ def fetch(root, row, token, limiter, *, session=None):
                 fcntl.flock(lock,fcntl.LOCK_EX)
                 if path.is_symlink():
                     raise ValueError('report_object_redirected')
+                unchanged = False
                 if path.exists():
                     unchanged = (previous is not None and path == root / previous['object_path']
                                  and sha == previous['sha256'] and signature(path) == previous_generation)
@@ -243,6 +326,8 @@ def fetch(root, row, token, limiter, *, session=None):
                     durable_replace(temporary, path); temporary = None
             result.update(state='complete', sha256=sha, bytes=count, object_path=str(path.relative_to(root)),
                           media_type=extension, etag=response.headers.get('ETag'), next_check_at_utc=_next_check(row, checked))
+            if unchanged:
+                return _Rechecked(result, path, previous_generation)
         return result
     finally:
         if temporary is not None:
@@ -271,13 +356,53 @@ def status(con):
             'source_grain': 'company/fiscal_year/quarter/report_category', 'raw_source_publish': False}
 
 
-def _commit(con, root, row, result):
+_UNBOUND = object()
+
+
+def _publish_report(receipt, row, result, expected, *, from_queue=False):
+    """One Sponsor writer. A retained replay still has a SQLite transition."""
+    digest = result['sha256']
+    if not re.fullmatch('[0-9a-f]{64}', digest) or not _matches(row, result):
+        raise ValueError('report_identity_mismatch')
+    revision = receipt.parent / 'revisions' / (receipt.stem+'-'+digest+'.json')
+    if _report_stamp(receipt) != expected:
+        raise ValueError('report_receipt_changed')
+    receipt.parent.mkdir(parents=True, exist_ok=True)
+    # The original worker.lock covers the full queue transaction. A second
+    # writer bypassing that owner must not race the compare/publish section.
+    directory = os.open(receipt.parent, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        current = _report_bytes(receipt, expected)
+        first = _report_bytes(revision, _report_stamp(revision))
+        if first is not None:
+            original = json.loads(first)
+            if not _matches(row, original) or any(original[k] != result[k] for k in ('sha256', 'bytes', 'object_path')):
+                raise ValueError('report_revision_mismatch')
+        # The head dates describe its publication. Current check and due
+        # times always commit to report_file_tasks, including revalidations.
+        stable = from_queue and _observation_only(current, row, result)
+        payload = (json.dumps(result, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+        if not os.path.samestat(receipt.parent.lstat(), os.fstat(directory)) or _report_stamp(receipt) != expected:
+            raise ValueError('report_receipt_changed')
+        if first is None:
+            atomic_write_json(revision, result, mode=0o600)
+        if _report_stamp(receipt) != expected:
+            raise ValueError('report_receipt_changed')
+        if current != payload and not stable:
+            atomic_write_json(receipt, result, mode=0o600)
+    finally:
+        os.close(directory)
+
+
+def _commit(con, root, row, result, *, expected=_UNBOUND):
     receipt = _receipt(root, row)
+    if expected is _UNBOUND:
+        expected = _report_stamp(receipt)
     if result['state'] == 'complete':
-        revision = receipt.parent / 'revisions' / (receipt.stem+'-'+result['sha256']+'.json')
-        if not revision.exists():
-            atomic_write_json(revision, result)
-        atomic_write_json(receipt, result)
+        _publish_report(receipt, row, result, expected, from_queue=True)
+    elif _report_stamp(receipt) != expected:
+        raise ValueError('report_receipt_changed')
     con.execute('UPDATE report_file_tasks SET state=?,checked_at_utc=?,next_check_at_utc=?,receipt_path=?,error_code=? '
         'WHERE stock_id=? AND year=? AND quarter=? AND category=?',
         (result['state'],result.get('source_checked_at_utc', datetime.now(UTC).isoformat()),
@@ -340,14 +465,19 @@ def run_batch(con, root, token, account, limiter, capacity, *, maximum=32, worke
             pause_reason='current_queue'
             break
         pending = []
+        # Bind every result before reuse or parallel acquisition. A changed
+        # head invalidates the observation, even when the file size is equal.
+        pending_heads = []
         for row in rows:
+            head = _report_stamp(_receipt(root, row))
             retained = _accepted(root, row) if row['state'] == 'pending' else None
             receipt = retained[0] if retained else None
             if receipt and (receipt.get('next_check_at_utc') is None or receipt['next_check_at_utc'] > now.isoformat()):
-                _commit(con, root, row, receipt)
+                _commit(con, root, row, receipt, expected=head)
                 reused += 1
             else:
                 pending.append(row)
+                pending_heads.append(head)
         con.commit()
         if not pending:
             continue
@@ -361,12 +491,12 @@ def run_batch(con, root, token, account, limiter, capacity, *, maximum=32, worke
             except Exception as error:
                 return {'state':'failed', 'error_code':type(error).__name__,
                         'next_check_at_utc':(datetime.now(UTC)+timedelta(minutes=5)).isoformat()}
-        for row, result in zip(pending, _pool().map(acquire, pending)):
+        for row, head, result in zip(pending, pending_heads, _pool().map(acquire, pending), strict=True):
             calls += 1
             if result['state'] == 'complete':
                 accepted += 1
             stopped |= result.get('stop_dispatch', False)
-            _commit(con, root, row, result)
+            _commit(con, root, row, result, expected=head)
         con.commit()
         if stopped:
             break

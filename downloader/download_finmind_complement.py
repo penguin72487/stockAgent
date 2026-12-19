@@ -26,6 +26,8 @@ import sqlite3
 import sys
 import threading
 import time
+import zipfile
+import zlib
 from downloader.finmind_runtime import idle_heartbeat, wait_for_next_cycle, retryable_queue_error, optimize_queue
 from downloader.finmind_queue_indexes import (dispatch_indexes, ensure_status_index, ensure_release_reserve_index,
                                              ensure_us_publication_index, ensure_periodic_index,
@@ -1424,7 +1426,81 @@ def _task_receipt_path(root: Path, task: Task, *, writing=False) -> Path:
     return current if writing or current.exists() or current.is_symlink() else root / relative
 
 
-def _prior_receipt_bytes(root: Path, task: Task):
+class _ClaimedReceipts:
+    """Lazy, one-window cold read for already claimed US minute requests.
+
+    Nothing here contacts the provider, acknowledges work or waits for a fetch.
+    Only the first actual C/E miss opens the fixed D version. The batch cannot
+    grow past the owner's current window. The reader admits the actual selected
+    bytes against visible RAM before opening any pack.
+    """
+    def __init__(self, root, tasks, report=None):
+        self.root = root
+        self.tasks = tuple(tasks)
+        self.lock = threading.Lock()
+        self.generation = None
+        self.values = {}
+        self.report = report
+        self.busy = False
+
+    def _load(self, history, path):
+        from stockagent.data_sync import provider_workspace
+        from stockagent.data_sync.packed_snapshots import PackedPublicationBusy
+
+        if (self.root.absolute() != provider_workspace.ROOT/'data_finmind/complement'
+                or not os.path.lexists(history.reader_pin())):
+            return
+        self.generation = history._signature(history.reader_pin())
+        paths = {path: None}
+        for task in self.tasks:
+            candidate = _task_receipt_path(self.root, task)
+            if not os.path.lexists(candidate):
+                paths[candidate] = None
+        try:
+            data = history.retained_receipts(self.root, tuple(paths))
+        except PackedPublicationBusy:
+            # The reader has already waited for this publication once. All
+            # peers must observe the same busy outcome, without another wait.
+            self.busy = True
+            if self.report:
+                self.report(len(paths), 'busy')
+            raise
+        except (history.SnapshotError, OSError, ValueError, sqlite3.Error, zipfile.BadZipFile, zlib.error, EOFError, KeyError):
+            # A bad sibling or RAM pressure must not discard another fetched
+            # response. Isolate misses through the same authenticated reader.
+            if self.report:
+                self.report(len(paths), 'isolated' if len(paths) > 1 else 'failed')
+            if len(paths) == 1:
+                raise
+            return
+        self.values = dict(zip(paths, data, strict=True))
+        if self.report:
+            self.report(len(paths), 'verified')
+
+    def read(self, root, path, *, consume):
+        from stockagent.data_sync import finmind_history_reader as history
+
+        if root != self.root:
+            raise history.SnapshotError('FinMind receipt window owner changed')
+        with self.lock:
+            if self.tasks:
+                try:
+                    self._load(history, path)
+                finally:
+                    self.tasks = ()
+            if self.busy:
+                raise history.SnapshotError('FinMind receipt publication owner remained busy')
+            if self.generation is not None and history._signature(history.reader_pin()) != self.generation:
+                raise history.SnapshotError('FinMind receipt window version changed')
+            if path in self.values:
+                return self.values.pop(path) if consume else self.values[path]
+        value = history.retained_receipt(root, path)
+        if self.generation is not None and history._signature(history.reader_pin()) != self.generation:
+            raise history.SnapshotError('FinMind receipt window version changed')
+        return value
+
+
+def _prior_receipt_bytes(root: Path, task: Task, *, receipt_window=None, consume=False):
     path = _task_receipt_path(root, task)
     try:
         return path.read_bytes()
@@ -1432,13 +1508,20 @@ def _prior_receipt_bytes(root: Path, task: Task):
         if path.is_symlink():
             raise SourceError('receipt_history_corrupt', retry_after=0)
         if task.dataset == 'USStockPriceMinute':
-            from stockagent.data_sync.finmind_history_reader import retained_receipt
-            return retained_receipt(root, path)
+            from stockagent.data_sync.finmind_history_reader import SnapshotError, retained_receipt
+            if receipt_window is None:
+                return retained_receipt(root, path)
+            try:
+                return receipt_window.read(root, path, consume=consume)
+            except (SnapshotError, sqlite3.Error, zipfile.BadZipFile, zlib.error, EOFError, KeyError) as exc:
+                # Fail this key through the owner's normal claim-release path.
+                raise SourceError('receipt_history_unavailable') from exc
         return None
 
 
 def _store(root: Path, task: Task, rows: list[dict[str, Any]], now: datetime, *,
            request_metadata: dict[str, Any] | None = None,
+           receipt_window=None,
            correction: dict[str, Any] | None = None) -> dict[str, Any]:
     from downloader.finmind_option_stream import StreamedOptionRows
     if isinstance(rows, StreamedOptionRows):
@@ -1454,7 +1537,7 @@ def _store(root: Path, task: Task, rows: list[dict[str, Any]], now: datetime, *,
     # Historical ranges and reference masters retain the stronger empty guard.
     live_capture = task.kind == 'snapshot' and task.dataset in LIVE_SNAPSHOT_ENDPOINTS
     if not rows and not live_capture and not (correction and correction.get('allow_empty')):
-        prior = _prior_receipt_bytes(root, task)
+        prior = _prior_receipt_bytes(root, task, receipt_window=receipt_window)
         if prior is not None:
             previous = json.loads(prior)
             if int(previous.get('rows') or 0) > 0:
@@ -1597,11 +1680,11 @@ def _store(root: Path, task: Task, rows: list[dict[str, Any]], now: datetime, *,
     if (task.dataset == 'TaiwanStockTradingDailyReportSecIdAgg' and not task.data_id
             and request_metadata is not None and 'local_derivation_seconds' in request_metadata):
         request_metadata['local_derivation_seconds'] += time.monotonic() - store_started
-    return _publish_receipt(root, task, rows, receipt, now, transport=transport)
+    return _publish_receipt(root, task, rows, receipt, now, transport=transport, receipt_window=receipt_window)
 
 
 def _publish_receipt(root: Path, task: Task, rows, receipt: dict, now: datetime, *,
-                     transport=None, fingerprint=None,
+                     transport=None, fingerprint=None, receipt_window=None,
                      fingerprint_basis='provider_parquet_bytes_v1_not_semantic_rows') -> dict:
     """One append-only receipt/update publication path for JSON and Parquet."""
     from stockagent.data_sync.source_seals import index_finmind_receipt
@@ -1611,7 +1694,7 @@ def _publish_receipt(root: Path, task: Task, rows, receipt: dict, now: datetime,
     # Refreshing mutable provider values must not erase the old fetch-time /
     # source-hash proof. Raw Parquet was already content-addressed; preserve
     # the corresponding exact-byte receipt before advancing its current head.
-    previous = _prior_receipt_bytes(root, task)
+    previous = _prior_receipt_bytes(root, task, receipt_window=receipt_window, consume=True)
     if previous is not None:
         previous_digest = hashlib.sha256(previous).hexdigest()
         archived = _working_root(root, task) / "receipt_history" / receipt_path.relative_to(

@@ -779,11 +779,25 @@ def _archive_free_head(root: Path, receipt_path: Path, data_path: Path) -> tuple
     return tuple(members)
 
 
-def _write_native_receipt(root, path, receipt, archived=()):
+def _write_free_partition(root, path, table):
+    """Only a newly created inode may be sealed. Corrections use another atomic rename."""
+    from stockagent.data_sync.source_seals import finmind_free_owner, hash_sealed_member
+
+    if not finmind_free_owner(root):
+        atomic_write_parquet(path, table, compression="zstd", durable=True)
+        return path.stat().st_size, sha256_file(path), None
+    # O_EXCL on the private sibling. The writer owns its open descriptor until
+    # flush/fsync. No writable name or post-publication chmod window is needed.
+    atomic_write_parquet(path, table, compression="zstd", durable=True, mode=0o444)
+    member = hash_sealed_member(path.absolute())
+    return member.identity[2], member.sha256, member
+
+
+def _write_native_receipt(root, path, receipt, archived=(), *, sealed=None):
     from stockagent.data_sync.source_seals import index_finmind_receipt
 
     atomic_write_json(path, receipt)
-    index_finmind_receipt(root, path, receipt, archived=archived)
+    index_finmind_receipt(root, path, receipt, archived=archived, sealed=sealed)
 
 
 def _record_session(root: Path, dataset: str, day: date, rows: list[dict[str, Any]], *, now: datetime,
@@ -813,6 +827,7 @@ def _record_session(root: Path, dataset: str, day: date, rows: list[dict[str, An
         receipt["previous_source"] = _archive_order_book_source(root, day, old)
     elif path.is_file():
         archived = _archive_free_head(root, root / 'receipts' / dataset / f'{day}.json', path)
+    sealed = None
     if rows:
         if dataset == ORDER_BOOK_DATASET:
             _, units = annotate_stock_share_units(dataset, rows)
@@ -845,11 +860,11 @@ def _record_session(root: Path, dataset: str, day: date, rows: list[dict[str, An
             receipt.update({"raw_response_path": str(raw_path.relative_to(root)),
                             "raw_response_sha256": digest, "raw_storage_error": "unrepresentable_arrow_source_types"})
         else:
-            atomic_write_parquet(path, table, compression="zstd", durable=True)
+            size, digest, sealed = _write_free_partition(root, path, table)
             receipt.update({
                 "parquet_path": str(path.relative_to(root)),
-                "parquet_size_bytes": path.stat().st_size,
-                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "parquet_size_bytes": size,
+                "sha256": digest,
             })
     if status != "complete":
         receipt["retry_at_utc"] = _iso(now + timedelta(hours=1 if day >= now.astimezone(TAIPEI).date() - timedelta(days=7) else 6))
@@ -859,7 +874,7 @@ def _record_session(root: Path, dataset: str, day: date, rows: list[dict[str, An
     else:
         record_failure(root, task, 'partial_session_response', now)
     set_next_check(root, task, receipt.get('retry_at_utc'))
-    _write_native_receipt(root, root / 'receipts' / dataset / f'{day}.json', receipt, archived)
+    _write_native_receipt(root, root / 'receipts' / dataset / f'{day}.json', receipt, archived, sealed=sealed)
     return receipt
 
 
@@ -913,7 +928,7 @@ def _record_master(root: Path, rows: list[dict[str, Any]], *, now: datetime,
     path = root / "snapshots" / MASTER_DATASET / f"snapshot={local_day}-full.parquet"
     receipt_path = root / 'receipts' / MASTER_DATASET / f'{local_day}.json'
     archived = _archive_free_head(root, receipt_path, path)
-    atomic_write_parquet(path, pa.Table.from_pylist(rows), compression="zstd", durable=True)
+    size, digest, sealed = _write_free_partition(root, path, pa.Table.from_pylist(rows))
     receipt = {
         "schema_version": SCHEMA_VERSION,
         "dataset": MASTER_DATASET,
@@ -925,13 +940,13 @@ def _record_master(root: Path, rows: list[dict[str, Any]], *, now: datetime,
         "source_last_date": max((str(row.get("date"))[:10] for row in rows if row.get("date")), default=None),
         "fetched_at_utc": _iso(now),
         "parquet_path": str(path.relative_to(root)),
-        "parquet_size_bytes": path.stat().st_size,
-        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "parquet_size_bytes": size,
+        "sha256": digest,
         "point_in_time_history_available": False,
         **correction_receipt_metadata(correction_context or {}),
     }
     receipt['update_observation'] = record_success(root, free_task(MASTER_DATASET, 'latest', kind='snapshot'), rows, receipt, now)
-    _write_native_receipt(root, receipt_path, receipt, archived)
+    _write_native_receipt(root, receipt_path, receipt, archived, sealed=sealed)
     return receipt
 
 
