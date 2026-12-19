@@ -315,6 +315,10 @@ function publicationLines(row) {
 
 function renderSummary(data) {
   const summary = data.summary || {};
+  document.dispatchEvent(new CustomEvent("data-monitor-overview", {detail: {
+    automation: summary.automation_schedule,
+    work: summary.current_work, storage: summary.storage_preview, groups: data.groups, observed: data.generated_at_utc,
+  }}));
   const healthLabel = data.health === "active"
     ? "所有來源正常"
     : data.health === "updating"
@@ -1046,7 +1050,10 @@ async function refresh({details = false} = {}) {
     }
   } catch (_error) {
     if (details) $("result-count").textContent = "來源明細更新失敗；保留上次清冊，摘要另行更新。";
-    else setHealth($("overall-health"), "unavailable", "摘要更新失敗 · 上次觀測");
+    else {
+      setHealth($("overall-health"), "unavailable", "摘要更新失敗 · 上次觀測");
+      document.dispatchEvent(new CustomEvent("data-monitor-overview", {detail: {failed: true}}));
+    }
   } finally {
     state.refreshInFlight = false;
     if (state.detailsQueued && state.detailsInView && !document.hidden) {

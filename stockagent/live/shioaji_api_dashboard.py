@@ -8,6 +8,7 @@ viewing the dashboard consumes neither an API connection nor market-data quota.
 from __future__ import annotations
 
 import csv
+import hashlib
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -1170,7 +1171,40 @@ def _latest_capture_mtime(root: Path) -> float:
     return latest
 
 
-def _latest_capture_receipt(root: Path | None) -> dict[str, Any]:
+def _worker_scalars(path: Path, cache):
+    """Persist only fields used by the monitor. Recheck after every hit and miss."""
+    if cache is None:
+        return _read_json_with_mtime(path, use_cache=False)[0]
+    before, after = cache
+    key = hashlib.sha256(bytes(path.absolute())).hexdigest()
+    def identity():
+        s = path.stat()
+        return [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns]
+    try:
+        stamp = identity()
+        item = before.get(key)
+        if (isinstance(item, list) and len(item) == 2 and item[0] == stamp and
+                isinstance(item[1], dict) and item[1].keys() == set(_CAPTURE_RECEIPT_FIELDS)):
+            values = item[1]
+        else:
+            payload, _ = _read_json_with_mtime(path, use_cache=False)
+            if not payload:
+                return None
+            values = {field: payload.get(field) for field in _CAPTURE_RECEIPT_FIELDS}
+            if values["capture_id"]:
+                values["capture_id"] = hashlib.sha256(str(values["capture_id"]).encode()).hexdigest()
+            if "modes" in payload or not all(v is None or type(v) in (str, int, bool)
+                                             for v in values.values()):
+                return values
+        if identity() != stamp:
+            return None
+        after[key] = [stamp, values]
+        return values
+    except OSError:
+        return None
+
+
+def _latest_capture_receipt(root: Path | None, *, worker_cache=None) -> dict[str, Any]:
     """Aggregate the latest finalized multi-worker capture without exposing IDs."""
 
     if root is None:
@@ -1182,7 +1216,7 @@ def _latest_capture_receipt(root: Path | None) -> dict[str, Any]:
             # The monitor needs only scalar totals. Retaining every capture's
             # large contract metadata in the process-wide JSON cache increases
             # peak memory on each short-lived 30-second producer run.
-            payload, _mtime = _read_json_with_mtime(manifest, use_cache=False)
+            payload = _worker_scalars(manifest, worker_cache)
             started = _parse_datetime((payload or {}).get("started_at_utc"))
             if payload and started is not None:
                 candidates.append((
@@ -1628,6 +1662,7 @@ def _build_pipelines(
     minute_entries: list[dict[str, Any]],
     traffic: dict[str, Any],
     timing_ms: dict[str, float] | None = None,
+    worker_cache=None,
 ) -> list[dict[str, Any]]:
     stage_started = time.perf_counter()
 
@@ -1804,7 +1839,7 @@ def _build_pipelines(
     )
     mark_stage("receipt_files")
 
-    fop_receipt = _latest_capture_receipt(paths.capture_root)
+    fop_receipt = _latest_capture_receipt(paths.capture_root, worker_cache=worker_cache)
     fop_audit = _latest_audit(paths.capture_root / "audits")
     fop_latest = capture.get("latest_file_at_utc") or fop_receipt.get("finished_at_utc")
     if capture.get("state") == "capturing":
@@ -1814,7 +1849,7 @@ def _build_pipelines(
     else:
         fop_state, fop_label = "stopped", "服務停止"
 
-    top_receipt = _latest_capture_receipt(paths.top200_capture_root)
+    top_receipt = _latest_capture_receipt(paths.top200_capture_root, worker_cache=worker_cache)
     top_failure = _top200_failure(top200_entries)
     top_wait = _top200_priority_wait(top200_entries)
     top_target_missing = bool(
@@ -2725,6 +2760,7 @@ def build_shioaji_public_status(
     runner: CommandRunner = _default_command_runner,
     paths: ShioajiMonitorPaths | None = None,
     timing_ms: dict[str, float] | None = None,
+    worker_cache=None,
 ) -> dict[str, Any]:
     """Return a bounded, allowlisted Shioaji monitoring payload."""
 
@@ -2898,6 +2934,7 @@ def build_shioaji_public_status(
         minute_entries=minute_entries,
         traffic=traffic,
         timing_ms=pipeline_timing_ms if timing_ms is not None else None,
+        worker_cache=worker_cache,
     )
     pipelines.extend(_us_history_pipelines(selected_paths, service=service_states.get("stockagent-shioaji-us-history.service",{})))
     if timing_ms is not None:

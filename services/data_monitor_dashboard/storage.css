@@ -78,3 +78,52 @@
 .storage-operation-stage strong {display:block;font-size:.85rem}.storage-operation-stage p {margin:.2rem 0}
 @media(max-width:850px){.storage-operation-flow{grid-template-columns:1fr}}
 @media(max-width:850px){.storage-operations{padding:.85rem}.storage-operation-summary{grid-template-columns:repeat(2,minmax(0,1fr))}.storage-operation-tasks{grid-template-columns:1fr}.storage-operation-schedule{grid-template-columns:1fr}.storage-operation-schedule small{grid-column:auto}.storage-operation-stat strong{font-size:1.15rem}}
+
+#current-data-schedule .storage-operation-schedule-list { margin: .75rem 0 1rem; }
+#current-data-schedule .storage-operation-schedule { min-width: 0; overflow-wrap: anywhere; }
+#current-data-schedule h3 { font-size: 1rem; margin-block: .9rem .4rem; }
+#current-data-schedule .fleet-overview {margin-block:1rem 1.35rem}
+.fleet-volumes,.fleet-backups,.fleet-dataset-list {display:grid;gap:.7rem;grid-template-columns:repeat(2,minmax(0,1fr))}
+.fleet-volumes {grid-template-columns:repeat(3,minmax(0,1fr))}
+.fleet-node,.fleet-backups p {padding:.8rem 1rem;border:1px solid #284352;border-radius:.75rem;background:#0a1924;min-width:0;overflow-wrap:anywhere}
+.fleet-node h4,.fleet-drive .storage-clock {margin:0}
+.fleet-node:first-child {grid-column:1/-1;display:grid;gap:.75rem;grid-template-columns:repeat(auto-fit,minmax(min(100%,175px),1fr))}
+.fleet-node:first-child h4 {grid-column:1/-1}
+.fleet-drive {display:grid;gap:.2rem;min-width:0;font-size:.85rem;line-height:1.4}
+.fleet-drive .storage-bar {margin-block:.15rem}
+.fleet-drive.fleet-old .storage-clock {color:#ffcd8e}
+.fleet-drive.fleet-old .storage-bar-fill {background:#a57d49}
+.fleet-dataset-list {margin-block:.8rem}
+.fleet-dataset-list .storage-operation-schedule {display:flex;flex-direction:column;align-items:start;gap:0}
+#fleet-work {grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr))}
+#fleet-work .storage-operation-card {min-width:0;overflow-wrap:anywhere}
+#fleet-work .mini-progress {margin-block:.55rem}
+#fleet-work .storage-operation-estimate {line-height:1.55}
+#fleet-work progress {min-width:0}
+#fleet-work .storage-operation-verifying {color:#8ae5cc}
+@media(max-width:850px){
+  .fleet-volumes,.fleet-backups,.fleet-dataset-list {grid-template-columns:1fr}
+  .fleet-node:first-child {grid-template-columns:repeat(auto-fit,minmax(min(100%,150px),1fr))}
+}
+
+#fleet-automation {grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr))}
+#fleet-automation .mini-progress {margin-block:.55rem}
+#fleet-automation .storage-disk-heading {display:flex;align-items:baseline;justify-content:space-between;gap:.35rem;flex-wrap:wrap}
+#fleet-automation .storage-operation-stale {color:#ffcd8e}
+#fleet-work .fleet-handoff {font-size:.84rem;line-height:1.6;color:#c0d6dd;border-top:1px solid #284352;padding-top:.55rem}
+#fleet-work .fleet-handoff strong {margin-right:.5rem;color:#86dfc3}
+#fleet-work .fleet-handoff.fleet-attention strong {color:#ffcd8e}
+.fleet-allocation {padding:.85rem 1rem;border:1px solid #315362;border-radius:.75rem;background:#0a1924;min-width:0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.fleet-allocation .storage-disk-heading {display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:.35rem}
+.fleet-allocation h4,.fleet-allocation p,.allocation-cell dd {margin:0}
+.fleet-allocation .storage-copy {margin-top:.35rem}
+.fleet-allocation .storage-copy strong {font-size:1.12rem;color:#86dfc3}
+.fleet-allocation .allocation-old,.fleet-allocation .allocation-old strong {color:#ffcd8e}
+.allocation-grid {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:.75rem 1.2rem;margin:.9rem 0}
+.allocation-cell dt {color:#abc4d4;font-size:.82rem}
+.allocation-cell dd {color:#e5f3f7;font-size:.97rem;font-weight:600}
+.allocation-cell .storage-bar {margin:.32rem 0 0;height:.35rem}
+.allocation-cell[data-role="unclassified"] .storage-bar-fill {background:#ca9b56}
+.allocation-cell[data-role="protected"] .storage-bar-fill,.allocation-cell[data-role="training"] .storage-bar-fill {background:#8fb3eb}
+.allocation-unknown dd {color:#abc4d4;font-size:.86rem;font-weight:400}
+@media(max-width:740px){.allocation-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:.6rem 1rem}}

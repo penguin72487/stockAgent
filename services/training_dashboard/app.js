@@ -73,6 +73,9 @@
     ["adaptive", "自適應資訊表示 · 期貨第 14 折與現股當沖第 10 折"],
     ["decision_rate", "交易價值與資訊成本 · 期貨第 14 折與現股當沖第 10 折"],
     ["decision_envelope", "完整歷史、表示寬度與訓練速度 · 期貨第 14 折與現股當沖第 10 折"],
+    ["market_jepa", "JEPA 市場狀態預測 · 期貨第 14 折與現股當沖第 10 折"],
+    ["state_control", "市場狀態與持倉控制 · 期貨第 14 折與現股當沖第 10 折"],
+    ["prior_risk", "風險預算與多空方向 · 期貨第 14 折"],
   ];
   const workUnits = {window: "樣本", batch: "批", session: "交易時段", day: "日", row: "筆", epoch: "回合"};
   const markets = {
@@ -311,7 +314,7 @@
     } else setText("queue-counts", "");
     const queueStage = view?.queue_stage;
     const speed = view?.issuer_path_speed;
-    const activeFit = rows.find((row) => (row.full_test_pending || ["adaptive", "decision_rate", "decision_envelope"].includes(row.study)) && row.state === "running");
+    const activeFit = rows.find((row) => (row.full_test_pending || ["adaptive", "decision_rate", "decision_envelope", "market_jepa", "state_control", "prior_risk"].includes(row.study)) && row.state === "running");
     if (activeFit) {
       setText("queue-stage", `第 ${number(activeFit.position)} 組 · ${activeFit.clock} ${activeFit.name} · ${progressText(activeFit)}`);
     } else if (speed && !speed.selected) {

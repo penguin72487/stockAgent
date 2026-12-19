@@ -2573,6 +2573,69 @@ def test_data_monitor_storage_operations_are_sanitized_background_receipts(tmp_p
         server.server_close()
 
 
+def test_storage_preview_keeps_details_lazy_and_refetches_only_new_observation(protocol_server):
+    from playwright.sync_api import sync_playwright, expect
+    from scripts.probe_browser_runtime import browser_profile_launch_options
+    from stockagent.data_sync import storage_monitor
+    from datetime import timedelta
+
+    now = datetime.now(UTC)
+    full = storage_monitor.public_status({})
+    full['generated_at_utc'] = now.isoformat()
+    full["operations"]["observed_at_utc"] = now.isoformat()
+    preview = dict(version=1, nodes=full["nodes"], generated_at_utc=now.isoformat(),
+                   operations={"state": "available", "observed_at_utc": now.isoformat(), "schedules": []})
+    work = dict(version=1, observed=now.isoformat(), jobs=[
+        dict(id="frame", current=4, total=8, state="running", unit="batches", observed=now.isoformat())])
+    data = dict(summary=dict(storage_preview=preview, current_work=work), groups=[], provider_summaries=[],
+                generated_at_utc=now.isoformat())
+    calls = []
+
+    def details(route):
+        calls.append(full["generated_at_utc"])
+        route.fulfill(content_type='application/json', body=json.dumps(full))
+
+    with sync_playwright() as runtime:
+        browser = runtime.chromium.launch(**browser_profile_launch_options('cpu-2d'))
+        try:
+            page = browser.new_page(viewport={"width": 1366, "height": 768})
+            page.clock.install(time=now)
+            errors = []
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            page.route('**/data-monitor/api/**', lambda r: r.fulfill(content_type='application/json', body=json.dumps(data)))
+            page.route('**/data-monitor/api/storage', details)
+            page.goto(f'http://127.0.0.1:{protocol_server.port}/data-monitor/', wait_until='domcontentloaded')
+            expect(page.locator('[data-drive]')).to_have_count(8)
+            expect(page.locator('[data-job] progress')).to_have_attribute("value", "4")
+            assert not calls
+            toggle = page.locator('#acq-storage > summary')
+            with page.expect_response(lambda r: r.url.endswith('/api/storage')):
+                toggle.click()
+            expect(page.locator('#storage-capacities .storage-node')).to_have_count(4)
+            toggle.click()
+            toggle.click()
+            page.clock.fast_forward(11000)
+            page.wait_for_timeout(120)
+            assert len(calls) == 1
+            toggle.click()
+            new = (now + timedelta(seconds=11)).isoformat()
+            data['generated_at_utc'] = preview['generated_at_utc'] = full['generated_at_utc'] = new
+            work['observed'] = work['jobs'][0]['observed'] = new
+            work['jobs'][0]['current'] = 5
+            page.clock.fast_forward(11000)
+            expect(page.locator('[data-job] progress')).to_have_attribute("value", "5")
+            assert len(calls) == 1
+            with page.expect_response(lambda r: r.url.endswith('/api/storage')):
+                toggle.click()
+            assert calls == [now.isoformat(), new]
+            page.clock.fast_forward(60000)
+            page.wait_for_timeout(150)
+            assert len(calls) == 2
+            assert errors == []
+        finally:
+            browser.close()
+
+
 def test_storage_poll_catches_one_late_minute_without_reloading_or_busy_polling(protocol_server):
     from playwright.sync_api import sync_playwright
     from scripts.probe_browser_runtime import browser_profile_launch_options
@@ -2627,6 +2690,11 @@ def test_storage_long_operation_list_is_lazy_and_remains_accessible(protocol_ser
         label='D → E · 已交接封存累計 · 範例來源',
         metrics={'archive_D_reclaimed_bytes':8192},progress={'completed_bytes':100,'total_bytes':100,
         'completed_items':2,'total_items':2,'metric':'bytes','percent':100})
+    # The old and new attempts of the same source share a logical task.
+    # The completed attempt must suppress the older unfinished one.
+    rows[0]['subject'] = 'same-source'
+    rows.append({**rows[0], 'id': 'previous', 'state': 'waiting', 'complete_evidence': False,
+                 'observed_at_utc': '2020-01-01T00:00:00Z'})
     payload['operations'] = {'contract': 'stockagent.storage_operations.v1', 'read_only': True,
         'state': 'available', 'observed_at_utc': now, 'summary': {}, 'tasks': rows,
         'overall_eta': {'state': 'unknown'}, 'flow': [], 'schedules': []}
@@ -2650,8 +2718,8 @@ def test_storage_long_operation_list_is_lazy_and_remains_accessible(protocol_ser
             page.locator('#storage-operation-other-tasks > button').click()
             expect(page.locator('#storage-operation-other-tasks > article')).to_have_count(200)
             page.locator('#storage-operation-other-tasks > button').click()
-            expect(page.locator('#storage-operation-other-tasks > article')).to_have_count(244)
-            expect(page.locator('[data-operation="task-0"]')).to_contain_text('目前保存在 E 的封存')
+            expect(page.locator('#storage-operation-other-tasks > article')).to_have_count(243)
+            expect(page.locator('[data-operation="task-0"], [data-operation="previous"]')).to_have_count(0)
             first = page.locator('#storage-operation-other-tasks [data-operation-detail]').first
             first.locator('summary').click()
             assert first.evaluate('(node) => node.open')
@@ -2660,9 +2728,9 @@ def test_storage_long_operation_list_is_lazy_and_remains_accessible(protocol_ser
             rows[0]['progress'].update(completed_bytes=50,total_bytes=50,completed_items=1,total_items=1)
             page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
             expect(page.locator('#storage-operation-other-tasks > article').first).to_contain_text('已更新的工作狀態')
-            expect(page.locator('#storage-operation-other-tasks > article')).to_have_count(244)
+            expect(page.locator('#storage-operation-other-tasks > article')).to_have_count(243)
             expect(first).to_have_attribute('open', '')
-            expect(page.locator('[data-operation="task-0"]')).to_contain_text('50 B')
+            expect(page.locator('[data-operation="task-0"], [data-operation="previous"]')).to_have_count(0)
             expect(page.locator('[data-storage-progress-badge]')).to_contain_text('8 KiB')
             page.locator('#storage-operations-more > summary').click()
             expect(page.locator('#storage-operation-other-tasks > article')).to_have_count(0)
@@ -2678,19 +2746,20 @@ def test_storage_stage_timeline_is_visible_scoped_and_expires_on_desktop_and_mob
 
     payload = storage_monitor.public_status({})
     flow = [
-        {'id': 'e_copy', 'label': 'E 複製讀回', 'state': 'completed'},
+        {'id': 'd_new', 'label': 'D 已提交', 'state': 'completed'},
         {'id': 'publish', 'label': 'D 來源封存', 'state': 'running',
          'known_current_step_completion_at_utc': '2026-11-05T10:30:00Z'},
-        {'id': 'e_handoff', 'label': '來源交接', 'state': 'running', 'unassessed_source_count': 24,
+        {'id': 'head_handoff', 'label': '來源交接', 'state': 'running', 'unassessed_source_count': 24,
          'known_current_step_completion_at_utc': '2026-11-05T10:32:00Z'},
-        {'id': 'nas', 'label': 'NAS 讀回', 'state': 'blocked',
+        {'id': 'nas', 'label': 'NAS 讀回', 'state': 'blocked'},
+        {'id': 'daily_merge', 'label': '增量合併', 'state': 'blocked',
          'next_check_at_utc': '2026-11-05T10:31:00Z'},
     ]
     payload['operations'] = {'contract': 'stockagent.storage_operations.v1', 'read_only': True, 'state': 'available',
         'observed_at_utc': datetime.now(UTC).isoformat(), 'summary': {}, 'tasks': [],
         'overall_eta': {'state': 'unknown'}, 'flow': flow, 'schedules': []}
     payload['operations']['tasks'] = [{
-        'kind':'workspace_worker_handoff', 'label':'封存程式交接', 'state':'waiting',
+        'id':'handoff','kind':'workspace_worker_handoff', 'label':'封存程式交接', 'state':'waiting',
         'phase':'workspace_worker_wait', 'phase_label':'等候交鎖', 'reason':'新版已排隊',
         'progress':{}, 'metrics':{}, 'eta':{}}, {
         'kind':'migration_publication', 'label':'FinMind', 'state':'running', 'subject':'finmind-free',
@@ -2724,7 +2793,9 @@ def test_storage_stage_timeline_is_visible_scoped_and_expires_on_desktop_and_mob
                     body=json.dumps(payload)))
                 page.goto(f'http://127.0.0.1:{protocol_server.port}/data-monitor/', wait_until='domcontentloaded')
                 timeline = page.locator('#storage-phase-timeline')
-                expect(timeline.locator('tr')).to_have_count(4)
+                expect(timeline.locator('tr')).to_have_count(3)
+                expect(timeline).not_to_contain_text('NAS 讀回')
+                expect(timeline).not_to_contain_text('D 已提交')
                 page.locator('#acq-storage > summary').click()
                 timeline.scroll_into_view_if_needed()
                 expect(timeline).to_be_visible()
@@ -2739,12 +2810,12 @@ def test_storage_stage_timeline_is_visible_scoped_and_expires_on_desktop_and_mob
                 first_row = timeline.locator('tr').first
                 assert first_row.locator('td').last.bounding_box()['width'] > first_row.locator('th').bounding_box()['width']
                 assert not page.locator('#storage-operation-schedules').evaluate('(node) => node.open')
-                expect(timeline.locator('tr').nth(1)).to_contain_text('18:30')
-                expect(timeline.locator('tr').nth(1)).to_contain_text('整階段及後續步驟待估')
-                expect(timeline.locator('tr').nth(2)).to_contain_text('24 個來源待確認交接')
-                expect(timeline.locator('tr').nth(2)).to_contain_text('18:32')
-                expect(timeline.locator('tr').nth(2)).to_contain_text('整階段待估')
-                expect(timeline.locator('tr').nth(3)).to_contain_text('不是完成時間')
+                expect(timeline.locator('tr').nth(0)).to_contain_text('18:30')
+                expect(timeline.locator('tr').nth(0)).to_contain_text('整階段及後續步驟待估')
+                expect(timeline.locator('tr').nth(1)).to_contain_text('24 個來源待確認交接')
+                expect(timeline.locator('tr').nth(1)).to_contain_text('18:32')
+                expect(timeline.locator('tr').nth(1)).to_contain_text('整階段待估')
+                expect(timeline.locator('tr').nth(2)).to_contain_text('不是完成時間')
                 focus = page.locator('#storage-operations-focus')
                 expect(focus).to_contain_text('等候交鎖')
                 expect(focus).to_contain_text('新版已排隊')

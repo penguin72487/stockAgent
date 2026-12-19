@@ -1340,25 +1340,749 @@
     }));
   }
 
+  // One bounded projection per source, reused by the compact view and the details below.
+  const fleet = {work: null, groups: null, snapshotAt: 0, groupsAt: 0, failed: false};
+  const overview = id => document.getElementById("fleet-" + id);
+  const workLabels = {
+    routed: "Binance／OKX 歷史差異", cold: "E 槽其他規格歷史分片", frame: "獨立冷分片",
+    reclaim: "D 槽重複副本回收", e_reclaim: "E 工作卷累計回收（WSL）", finmind_reclaim: "D 槽 FinMind 舊件回收",
+    regenerated: "D 槽重生整檔回收", pack_review: "D 槽舊封裝換版與回收", head_review: "其他現行版本的保留核對",
+    export_dedup: "D 槽匯出暫存去重",
+    finmind: "FinMind 正式主版", inventory: "資料清冊", reader: "指定版本取件",
+    partition: "自然分片", drive: "Google Drive 每日備份", tw: "台股公開資料發布",
+    cutover: "正式讀者切換", adopt: "主版交接", migration: "架構整合與監測",
+  };
+  const workUnits = {tables: "個目錄", batches: "批", files: "檔", objects: "個物件",
+    datasets: "個資料集", rows: "列", bytes: ""};
+  const workStates = {running: "執行中", verifying: "驗證中", waiting: "等待中", blocked: "受阻"};
+  const waitReasons = {capacity: "等待足夠空間", reader: "等待讀者完成交接", source: "等待來源更新",
+    worker: "等待執行者", authorization: "等待授權", verification: "等待驗證", schedule: "等待原排程",
+    idle: "等待服務空檔", changed: "來源已變動，等待重新核對", publication: "等待主版發布",
+    dependency: "等待前置批次驗收", transfer: "等待傳輸", evidence: "等待收據", private: "等待私有資料確認",
+    locks: "尚未同時取得本批所需的鎖", owner: "原作業仍在使用本批資料", backup: "尚缺本批備份驗證",
+    pins: "仍有訓練或服務指定舊版本", implementation: "尚需完成自動接手程式",
+    identity: "需重核檔案身分與內容", approval: "需要授權", scan: "尚需核對本批範圍"};
+  const reviewRow = row => row.id === "pack_review" || row.id === "head_review";
+  const reviewReasons = {replace: "舊指標待切換", newpack: "新包驗證中",
+    delta: "只保留差異", adopted: "原件已由新包接手"};
+  const handoffLabels = {running: "自動執行中", armed: "已排程接手", blocked: "自動化受阻",
+    manual: "需人工接手", unconfirmed: "接手待核"};
+  function isPublisherSwitch(row) {
+    return row.id === "adopt" && row.unit === "datasets" && row.total === 4;
+  }
+  function handoffLabel(row) {
+    if (reviewRow(row) && row.state === "completed") return "相依已核";
+    if (isPublisherSwitch(row)) {
+      if (row.state === "waiting" && ["dependency", "idle"].includes(row.reason)) return "已排程接手";
+      if (row.state === "verifying") return "自動核驗中";
+      if (row.state === "blocked") return "自動化受阻";
+    }
+    if (row.id === "e_reclaim" && row.backup_state === "running" && !row.automation &&
+        !outOfDate(row.backup_observed)) return "備份自動執行中";
+    if (!Object.hasOwn(handoffLabels, row.automation)) return "";
+    if (row.automation === "manual" && row.reason === "implementation") return "待開發";
+    if (row.automation === "armed" && !row.next) return "條件式接手";
+    if (row.automation === "running" && row.state === "verifying") return "自動核驗中";
+    return handoffLabels[row.automation];
+  }
+  const workRank = {running: 0, verifying: 1, blocked: 2, waiting: 3, completed: 4};
+  function latestRows(rows, keyOf, timeOf) {
+    const latest = new Map();
+    for (const row of rows) {
+      const key = keyOf(row);
+      if (!key) continue;
+      const previous = latest.get(key);
+      if (!previous || (Date.parse(timeOf(row)) || 0) >= (Date.parse(timeOf(previous)) || 0)) latest.set(key, row);
+    }
+    return [...latest.values()];
+  }
+  function latestTasks(rows) {
+    // Deduplicate *before* summing reclaimed bytes, including completed receipts.
+    // Separate datasets never suppress each other. Unscoped tasks keep their receipt identity.
+    const key = row => row.subject ? JSON.stringify([row.node_id, row.kind, row.subject]) : row.id || row;
+    return latestRows(rows, key, row => row.observed_at_utc);
+  }
+  function activeTasks(current) {
+    const represented = new Map((fleet.work?.jobs || []).map(row => [row.id, row.observed]));
+    const taifex = fleet.work?.jobs?.some(row => row.id === "adopt" && row.unit === "files");
+    return current.filter(row => {
+      if (row.complete_evidence || row.state === "completed" || row.historical_only) return false;
+      const same = row.kind === "migration_publication" && row.subject === "local-tw-public" ? "tw"
+        : row.kind === "migration_publication" && row.subject === "finmind-free" ? "finmind"
+        : row.kind === "migration_publication" && row.subject === "local-taifex-public-history" ? (taifex ? "adopt" : "taifex")
+        : row.kind === "drive_history" || row.kind === "drive_history_job" ? "drive" : null;
+      const authoritative = represented.get(same) || fleet.work?.observed;
+      return !same || !authoritative || Date.parse(row.observed_at_utc) > Date.parse(authoritative);
+    });
+  }
+  const storageAmount = n => n < 1000000 ? bytes(n) : (n / 1e9).toLocaleString("zh-TW", {maximumFractionDigits: 3}) + " GB";
+  // Cumulative receipt boundary of the standard E batches, never a displayed progress value.
+  const standardBatchBoundaryBytes = 905097887744;
+  function jobWaitReason(row, measured) {
+    if (row.id === "finmind" && row.reason === "capacity") return "工作區索引容量不足，待切換清冊讀取方式";
+    if (["regenerated", "pack_review", "head_review", "finmind_reclaim"].includes(row.id) && row.reason === "evidence")
+      return "缺少有效的最新收據，已暫停估算";
+    if (reviewRow(row)) {
+      if (row.automation === "unconfirmed") return "最新收據不一致，換版進度待核";
+      if (Object.hasOwn(reviewReasons, row.reason)) return reviewReasons[row.reason];
+      if (Object.hasOwn(waitReasons, row.reason)) return waitReasons[row.reason];
+      if (measured && row.current === row.total) return "相依核對完成，釋放量依雙端紀錄計算";
+      return row.id === "pack_review" ? "待比對封裝成員摘要與指定版本" : "待確認其餘正式指標、訓練與備份引用";
+    }
+    if (row.id === "regenerated") {
+      if (row.reason === "publication") return "等待四個來源的發布程式換代，再核對原件與備份";
+      if (row.reason === "reader") return "等正式讀者解除對整檔的引用，再核對兩端";
+      if (row.state === "verifying") return "正在核對換代後的檔案身分與原件";
+      return "待核對雙端處置條件及讀者相依";
+    }
+    if (row.id === "finmind_reclaim") {
+      if (row.reason === "idle") return "四來源已換版，等原儲存工作結束後自動保護 300 份還原來源";
+      if (row.reason === "worker") return "等原換版排程確認十二檔與正式讀者，接著核對 311 件";
+      if (row.reason === "publication") return "六份備份已驗，等四個來源換代核實後接手";
+      if (row.reason === "pins") return "已保護 300 份還原來源，仍須完成雙端處置";
+      if (row.state === "verifying") return "正在核對 300 份還原來源、正式讀者及舊件身分";
+    }
+    if (isPublisherSwitch(row)) {
+      if (row.state === "waiting" && row.reason === "dependency") return "等 D 槽雙端回收程序結束，再核對結案紀錄";
+      if (row.state === "waiting" && row.reason === "idle") return "等儲存服務交出發布權";
+      if (row.state === "verifying") return "正核對發布程式與正式讀取端";
+      if (row.state === "blocked") return row.reason === "changed" ? "版本有變動，須重核受影響的資料源" : "缺少有效的換代收據，須核實目前版本";
+    }
+    if (row.automation === "unconfirmed") return "收據不一致，需重新核對執行狀態";
+    if (row.id === "reclaim" && row.reason === "locks") return "29 把鎖尚未同時可用";
+    if (row.id === "reclaim" && row.state === "blocked" && row.reason === "changed" && row.stopped)
+      return "發布狀態已變動，須重核本批副本的相依關係";
+    if (row.id === "frame" && row.total === 29 && row.unit === "objects") {
+      if (row.reason === "owner") return "未確認備份程序仍在執行";
+      if (row.reason === "worker") return "等候現有上傳作業交接";
+      if (row.state === "running") return "按封裝逐包備份與核對";
+    }
+    if (row.id === "reclaim" && row.state === "blocked" && row.reason === "verification" && row.stopped)
+      return "雙端核對未通過，已停止本批回收";
+    if (row.id === "e_reclaim" && row.reason === "reader") {
+      if (row.state === "waiting" && row.unit === "bytes" && measured &&
+          row.released_bytes >= standardBatchBoundaryBytes && row.current < row.total) {
+        return "其餘資料包含其他規格和受保護的分片，須逐批交接讀取端後再回收";
+      }
+      return "剩餘資料須分批切換讀取端，確認後再回收";
+    }
+    if (row.id === "reclaim" && row.state === "blocked" && row.reason === "dependency") {
+      return "下一批須核對 Windows 和 WSL 的同一份副本及獨立紀錄";
+    }
+    if (row.id === "reclaim" && row.state === "waiting" && row.reason === "worker") {
+      return "儲存或備份作業尚未交接。交接後從上次收據接續，只處理未完成的副本";
+    }
+    if (row.id === "reclaim" && row.reason === "worker") return "等待儲存與備份作業交接，再核對兩端副本";
+    if (row.id === "finmind_reclaim" && row.state === "blocked") {
+      if (row.reason === "dependency") return "待確認還原來源保留、正式讀取端與 Windows 同檔獨占檢查";
+      if (row.reason === "changed") return "主版或舊件身分變動，需重核差異";
+    }
+    if (row.id === "finmind_reclaim" && row.reason === "reader") return "待查明哪些服務或訓練仍在讀取舊件";
+    return waitReasons[row.reason] || (row.state === "blocked" ? "等待解除阻擋"
+      : row.state === "waiting" ? "等待執行條件" : "等待可量測的速度");
+  }
+  // Always render the observed timer, worker and receipt independently.
+  // A fresh monitoring timer is not evidence of a deletion job.
+  function outOfDate(value, limit = 300000) {
+    const at = Date.parse(value);
+    const age = Date.now() - at;
+    return !Number.isFinite(age) || age > limit || age < -30000;
+  }
+  function scheduleOld() {
+    return fleet.scheduleFailed || !fleet.automation || outOfDate(fleet.automation.observed);
+  }
+  function handoff(row, stale) {
+    const note = (label, detail, attention = false) => {
+      const line = make("p", "fleet-handoff" + (attention ? " fleet-attention" : ""));
+      line.append(make("strong", "", label), document.createTextNode(" " + detail));
+      return line;
+    };
+    if (stale) return note("觀測過期", "需取得新收據才能確認進度。", true);
+    if (reviewRow(row) && row.state === "completed") return null;
+    if (isPublisherSwitch(row)) {
+      if (row.state === "blocked") return note("需要接手", "請先核對 D 槽兩端的交易紀錄與版本。", true);
+      if (row.state === "verifying" || (row.state === "waiting" && ["dependency", "idle"].includes(row.reason)))
+        return note(row.state === "verifying" ? "正在核對" : "會自動接續", "涵蓋 Binance 行情、公開歷史、OKX 和 Bybit，避免重建退役整檔。");
+    }
+    if (row.id === "e_reclaim" && row.reason === "backup" && !row.automation) {
+      return note("回收待核", "備份完成後仍須核對讀取端與保留版本，才會計入釋放量。", true);
+    }
+    if (row.automation === "armed") {
+      const next = Date.parse(row.next);
+      const when = Number.isFinite(next) ? (next > Date.now()
+        ? "下次檢查 " + date(row.next) + "。" : "已到檢查時間，等待本次收據。") : "";
+      return note("會自動接續", when + "符合條件後由原作業接手，無需重發。");
+    }
+    if (row.automation === "blocked" && row.id === "reclaim" && row.stopped)
+      return note("停止於 " + sampleTime(row.stopped), "須核對 Windows 與 WSL 兩端的檔案與操作紀錄。", true);
+    if (row.automation === "blocked") return note("自動化受阻", "須先解除上述阻擋，再核實接手狀態。", true);
+    if (row.automation === "manual") return note("需接手", "尚未確認可自動繼續。", true);
+    if (row.automation === "unconfirmed") return note("待確認", "暫停判讀自動化與完成時間。", true);
+    if (["running", "verifying"].includes(row.state)) return note("正在執行", "由現有作業接續。");
+    const observer = !scheduleOld() && fleet.automation.observer?.timer;
+    if (row.id === "inventory" && row.reason === "evidence") {
+      const count = known(row.total) && known(row.current) && row.total > row.current
+        ? "缺 " + number(row.total - row.current) + " 份物件證據。" : "";
+      return observer ? note("自動核對", count + "須補齊原件對照，清冊更新後由排程重新核對。")
+        : note("排程待核", count + "需核對觀測服務並補齊原件對照。", true);
+    }
+    if (row.id === "reclaim" && ["worker", "dependency"].includes(row.reason)) {
+      return note("待交接核對", "原作業交接後須核對 29 把鎖、兩端副本和獨立紀錄。這次核對不會自動刪檔。", true);
+    }
+    if (["pack_review", "head_review"].includes(row.id))
+      return note("自動核對相依", "進度按具直接證據的項目計算。每次索引封口後核對，實際回收另計。");
+    if (["regenerated", "finmind_reclaim"].includes(row.id) && row.automation === "armed")
+      return note("會自動接續", "由原程序完成交接後觸發驗證，毋須重發。");
+    if (row.id === "finmind_reclaim" && ["reader", "dependency", "changed"].includes(row.reason)) {
+      return note("需人工接手", "完成舊件核對後，才能啟用回收。", true);
+    }
+    if (row.id === "e_reclaim" && row.reason === "reader") {
+      return note("等讀取端交接", "每批核實指定版本與使用端後，才可釋放對應空間。", true);
+    }
+    if (row.reason === "authorization") return note("需人工接手", "取得授權後才可接續。", true);
+    return null;
+  }
+  function automationCard(id, label, badge, detail, trigger, stamp, tone, progress) {
+    const card = make("article", "storage-operation-card");
+    card.dataset.automation = id;
+    const title = make("div", "storage-disk-heading");
+    title.append(make("h4", "", label), make("span", "storage-state storage-operation-" + tone, badge));
+    card.append(title);
+    if (progress && known(progress.current) && known(progress.total) &&
+        progress.total > 0 && progress.current <= progress.total) {
+      const {current, total, unit} = progress;
+      const track = make("div", "mini-progress");
+      const bar = make("progress");
+      bar.setAttribute("aria-label", label + "本步進度");
+      bar.max = total;
+      bar.value = current;
+      track.append(bar, make("span", "", (100 * current / total).toFixed(1) + "%"));
+      card.append(make("p", "storage-operation-amount", number(current) + "／" + number(total) + " " + unit), track);
+    }
+    card.append(make("p", "storage-copy", detail));
+    if (trigger) card.append(make("p", "storage-operation-estimate", trigger));
+    if (stamp) card.append(make("p", "storage-clock", "上次收據 " + sampleTime(stamp)));
+    return card;
+  }
+  function recurring(id, job, stale) {
+    const drive = id === "drive";
+    const name = drive ? "Google Drive 封裝備份" : "每日 Git";
+    if (stale || !job) {
+      return automationCard(id, name, "觀測待更新", "暫停判讀服務與下次排程。", "", job?.observed, "stale");
+    }
+    const next = Date.parse(job.next);
+    const when = job.timer === true
+      ? (next > Date.now() ? "下次自動檢查 " + date(job.next) : "計時器已啟用，下次時間待更新")
+      : (job.timer === false ? "計時器未啟用，需核對排程" : "尚未確認計時器狀態");
+    const trigger = when + (drive && job.path ? "。新封裝到位時也會檢查。" : "");
+    const receiptOld = job.unavailable || !job.status ||
+      outOfDate(job.observed, (drive ? 6 * 60 + 5 : 25 * 60) * 60000) ||
+      (drive && Date.parse(job.check_due) + 300000 < Date.now());
+    const active = job.active === true;
+    const messages = drive ? {
+      attention: "驗證證據有缺口，須確認備份清冊及原封裝。",
+      pending: known(job.pending) ? "待處理 " + number(job.pending) + " 項。" : "尚有待處理封裝。",
+      caught_up: "目前沒有待處理封裝。持續監看新增或更新的版本。",
+    } : {
+      missing_tools: "上次測試環境缺少 tools 模組" + (known(job.errors) ? "，收集測試時有 " + number(job.errors) + " 個錯誤" : "") +
+        "。下次檢查須驗證同版工具及完整測試，通過後才能發布。",
+      tests_failed: "測試未通過，須修正候選版本。排程仍會重新檢查。",
+      failed: "上次執行失敗，須查明失敗步驟。",
+      deferred: "上次發布延後，須核對發布條件。",
+      review_pending: "需人工確認發布範圍。",
+      pushed: "下次檢查程式異動，測試通過後才可發布。",
+      up_to_date: "等待新的程式異動。",
+    };
+    const detail = active ? "原服務正在執行，等本次結果。" : receiptOld
+      ? (job.unavailable || !job.status ? "未取得可核對的結果。" : "結果已過期，需取得新收據。")
+      : (Object.hasOwn(messages, job.status) ? messages[job.status] : "上次結果待確認。");
+    const blocked = !active && !receiptOld &&
+      ["attention", "tests_failed", "missing_tools", "deferred", "failed", "review_pending"].includes(job.status);
+    const recheck = !drive && job.timer && ["missing_tools", "tests_failed", "deferred"].includes(job.status);
+    const badge = active ? "自動執行中" : blocked ? (recheck ? "上次受阻，排程複檢" : "需人工處理") : receiptOld ? "收據待更新"
+      : !job.timer ? "排程待核" : drive && job.path ? "定時及事件觸發" : "定時檢查";
+    return automationCard(id, name, badge, detail, trigger, job.observed,
+      active ? "running" : blocked || !job.timer || receiptOld ? "blocked" : "running");
+  }
+  function tickCard(job, stale) {
+    const label = "台指期逐筆" + (known(job.attempt) && job.attempt > 0 ? " · 第 " + number(job.attempt) + " 次" : "");
+    if (stale || job.unavailable || (job.observed && outOfDate(job.observed))) {
+      return automationCard("taifex", label, "觀測待更新",
+        job.unavailable ? "尚無可配對的工作與收據。" : "觀測已過期，進度與預估暫停。", "", job.observed, "stale");
+    }
+    const phases = {routing: "分流與計算內容摘要", packing: "封裝異動項目", install: "安裝已封裝的批次",
+      verifying: "驗證來源與封裝", inventory: "核對及提交清冊", processing: "處理逐筆資料"};
+    const waits = {capacity: "等待 D 槽空間", turn: "等待 D 槽發布權", owner: "等待來源寫入者交接",
+      queued: "等待原工作佇列", retry: "前次未完成，等待重試條件", readback: "需核對還原證據", scratch: "等待暫存空間歸還"};
+    const running = job.state === "running";
+    const automatic = ["capacity", "turn"].includes(job.state) ||
+      (job.owner && ["owner", "queued", "retry"].includes(job.state));
+    const phase = Object.hasOwn(phases, job.phase) ? phases[job.phase] : "處理逐筆資料";
+    const detail = running ? "正在" + phase + "。進度只涵蓋本步，正式發布須另驗。"
+      : (Object.hasOwn(waits, job.state) ? waits[job.state] : "需核對作業狀態");
+    const next = running ? "原服務接續，完成時間待估。" : automatic
+      ? (Date.parse(job.retry_after) > Date.now() ? "最早重試 " + date(job.retry_after) : "由原服務在條件滿足後接續。")
+      : "需確認原作業與接手條件。";
+    return automationCard("taifex", label, running ? "自動執行中" : automatic ? "自動等候" : "待核對",
+      detail, next, job.observed, running || automatic ? "running" : "blocked",
+      running && {current: job.current, total: job.total, unit: job.unit === "files" ? "檔" : "項"});
+  }
+  function verifyCard(job, stale) {
+    const title = "冷分片指定版本核驗";
+    const progress = {current: job.done, total: job.total, unit: "個版本"};
+    if (stale || job.unavailable || outOfDate(job.observed) || job.state === "unconfirmed") {
+      return automationCard("cold_verify", title, "觀測待更新", job.state === "unconfirmed"
+        ? "未確認執行者，須核對原工作。" : "收據過期或無法核對，預估暫停。", "", job.observed, "stale", progress);
+    }
+    const active = job.state === "running";
+    const failed = {worker_failed: "工作失敗", stopped: "工作已停止", timed_out: "執行逾時",
+      invalid_progress: "進度與收據不符", changed_input: "待驗內容已變動"};
+    const detail = number(job.groups_done) + "／" + number(job.groups_total) + " 組" +
+      (job.batch ? " · " + job.batch : "") + "。另沿用 " + number(job.reused) +
+      " 個已驗版本。僅核對內容，釋放量見 E 工作卷。";
+    const end = Date.parse(job.observed) + 1000 * job.eta_seconds;
+    const reason = Object.hasOwn(failed, job.reason) ? failed[job.reason] : "核驗受阻";
+    const next = !active ? reason + "，需檢查原工作。" : known(job.eta_seconds) && end > Date.now()
+      ? "本次核驗預估完成 " + date(end) : "本次核驗完成時間待估。";
+    return automationCard("cold_verify", title, active ? "自動執行中" : "需人工處理",
+      detail, next, job.observed, active ? "running" : "blocked", progress);
+  }
+  function renderAutomation() {
+    const target = overview("automation");
+    if (!target) return;
+    const data = fleet.automation;
+    const stale = scheduleOld();
+    overview("automation-clock").textContent = !data ? "尚無有效排程收據。"
+      : (stale ? "觀測過期或更新失敗，保留最近收據 " : "排程觀測 ") + sampleTime(data.observed) +
+        " · 台北時間。下次檢查時間不代表完成時間。";
+    const cards = [];
+    if (data?.cold_verify) cards.push(verifyCard(data.cold_verify, stale));
+    if (data?.taifex) cards.push(tickCard(data.taifex, stale));
+    cards.push(recurring("drive", data?.drive, stale), recurring("git", data?.git, stale));
+    target.replaceChildren(...cards);
+  }
+
+  function reviewDetails(card, row) {
+    const fields = ["candidate_objects", "candidate_bytes", "released_objects", "released_bytes",
+      "verified_objects", "verify_total"];
+    if (!fields.every(k => known(row[k])) || row.released_objects > row.candidate_objects ||
+        row.released_bytes > row.candidate_bytes || row.verified_objects > row.verify_total) return;
+    const add = (name, title, n, total, suffix) => {
+      const id = "migration-" + row.id + "-" + name;
+      const amount = make("p", "storage-operation-amount",
+        title + " " + number(n) + "／" + number(total) + " 件" + suffix);
+      amount.id = id + "-amount";
+      card.append(amount);
+      if (!total) return;
+      const track = make("div", "mini-progress");
+      const bar = make("progress");
+      bar.id = id + "-progress";
+      bar.setAttribute("aria-labelledby", amount.id);
+      bar.max = total; bar.value = n;
+      track.append(bar, make("span", "", (100 * n / total).toFixed(1) + "%"));
+      card.append(track);
+    };
+    if (row.verify_total) add("verify", "新版已驗", row.verified_objects, row.verify_total, "");
+    if (row.candidate_objects) {
+      add("release", "雙端配對已釋放", row.released_objects, row.candidate_objects, " · " + storageAmount(row.released_bytes));
+      card.append(make("p", "storage-copy", "換版候選 " + storageAmount(row.candidate_bytes) +
+        " · 待釋放 " + storageAmount(row.candidate_bytes - row.released_bytes)));
+    } else {
+      card.append(make("p", "storage-copy", "目前沒有可替換的舊件，已釋放 " + storageAmount(row.released_bytes)));
+    }
+  }
+  function jobCard(row, stale) {
+    const eWorkspace = row.id === "e_reclaim" && row.unit === "bytes";
+    const finlabFiles = row.id === "migration" && row.unit === "files";
+    const historyTables = row.id === "reader" && row.unit === "tables";
+    const card = make("article", "storage-operation-card");
+    card.dataset.job = row.id;
+    const title = make("div", "storage-disk-heading");
+    const transferBatch = historyTables && row.reason === "transfer";
+    const prefixBackup = row.id === "frame" && row.total === 29 && row.unit === "objects";
+    const label = prefixBackup ? "E 歷史前段備份至 Google Drive"
+      : finlabFiles ? "資料分流與內容核對"
+      : transferBatch ? "E 工作卷本批回收"
+      : historyTables ? "歷史指定版本抽驗"
+      : isPublisherSwitch(row) ? "加密資料發布換代"
+      : row.id === "adopt" && row.unit === "datasets" ? "主版交接"
+      : row.id === "adopt" && row.unit === "files" ? "台指期主版交接" : workLabels[row.id];
+    title.append(make("h4", "", label), make("span", "storage-state storage-operation-" +
+      (stale ? "stale" : row.state), stale ? "上次觀測" : handoffLabel(row) || workStates[row.state]));
+    const metric = row.unit === "bytes" ? bytes : number;
+    const amount = known(row.current) ? metric(row.current) : "未回報";
+    const total = known(row.total) && row.total > 0 ? metric(row.total) : "總量待核";
+    const measured = known(row.current) && known(row.total) && row.total > 0 && row.current <= row.total
+      && (!eWorkspace || (row.released_bytes === row.current && row.bytes === row.total));
+    const track = make("div", "mini-progress");
+    const progress = make("progress");
+    progress.id = "migration-" + row.id + "-progress";
+    progress.setAttribute("aria-label", label + (reviewRow(row) ? "相依核對進度" : "進度"));
+    const percent = make("span", "", measured ? (100 * row.current / row.total).toFixed(1) + "%" : "待估");
+    percent.id = "migration-" + row.id + "-percent";
+    if (measured) { progress.max = row.total; progress.value = row.current; }
+    track.append(progress, percent);
+    const unit = historyTables ? "張表" : workUnits[row.unit];
+    let amountText = measured ? amount + "／" + total + " " + unit
+      : amount + " " + unit + " · " + total;
+    if (eWorkspace) {
+      amountText = measured
+        ? "已釋放 " + storageAmount(row.released_bytes) + " · 尚餘 " + storageAmount(row.total - row.released_bytes)
+        : "釋放量待核對";
+    }
+    if (reviewRow(row)) amountText = "相依已核 " + amountText;
+    card.append(title, make("p", "storage-operation-amount", amountText), track);
+    const facts = [];
+    if (row.id === "cold") {
+      if (known(row.bytes)) facts.push("已核實原件範圍 " + storageAmount(row.bytes));
+      if (measured) facts.push("尚餘 " + number(row.total - row.current) + " 批，待覆核與等待相依項目未分列");
+    } else if (["pack_review", "head_review"].includes(row.id) && known(row.bytes)) {
+      facts.push("清冊基線 " + storageAmount(row.bytes) + "，範圍可能重疊，回收另計");
+    } else if (known(row.bytes)) facts.push("回收候選總量 " + storageAmount(row.bytes));
+    if (eWorkspace) {
+      if (known(row.backup_done) && known(row.backup_total) && row.backup_total > 0 &&
+          row.backup_done <= row.backup_total) {
+        const last = stale || row.backup_state === "stale" ||
+          (row.backup_observed && outOfDate(row.backup_observed, known(row.reader_tables) && row.backup_state === "completed" ? 2100000 : 300000));
+        facts.push((last ? "上次備份觀測 " : "歷史封裝備份 ") +
+          number(row.backup_done) + "／" + number(row.backup_total) + " 包");
+      }
+      if (!stale && known(row.protected_bytes) && known(row.reader_bytes) && known(row.reader_tables)) {
+        facts.push("受保護 " + storageAmount(row.protected_bytes),
+          "待交接 " + number(row.reader_tables) + " 張表（" + storageAmount(row.reader_bytes) + "）");
+      }
+      facts.push("僅計 WSL 內實際釋放的空間。Windows E 槽映像檔是否縮小仍需另行確認。");
+    } else if (!reviewRow(row) && known(row.released_bytes)) facts.push("實際釋放 " + storageAmount(row.released_bytes));
+    if (row.id === "reclaim" && row.unit === "files" && measured) {
+      const left = known(row.bytes) && known(row.released_bytes) && row.bytes >= row.released_bytes
+        ? "，候選 " + storageAmount(row.bytes - row.released_bytes) : "";
+      facts.push("尚餘 " + number(row.total - row.current) + " 檔" + left);
+    }
+    if (row.id === "export_dedup") facts.push("按本批核對的檔名計數，含保留的母檔。釋放量與 D 槽副本回收分列。");
+    if (prefixBackup) facts.push("每個物件為一個封裝。核對雲端內容後另驗實際回收量。");
+    if (transferBatch) facts.push("本批按表數計算，釋放容量見 E 工作卷累計。");
+    if (facts.length) card.append(make("p", "storage-copy", facts.join(" · ")));
+    if (reviewRow(row)) reviewDetails(card, row);
+    let estimate = jobWaitReason(row, measured);
+    const [low, high] = row.eta_seconds || [];
+    const start = Date.parse(row.observed);
+    if (stale) estimate = "觀測逾時或更新失敗，預估暫停";
+    else if (row.automation === "unconfirmed") estimate += "，暫停估算";
+    else if (reviewRow(row) && row.state === "completed") estimate += "。";
+    else if (eWorkspace && row.state === "running") {
+      estimate = measured ? "正在逐表回收。本批以外的資料仍須分批核對，整體完成時間待估。"
+        : "本次釋放量待核對，暫停估算";
+    } else if (transferBatch && row.state === "blocked") estimate = "本批回收受阻，完成時間待估";
+    else if (["running", "verifying"].includes(row.state) && known(low) && known(high) && high >= low) {
+      const left = start + low * 1000, right = start + high * 1000;
+      const windowText = Date.now() > right ? "已過預估時間，等待新收據"
+        : "預估完成 " + date(left) + (date(left) === date(right) ? "" : " 至 " + date(right));
+      estimate = reviewRow(row) && row.reason ? estimate + " · " + windowText : windowText;
+    } else if (transferBatch && row.state === "running") estimate = "逐表回收中，完成時間待估";
+    else estimate += "，完成時間待估";
+    if (transferBatch && row.state === "running" && !stale) estimate = "僅限本批 · " + estimate;
+    if (finlabFiles) estimate = "僅限分流與雜湊這一步 · " + estimate;
+    const eta = make("p", "storage-operation-estimate", estimate);
+    eta.id = "migration-" + row.id + "-eta";
+    const next = handoff(row, stale);
+    card.append(eta);
+    if (next) card.append(next);
+    card.append(make("p", "storage-clock", "觀測 " + sampleTime(row.observed)));
+    return card;
+  }
+  function renderJobs() {
+    const view = fleet.work;
+    const at = view && Date.parse(view.observed);
+    const expired = clock => !Number.isFinite(clock) || Date.now() - clock > 300000 || clock - Date.now() > 30000;
+    const stale = fleet.failed || view?.stale || expired(at);
+    const jobs = (view?.jobs || []).filter(row => Object.hasOwn(workLabels, row.id));
+    const live = latestRows(jobs, row => row.id, row => row.observed)
+      .filter(row => Object.hasOwn(workStates, row.state) ||
+        (reviewRow(row) && row.state === "completed" && known(row.total) && row.total > 0 && row.current === row.total))
+      .sort((a, b) => workRank[a.state] - workRank[b.state]);
+    const marker = fleet.failed ? "更新失敗，保留最近收據" : stale ? "觀測已過期" : "最近觀測";
+    const old = row => stale || row.stale || outOfDate(row.observed, ["pack_review", "head_review"].includes(row.id) ? 2100000 : 300000);
+    const counts = new Map();
+    for (const row of live) {
+      const mode = old(row) ? "" : handoffLabel(row);
+      if (mode) counts.set(mode, (counts.get(mode) || 0) + 1);
+    }
+    const totals = [...counts].map(([mode, n]) => " · " + mode + " " + number(n)).join("");
+    const unfinished = live.filter(row => row.state !== "completed").length;
+    overview("work-clock").textContent = !view ? "未取得工作收據，進度與完成時間未知。"
+      : marker + " " + sampleTime(view.observed) + " · " + number(unfinished) + " 項未完成" + totals;
+    overview("work").replaceChildren(...live.map(row => jobCard(row, old(row))));
+    if (fleet.recovery) renderRecoveryBadge(...fleet.recovery);
+    const backup = view?.backup;
+    overview("backup-drive").textContent = backup
+      ? "Google Drive · " + (stale ? "上次收據 " : "") + date(backup.observed) + " · 已驗編碼物件 " +
+        number(backup.objects) + " 個 · 含歷史去重 " + bytes(backup.bytes) + "。完整還原另驗。"
+      : "Google Drive · 目前缺少可核對的編碼物件與容量收據。";
+  }
+  function renderReadable() {
+    const rows = (fleet.groups || []).filter(({record_stats: s}) => s?.state === "verified" && known(s.count)
+      && s.files_total > 0 && s.files_total === s.files_inspected && s.invalid_files === 0);
+    overview("dataset-count").textContent = "可讀主表清冊 · 已核實 " + number(rows.length) + "／" +
+      number(fleet.groups.length) + " 群組";
+    overview("dataset-clock").textContent = "檔案統計觀測 " + date(fleet.groupsAt);
+    overview("dataset-list").replaceChildren(...rows.map(row => {
+      const s = row.record_stats;
+      const card = make("article", "storage-operation-schedule");
+      card.append(make("strong", "", row.title),
+        make("span", "storage-copy", number(s.files_inspected) + " 檔 · " + number(s.count) + " 筆"),
+        make("small", "storage-clock", s.first && s.last && s.bounds_state === "verified"
+          ? String(s.first) + " 至 " + String(s.last) : "時間範圍待核"));
+      return card;
+    }));
+  }
+  const storageFeed = {preview: null, failed: false, pending: false, lastRead: 0, detailError: false};
+  const expanded = () => section.closest("details")?.open === true || !section.closest("details");
+  const versionTimes = data => [data?.generated_at_utc, data?.operations?.observed_at_utc,
+    data?.d_pack_layout?.observed_at_utc, data?.d_backup_inventory?.observed_at_utc].map(t => Date.parse(t) || 0);
+  function newerStorage(a, b) {
+    const prior = versionTimes(b);
+    return versionTimes(a).some((time, i) => time > prior[i]);
+  }
+  function renderRecoveryBadge(reclaimed, stale) {
+    const heading = section.closest("details")?.querySelector(":scope > summary");
+    if (!heading) return;
+    let badge = heading.querySelector("[data-storage-progress-badge]");
+    if (!badge) {
+      badge = make("span", "storage-archive-badge");
+      badge.dataset.storageProgressBadge = "true";
+      heading.append(badge);
+    }
+    fleet.recovery = [reclaimed, stale];
+    const active = fleet.work?.jobs?.find(row => row.id === "reclaim" && row.state !== "completed");
+    if (known(active?.released_bytes)) {
+      const old = fleet.failed || active.stale || Date.now() - Date.parse(active.observed) > 300000;
+      badge.textContent = (old ? "上次確認 " : "") + "D 本批實際釋放 " + storageAmount(active.released_bytes);
+    } else {
+      badge.textContent = known(reclaimed) && reclaimed > 0
+        ? (stale ? "上次確認 " : "") + "D 歷次封存回收 " + bytes(reclaimed) : "本批回收進度請見工作清單";
+    }
+  }
+  function acceptStoragePreview(info) {
+    const preview = info.storage;
+    const valid = preview?.version === 1 && Number.isFinite(Date.parse(preview.generated_at_utc))
+      && Date.now() - Date.parse(info.observed) < 120000 && Array.isArray(preview.nodes) && preview.nodes.length === 4
+      && preview.nodes.every(n => Array.isArray(n.volumes) && n.volumes.every(v => v.capacity))
+      && Array.isArray(preview.operations?.schedules);
+    if (!valid) {
+      storageFeed.failed = true;
+      if (storageFeed.preview) {
+        renderFleet(storageFeed.preview, true);
+        renderCurrentSchedule(storageFeed.preview.operations, true);
+      }
+      // Keep old deployments and transient snapshot failures functional. Never
+      // promote an invalid summary to an empty success or retry on every poll.
+      if (!storageFeed.lastRead) void refresh();
+      return;
+    }
+    if (Date.parse(preview.generated_at_utc) < Date.parse(storageFeed.preview?.generated_at_utc)) return;
+    const changed = storageFeed.failed || JSON.stringify(preview) !== JSON.stringify(storageFeed.preview);
+    storageFeed.failed = false;
+    storageFeed.preview = preview;
+    if (changed && !(Date.parse(preview.generated_at_utc) < Date.parse(state.data?.generated_at_utc))) {
+      renderFleet(preview);
+      const ops = preview.operations;
+      const stale = !ops.observed_at_utc || ops.state === "stale";
+      renderCurrentSchedule(ops, stale);
+      renderRecoveryBadge(ops.reclaimed, stale);
+    }
+    if (expanded()) void refresh();
+  }
+  function requestStorage() {
+    if (document.hidden || !expanded()) return;
+    if (storageFeed.pending && state.data?.operations) {
+      renderOperations(state.data.operations, state.data.cold_tiers?.return_capacity_recovery);
+      storageFeed.pending = false;
+    }
+    void refresh();
+  }
+  document.addEventListener("data-monitor-overview", event => {
+    const info = event.detail;
+    const at = Date.parse(info.observed);
+    if (Number.isFinite(at) && at < fleet.snapshotAt) return;
+    if (Number.isFinite(at)) fleet.snapshotAt = at;
+    acceptStoragePreview(info);
+    if (Array.isArray(info.groups) && at > fleet.groupsAt) {
+      fleet.groupsAt = at;
+      fleet.groups = info.groups;
+      renderReadable();
+    } else if (info.failed && fleet.groups) {
+      overview("dataset-clock").textContent = "更新失敗，保留檔案統計觀測 " + date(fleet.groupsAt);
+    }
+    const next = info.work;
+    const valid = next?.version === 1 && Number.isFinite(Date.parse(next.observed)) && Array.isArray(next.jobs);
+    if (valid && fleet.work && Date.parse(next.observed) < Date.parse(fleet.work.observed)) return;
+    const changed = valid && fleet.work?.observed !== next.observed;
+    fleet.failed = !valid;
+    if (valid) fleet.work = next;
+    const schedule = info.automation;
+    const clock = Date.parse(schedule?.observed);
+    const usable = schedule?.version === 1 && Number.isFinite(clock) && !schedule.unavailable && !info.failed;
+    fleet.scheduleFailed = !usable || clock < Date.parse(fleet.automation?.observed);
+    if (!fleet.scheduleFailed) fleet.automation = schedule;
+    renderAutomation();
+    renderJobs();
+    if (changed && state.data?.operations) {
+      storageFeed.pending = !expanded();
+      if (!storageFeed.pending) renderOperations(state.data.operations, state.data.cold_tiers?.return_capacity_recovery);
+    }
+  });
+  const allocationLabels = {
+    primary: "正式主版", training: "訓練另鎖", protected: "其他受保護", backup: "獨立備份目錄",
+    other_current: "其他現行引用", history: "歷史引用", staging: "暫存與在建", unclassified: "尚未分類",
+  };
+  function renderAllocation(data, failed) {
+    const target = overview("d-allocation");
+    if (!target) return;
+    const preview = storageFeed.preview;
+    const frame = data?.nodes?.find(node => node.id === "penguin")?.volumes?.find(v => v.id === "penguin-d");
+    const capacity = frame?.capacity;
+    const amount = capacity?.available_bytes;
+    const capOld = failed || !capacity?.complete || capacity.state !== "measured";
+    const when = capacity?.observed_at_utc;
+    const capacityLine = make("p", "storage-clock",
+      (capOld ? "上次容量觀測" : "全槽可用") + " · " + (known(amount) ? storageAmount(amount) : "待核對") +
+      (when ? " · " + sampleTime(when) : ""));
+    const line = make("div", "storage-disk-heading");
+    const title = make("h4", "", "Penguin D 槽 · StockAgent 實占");
+    line.append(title, capacityLine);
+    const current = preview?.d_allocation;
+    const valid = a => a && ["project", "packed"].includes(a.scope) && typeof a.complete === "boolean" &&
+      Number.isFinite(Date.parse(a.observed_at_utc)) && known(a.allocated_bytes) &&
+      a.categories && Object.keys(a.categories).length &&
+      Object.entries(a.categories).every(([k,v]) => Object.hasOwn(allocationLabels,k) && known(v)) &&
+      Object.values(a.categories).reduce((sum,b) => sum+b,0) === a.allocated_bytes;
+    const fresh = valid(current) && !(Date.parse(current.observed_at_utc) < Date.parse(storageFeed.allocation?.observed_at_utc));
+    if (fresh) storageFeed.allocation = current;
+    const receipt = storageFeed.allocation;
+    if (!receipt) {
+      const layout = data?.d_pack_layout;
+      const packed = layout?.present_allocated_bytes_hardlinks_once;
+      const note = known(packed) ? "上次封裝清點 " + storageAmount(packed) + " · " + sampleTime(layout.observed_at_utc) +
+        "。僅含已登錄的 D 槽封裝，互斥分類尚待核對。"
+        : "尚未取得可對帳的實占清冊。分類與可回收量暫不估算。";
+      target.replaceChildren(line,make("p","storage-clock",note));
+      return;
+    }
+    const old = failed || storageFeed.failed || !fresh || receipt.stale || outOfDate(receipt.observed_at_utc, 43200000);
+    const scope = receipt.scope === "packed" ? "已登錄封裝" : "專案檔案";
+    const caption = make("p", "storage-copy");
+    caption.append(make("strong", "", storageAmount(receipt.allocated_bytes)),
+      document.createTextNode(" · " + scope + (receipt.complete ? "已盤點" : "部分盤點") +
+        " · " + (old ? "上次清冊" : "盤點於") + " " + sampleTime(receipt.observed_at_utc)));
+    if (old) caption.classList.add("allocation-old");
+    const list = make("dl", "allocation-grid");
+    for (const [key,label] of Object.entries(allocationLabels)) {
+      const value = receipt.categories[key];
+      const cell = make("div", "allocation-cell");
+      cell.dataset.role = key;
+      const term = make("dt", "", label);
+      const definition = make("dd", "", known(value) ? storageAmount(value) : "未分列");
+      if (known(value) && receipt.allocated_bytes > 0) {
+        definition.append(bar(value, receipt.allocated_bytes, label + "占清冊"));
+      } else if (!known(value)) cell.classList.add("allocation-unknown");
+      cell.append(term, definition);
+      list.append(cell);
+    }
+    const note = make("p","storage-clock","依 NTFS 實際配置計算，硬連結只計一次。共用檔案只歸入一類，其他用途的備份也可能計在主版或保護項目。獨立備份目錄僅涵蓋該目錄。未分列不等同於零。暫存和未知項仍需驗證才可回收。");
+    target.replaceChildren(line, caption, list, note);
+  }
+  function renderFleet(data, failed = false) {
+    renderAllocation(data, failed);
+    const nodes = data?.nodes || [];
+    overview("storage-clock").textContent = (failed ? "更新失敗，保留上次快照 · " : "") +
+      number(nodes.length) + " 個節點 · " + sampleTime(data?.generated_at_utc) +
+      " · WSL 內部與 Windows 實體容量分列，不可加總。";
+    overview("volumes").replaceChildren(...nodes.map(node => {
+      const item = make("article", "fleet-node");
+      const heading = make("h4", "", node.label);
+      const backup = node.id === "penguin" && data?.d_backup_inventory
+        ? "D 備份清冊" + (failed || data.d_backup_inventory.stale ? "已過期" : "已登錄") + "，完整還原待核"
+        : "未取得此節點的備份與還原收據";
+      heading.append(make("small", "storage-clock fleet-node-backup", " · " + backup));
+      item.append(heading);
+      for (const vol of node.volumes) {
+        const cap = vol.capacity;
+        const line = make("div", "fleet-drive");
+        line.dataset.drive = vol.id;
+        const status = failed ? "上次觀測" : states[cap.state] || "待量測";
+        line.append(make("strong", "", vol.label),
+          make("span", "", "可用 " + bytes(cap.available_bytes) + (cap.complete ? "／" + bytes(cap.total_bytes) : "")),
+          bar(cap.used_bytes, cap.total_bytes, vol.label + "已用"),
+          make("small", "storage-clock", status + " · " + date(cap.observed_at_utc)));
+        if (cap.state !== "measured" || failed) line.classList.add("fleet-old");
+        item.append(line);
+      }
+      return item;
+    }));
+    const archive = data?.d_backup_inventory;
+    const layout = data?.d_pack_layout;
+    const copy = [];
+    if (layout) copy.push("D／E 封裝 " + (layout.stale || failed ? "上次 " : "") + date(layout.observed_at_utc)
+      + " · " + number(layout.dataset_count) + " 個資料集，" + number(layout.incomplete_datasets) + " 個未完整盤點");
+    if (archive) copy.push("D 備份清冊 " + (archive.stale || failed ? "已過期 " : "") + date(archive.observed_at_utc)
+      + " · " + number(archive.total_files) + " 檔 · 參照長度 " + bytes(archive.total_bytes));
+    overview("backup-local").textContent = copy.length ? copy.join("。") + "。參照可共用物件，實占與還原另驗。"
+      : "本機備份 · 等待清冊，未知範圍無法估算。";
+  }
+
+  const currentScheduleGroups = [
+    ["下載、來源觀測", ["shioaji_storage", "cold_metadata_observation"]],
+    ["D 槽正式發布", ["lakehouse", "public_cold_publish", "source_local_repack_queue"]],
+    ["讀者與版本交接", ["workspace_source_handoff", "v3_reader_activation"]],
+    ["容量、備份與回收", ["storage_pressure", "source_repack_retirement", "packed_transport"]],
+  ];
+  const currentScheduleIds = new Set(currentScheduleGroups.flatMap(([, ids]) => ids));
+  const currentPhaseIds = new Set(["publish", "finmind_history", "repack", "d_new", "head_handoff", "old_gc", "daily_merge"]);
+  function isCurrentSchedule(row) {
+    return currentScheduleIds.has(row?.id) && row.registered === true
+      && (row.mode === "continuous" || row.timer_active === true);
+  }
+  function renderCurrentSchedule(value, stale) {
+    const node = document.getElementById("current-data-schedule-live");
+    const clockNode = document.getElementById("current-data-schedule-clock");
+    if (!node || !clockNode) return;
+    const items = new Map((Array.isArray(value?.schedules) ? value.schedules : [])
+      .filter(isCurrentSchedule).map(row => [row.id, row]));
+    clockNode.textContent = stale || !items.size ? "暫無可用的即時排程觀測；不推算下次時間。"
+      : "依已安裝的正式排程及最近觀測更新；未生效與舊架構排程不列入。";
+    node.replaceChildren(...currentScheduleGroups.flatMap(([label, ids]) => {
+      const rows = ids.map(id => items.get(id)).filter(Boolean);
+      if (!rows.length) return [];
+      const card = make("article", "storage-operation-schedule");
+      card.append(make("strong", "", label));
+      for (const row of rows) {
+        const status = stale || row.stale ? "觀測已過期"
+          : row.owner_state === "failed" ? "需查執行結果"
+            : row.owner_running ? "執行中"
+              : row.mode === "continuous" ? "等待執行者"
+                : row.next_check_at_utc ? "下次檢查 " + date(row.next_check_at_utc)
+                  : "等待下一次條件檢查";
+        card.append(make("span", "storage-copy", row.label + " · " + status));
+      }
+      return [card];
+    }));
+  }
+
   function renderOperations(value, funding) {
+    if (Array.isArray(value?.tasks)) value = {...value, tasks: latestTasks(value.tasks)};
     const valid = value?.contract === "stockagent.storage_operations.v1" && value.read_only === true && !!value.observed_at_utc;
     const observerStale = !valid || value.state === "stale";
+    const ownsOverview = storageFeed.failed || !newerStorage(storageFeed.preview, state.data);
+    if (ownsOverview) renderCurrentSchedule(value, observerStale);
     renderMigrationHealth(value?.migration_health);
     renderArchivePolicy(value?.archive_policy, observerStale);
     renderPreparedDispatch(value?.prepared_dispatch, Array.isArray(value?.tasks) ? value.tasks : [], observerStale, funding,
       value?.archive_policy);
-    const summaryHeading = section.closest("details")?.querySelector(":scope > summary");
-    if (summaryHeading) {
-      let badge = summaryHeading.querySelector("[data-storage-progress-badge]");
-      if (!badge) {
-        badge = make("span", "storage-archive-badge");
-        badge.dataset.storageProgressBadge = "true";
-        summaryHeading.append(badge);
-      }
+    if (ownsOverview) {
       const reclaimed = valid && Array.isArray(value.tasks)
         ? value.tasks.filter(row => row.kind === "packed_archive_total")
           .reduce((sum, row) => sum + (row.metrics?.archive_D_reclaimed_bytes || 0), 0) : null;
-      badge.textContent = known(reclaimed) ? `${observerStale ? "上次確認 " : ""}D 已回收 ${bytes(reclaimed)}` : "等待本次儲存進度";
+      renderRecoveryBadge(reclaimed, observerStale);
     }
     $("storage-operations-observed").textContent = valid
       ? `備份與驗證收據核對 ${date(value.observed_at_utc)}（台北）${value.state === "stale" ? " · 觀測已過期，保留上次收據" : ""} · 頁面、容量及節點每 60 秒更新；較慢的收據核對保留各自原時間`
@@ -1420,7 +2144,7 @@
     const focused = document.activeElement?.closest("[data-operation-detail]")?.dataset.operationDetail;
     const priority = {running: 0, blocked: 1, waiting: 2, unknown: 3, completed: 5};
     const taskPriority = row => row.historical_only === true ? 4 : (priority[row.state] ?? 3);
-    const rows = valid && Array.isArray(value.tasks) ? [...value.tasks].sort((a, b) =>
+    const rows = valid && Array.isArray(value.tasks) ? activeTasks(value.tasks).sort((a, b) =>
       taskPriority(a) - taskPriority(b)
       || Number(b.kind === "local_testing_cleanup") - Number(a.kind === "local_testing_cleanup")
       || Number(b.kind === "retirement") - Number(a.kind === "retirement")
@@ -1489,14 +2213,14 @@
     const reclaim = rows.find(row => row.kind === "archive_workspace_reclaim");
     const preparationReclaim = rows.find(row => row.kind === "frozen_preparation_retirement");
     const sdkCheck = rows.find(row => row.kind === "offline_sdk_acceptance");
-    const recentWork = row => row && (!row.complete_evidence || Date.now() - Date.parse(row.observed_at_utc) < 86400000);
+    const recentWork = row => !!row && !row.complete_evidence;
     const showSDK = recentWork(sdkCheck);
     const driveJob = rows.filter(row => row.kind === "drive_history_job" && recentWork(row)
       && (row.state === "running" || row.metrics?.drive_job_versions > 0))
       .sort((a, b) => taskPriority(a) - taskPriority(b)
         || Date.parse(b.observed_at_utc) - Date.parse(a.observed_at_utc))[0];
     const currentDrive = driveJob && driveOverview
-      ? {...driveJob, metrics:{...driveOverview.metrics, ...driveJob.metrics}} : driveJob || driveOverview;
+      ? {...driveJob, metrics:{...driveOverview.metrics, ...driveJob.metrics}} : driveJob || rows.find(row => row.kind === "drive_history");
     const directDrive = rows.find(row => row.kind === "drive_direct_packs");
     const personalDrive = rows.find(row => row.kind === "personal_drive_offload" && recentWork(row));
     const directVersion = rows.find(row => row.kind === "drive_direct_version" && recentWork(row));
@@ -1515,11 +2239,12 @@
       showSDK ? sdkCheck : null,
       showSDK ? rows.find(row => row.kind === "offline_replay_pair" && row.subject === "offline-workset-shioaji-sdk") : null]
       .filter(Boolean);
+    const activeIds = new Set(rows.map(row => row.id));
     const focusedIds = new Set(currentStorage.map(row => row.id));
-    const candidates = candidateFocus.filter(row => !focusedIds.has(row.id));
+    const candidates = candidateFocus.filter(row => activeIds.has(row.id) && !focusedIds.has(row.id));
     const candidateIds = new Set([...focusedIds, ...candidates.map(row => row.id)]);
-    const primary = [...currentStorage, ...candidates, ...rows.filter(row => row.kind !== "migration_dependency"
-      && !candidateIds.has(row.id))].slice(0, 6);
+    const primary = latestRows([...currentStorage, ...candidates, ...rows.filter(row => row.kind !== "migration_dependency"
+      && !candidateIds.has(row.id))], row => row.id, row => row.observed_at_utc).slice(0, 6);
     const primaryIds = new Set(primary.map(row => row.id));
     operationList.rows = rows.filter(row => !primaryIds.has(row.id));
     $("storage-operation-tasks").replaceChildren(...primary.map(operationCard));
@@ -1528,9 +2253,9 @@
       ?.querySelector("summary")?.focus({preventScroll: true});
     $("storage-operations-more").hidden = !operationList.rows.length;
     const omitted = Number(value.summary?.omitted_task_count) || 0;
-    $("storage-operations-more-label").textContent = `其他工作與已完成階段（${number(operationList.rows.length)}）${omitted > 0 ? `；另有 ${number(omitted)} 項超過清單上限` : ""}`;
-    const schedule = valid && Array.isArray(value.schedules) ? value.schedules : [];
-    const flow = valid && Array.isArray(value.flow) ? value.flow : [];
+    $("storage-operations-more-label").textContent = `其他未完成工作（${number(operationList.rows.length)}）${omitted > 0 ? `；另有 ${number(omitted)} 項超過清單上限` : ""}`;
+    const schedule = valid && Array.isArray(value.schedules) ? value.schedules.filter(isCurrentSchedule) : [];
+    const flow = valid && Array.isArray(value.flow) ? value.flow.filter(row => currentPhaseIds.has(row.id) && row.state !== "completed") : [];
     const migrationFlow = flow.filter(row => !row.branch || row.branch === "local_migration");
     $("storage-phase-timeline").replaceChildren(...migrationFlow.map(row => {
       const entry = make("tr");
@@ -1623,7 +2348,7 @@
         `實際整理時段每日 ${String(window.start_hour).padStart(2, "0")}:00–${String(window.end_hour).padStart(2, "0")}:00（台北），其餘時間只檢查。`));
       return entry;
     }));
-    $("storage-operation-remote-schedule").textContent = valid ? value.remote_schedule_message || "遠端排程尚未提供，開始時間維持未知。" : "";
+    $("storage-operation-remote-schedule").hidden = true;
   }
   function renderCards() {
     const focused = document.activeElement?.dataset.storageSelect;
@@ -1826,14 +2551,24 @@
   }
   async function refresh() {
     if (state.inFlight || document.hidden) return;
+    if (!storageFeed.failed && storageFeed.preview) {
+      if (!expanded()) return;
+      if (state.loaded && !storageFeed.detailError && !newerStorage(storageFeed.preview, state.data)) return;
+      // The shared gateway has an eight-second cache. Retry an older
+      // response only after expiry, without reloading on immediate reopen.
+      if (Date.now() - storageFeed.lastRead < 8500) return;
+    }
+    storageFeed.lastRead = Date.now();
     state.inFlight = true;
     const request = requests.begin();
     try {
       const data = await fetchJson("/data-monitor/api/storage", {signal: request.signal});
       if (!request.isCurrent()) return;
       validate(data);
+      if (Date.parse(data.generated_at_utc) < Date.parse(state.data?.generated_at_utc)) return;
       state.data = data;
       state.loaded = true;
+      storageFeed.pending = storageFeed.detailError = false;
       const rows = volumes();
       const fresh = rows.filter(v => v.capacity.state === "measured").length;
       const partial = rows.filter(v => v.capacity.state === "partial").length;
@@ -1897,6 +2632,7 @@
         }
       }
       renderCards();
+      if (storageFeed.failed || !newerStorage(storageFeed.preview, data)) renderFleet(data);
       renderOperations(data.operations, data.cold_tiers?.return_capacity_recovery);
       renderReturnPipeline(data.archive_return);
       renderSqlite(data.frozen_sqlite, data.operations);
@@ -1938,6 +2674,8 @@
       $("storage-error").hidden = false;
       $("storage-error").textContent = state.loaded ? "本次儲存快照讀取失敗，保留上次結果；請留意各項量測時間。" : "儲存快照暫時無法讀取，稍後自動重試。";
       renderRuntime(state.data?.runtime, true);
+      storageFeed.detailError = true;
+      if (storageFeed.failed || !storageFeed.preview) renderFleet(state.data, true);
       if (state.data?.operations) renderOperations({...state.data.operations, state: "stale",
         tasks: (state.data.operations.tasks || []).map(row => row.complete_evidence ? row : {...row, stale: true,
           eta: {state: "stale", message: "本次快照無法讀取，保留上次進度；完成時間暫停估算。"}})});
@@ -1970,13 +2708,19 @@
     syncSelection();
     renderExplorer();
   });
-  core.observeVisibility(section, visible => { if (visible) void refresh(); });
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) void refresh(); });
+  core.observeVisibility(section, visible => { if (visible) requestStorage(); });
+  document.addEventListener("acquisition:reveal", event => {
+    if (event.detail?.id === "acq-storage") requestStorage();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (storageFeed.failed) void refresh();
+    else requestStorage();
+  });
   async function pollStorage(allowCatchup = true) {
     const started = performance.now();
     const previous = state.data?.operations?.observed_at_utc;
-    const available = !document.hidden && !state.inFlight;
-    await refresh();
+    const available = !document.hidden && !state.inFlight && (storageFeed.failed || !storageFeed.preview);
+    if (available) await refresh();
     const current = state.data?.operations?.observed_at_utc;
     const age = Date.now() - Date.parse(current);
     // The observer and browser have independent minute clocks. If a regular
@@ -1987,5 +2731,5 @@
     setTimeout(() => { void pollStorage(!catchup); }, Math.max(1000, delay - (performance.now() - started)));
   }
   setTimeout(() => { void pollStorage(); }, 60000);
-  void refresh();
+  if (section.closest("details")?.open) requestStorage();
 })();
