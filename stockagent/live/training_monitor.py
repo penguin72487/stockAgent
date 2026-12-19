@@ -43,8 +43,30 @@ ENVELOPE_ORDER = [
     "cash0900/wide_256day", "cash0900/wide_32day", "cash0900/wide_64",
     "cash0900/wide_256", "cash0900/wide_32", "0845/wide_variable", "0900/wide_variable",
 ]
+JEPA_STUDY = Path("artifacts/markets/tw_jepa_20261216_v1")
+JEPA_PRIORITY = Path("artifacts/operations/tw-jepa-20261216-v1/priority.json")
+JEPA_DIGEST = "464844b004e65e42de0eda436a813b7c21350be8476a1c460f66956b463535ca"
+JEPA_LABELS = {
+    "jepa_relative": "JEPA · 個股相對變化與市場狀態",
+    "jepa_level": "JEPA · 個股與市場狀態",
+    "jepa_utility": "JEPA 對照 · 僅費後效用",
+}
+JEPA_ORDER = [f"{clock}/{case}" for case in JEPA_LABELS for clock in ("cash0900","0900","0845")]
+CONTROL_STUDY = Path("artifacts/markets/tw_state_control_20261216_v1")
+CONTROL_PRIORITY = Path("artifacts/operations/tw-state-control-20261216-v1/priority.json")
+CONTROL_DIGEST = "9b7e7d06b09a0d710c16ee60798e169627a0e60bf3c48e89c24e15fede99d0f3"
+CONTROL_ORDER = [f"{clock}/state_control" for clock in ("cash0900", "0845", "0900")]
+RISK_STUDY = Path("artifacts/markets/tw_prior_risk_20261217_v2")
+RISK_PRIORITY = Path("artifacts/operations/tw-prior-risk-20261217-v2/priority.json")
+RISK_DIGEST = "9020a54376f1fda0fcc30d2ab694d633ff3cdb17a9bc192489251f3037e11d29"
+RISK_LABELS = {
+    "state_risk": "保證金換算風險預算",
+    "state_trend": "風險預算 · 順勢配置",
+    "state_reversal": "風險預算 · 反轉配置",
+}
+RISK_ORDER = [f"{clock}/{mode}" for mode in RISK_LABELS for clock in ("0845", "0900")]
 RATE_CASH = {k: "0900-rate_cash_" + k.split("/")[1]
-             for k in RATE_ORDER + ENVELOPE_ORDER if k.startswith("cash0900/")}
+             for k in RATE_ORDER + ENVELOPE_ORDER + JEPA_ORDER + CONTROL_ORDER if k.startswith("cash0900/")}
 ENVELOPE_LABELS = {
     "wide_open": "完整歷史，多尺度 128 維 · BF16 SDPA",
     "wide_native": "完整歷史，多尺度 128 維 · FP32",
@@ -293,6 +315,9 @@ CASE_LABELS = {
     "adaptive": "自適應資訊表示，自由多空",
     **RATE_LABELS,
     **ENVELOPE_LABELS,
+    **JEPA_LABELS,
+    "state_control": "市場狀態與可微分配置 · 持倉控制",
+    **RISK_LABELS,
     "double_funded": "雙時鐘八倍保證金請求，帳內封頂",
 }
 DIRECTION_CASES = {"tradable_beta_neutral", "tradable_long_short"}
@@ -320,7 +345,9 @@ def training_experiment_key(location, started_at):
 def live_key_for_path(path):
     """Resolve a known study's detail route from its logical artifact root."""
     name = PurePosixPath(path)
-    for folder, cases in ((RATE_STUDY,RATE_ORDER), (ENVELOPE_STUDY,ENVELOPE_ORDER)):
+    for folder, cases in ((RATE_STUDY,RATE_ORDER), (ENVELOPE_STUDY,ENVELOPE_ORDER),
+                          (JEPA_STUDY,JEPA_ORDER), (CONTROL_STUDY,CONTROL_ORDER),
+                          (RISK_STUDY,RISK_ORDER)):
         rate = PurePosixPath(*folder.parts[1:])
         if name.is_relative_to(rate):
             key = str(name.relative_to(rate))
@@ -608,6 +635,12 @@ def _append_learning_diagnostics(repo, queue, order):
 
 
 def scheduled_artifact_root(key, study, queue):
+    if study == "prior_risk" and key in RISK_ORDER:
+        return RISK_STUDY / key
+    if study == "state_control" and key in CONTROL_ORDER:
+        return CONTROL_STUDY / key
+    if study == "market_jepa" and key in JEPA_ORDER:
+        return JEPA_STUDY / key
     if study == "decision_envelope" and key in ENVELOPE_ORDER:
         return ENVELOPE_STUDY / key
     if study == "decision_rate" and key in RATE_ORDER:
@@ -1001,8 +1034,26 @@ def _public_issuer_speed(value):
                 epoch=epoch if epoch in (1,2,3,4) else None,updated_at=_timestamp(row.get("updated_at")))
 
 
-def _decision_rate_queue(repo, queue, order, *, envelope=False):
-    if envelope:
+def _decision_rate_queue(repo, queue, order, *, envelope=False, jepa=False, control=False, risk=False):
+    preceding = ()
+    if risk:
+        count, last, study = 203, [CONTROL_ORDER[-1], "state_control"], "prior_risk"
+        folder, priority, digest, cases = RISK_STUDY, RISK_PRIORITY, RISK_DIGEST, RISK_ORDER
+        preceding = CONTROL_ORDER
+        if list(order[-len(preceding):]) != [[k,"state_control"] for k in preceding]:
+            return queue, order
+    elif control:
+        count, last, study = 200, [JEPA_ORDER[-1],"market_jepa"], "state_control"
+        folder, priority, digest, cases = CONTROL_STUDY, CONTROL_PRIORITY, CONTROL_DIGEST, CONTROL_ORDER
+        preceding = JEPA_ORDER
+        if list(order[-len(preceding):]) != [[k,"market_jepa"] for k in preceding]:
+            return queue, order
+    elif jepa:
+        count, last, study = 191, [ENVELOPE_ORDER[-1],"decision_envelope"], "market_jepa"
+        folder, priority, digest, cases = JEPA_STUDY, JEPA_PRIORITY, JEPA_DIGEST, JEPA_ORDER
+        preceding = ENVELOPE_ORDER
+    elif envelope:
+        preceding = RATE_ORDER
         count, last, study = 177, [RATE_ORDER[-1],"decision_rate"], "decision_envelope"
         folder, priority, digest, cases = ENVELOPE_STUDY, ENVELOPE_PRIORITY, ENVELOPE_DIGEST, ENVELOPE_ORDER
     else:
@@ -1017,8 +1068,11 @@ def _decision_rate_queue(repo, queue, order, *, envelope=False):
     if (q.get("request_sha256") != digest or q.get("case_order") != cases
             or set(jobs) != set(cases) or merged.keys() & jobs.keys()):
         return queue, order
-    if envelope and q.get("state") != "queued" and any(
-            _mapping(merged.get(k)).get("state")!="complete" for k in RATE_ORDER):
+    if (control or risk) and q.get("state") == "queued" and (
+            q.get("current") is not None or any(_mapping(jobs[k]).get("state")!="queued" for k in cases)):
+        return queue, order
+    if (jepa or risk or q.get("state") != "queued") and any(
+            _mapping(merged.get(k)).get("state")!="complete" for k in preceding):
         return queue, order
     running = []
     for number, key in enumerate(cases, count + 1):
@@ -1033,6 +1087,18 @@ def _decision_rate_queue(repo, queue, order, *, envelope=False):
     current = q.get("current")
     if running != ([current] if q.get("state") == "trainer_running" else []):
         return queue, order
+    if risk:
+        states = [jobs[k]["state"] for k in cases]
+        cursor = next((i for i,s in enumerate(states) if s != "complete"), len(cases))
+        state = q.get("state")
+        if (state not in {"queued", "trainer_running", "blocked", "complete", "case_finished"}
+                or any(s != "queued" for s in states[cursor+1:])
+                or (state in {"case_finished", "complete"} and current is not None)
+                or (state == "case_finished" and (cursor==0 or (cursor<len(cases) and states[cursor]!="queued")))
+                or (state == "complete" and cursor != len(cases))
+                or (state in {"trainer_running","blocked"} and
+                    (cursor == len(cases) or current != cases[cursor] or states[cursor] != state))):
+            return queue, order
     view = {**queue, "jobs": merged, "effective_planned_cases": count + len(cases)}
     if current in cases and q.get("state") in ("trainer_running", "blocked"):
         view.update(current=current, updated_at=q.get("updated_at"),
@@ -1093,6 +1159,9 @@ def collect_raw(repo):
     queue, order = _adaptive_priority(repo, queue, order)
     queue, order = _decision_rate_queue(repo, queue, order)
     queue, order = _decision_rate_queue(repo, queue, order, envelope=True)
+    queue, order = _decision_rate_queue(repo, queue, order, jepa=True)
+    queue, order = _decision_rate_queue(repo, queue, order, control=True)
+    queue, order = _decision_rate_queue(repo, queue, order, risk=True)
     return {
         "controls": {clock: _read_run(repo / FULL / clock) for clock in CLOCKS},
         "issuer_path_speed": _issuer_path_speed(repo),
@@ -1205,11 +1274,20 @@ def project_snapshot(raw):
         wide = study == "decision_envelope" and key in ENVELOPE_ORDER
         if (study == "decision_envelope" or case in ENVELOPE_LABELS) and not wide:
             continue
-        rate = rate or wide
+        jepa = study == "market_jepa" and key in JEPA_ORDER
+        if (study == "market_jepa" or case in JEPA_LABELS) and not jepa:
+            continue
+        control = study == "state_control" and key in CONTROL_ORDER
+        if (study == "state_control" or case == "state_control") and not control:
+            continue
+        risk = study == "prior_risk" and key in RISK_ORDER
+        if (study == "prior_risk" or case in RISK_LABELS) and not risk:
+            continue
+        rate = rate or wide or jepa or control or risk
         if (study == "adaptive" or case == "adaptive") and not adaptive:
             continue
         if ((clock not in CLOCKS and not forward and not adaptive and not rate) or case not in CASE_LABELS or key in seen
-                or study not in {"architecture", "unit_mgda", "learning_diagnostics", "mgda_geometry", "decision_rate", "decision_envelope",
+                or study not in {"architecture", "unit_mgda", "learning_diagnostics", "mgda_geometry", "decision_rate", "decision_envelope", "market_jepa", "state_control", "prior_risk",
                                  "market_independence", "regime_growth", "inventory_alpha", "gross_budget", "issuer_transfer", "observed_open_gap", "feature_hierarchy", "hierarchy_init", "issuer_route_geometry", "issuer_blend", "session_opportunity", "one_lot_value", "margin_price", "clock_forward", "clock_laboratory", "clock_leverage", "walk_forward_append", "causal_frontier", "adaptive", *FUNDED_STUDIES}):
             continue
         seen.add(key)

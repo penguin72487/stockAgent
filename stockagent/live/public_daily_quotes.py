@@ -138,7 +138,8 @@ def _date_row_group_bounds(metadata) -> list[tuple[str, str]] | None:
 
 def read_verified_date_projection(source, *, start: str, end: str, columns: list[str],
                                   symbol_column: str | None = None, symbols: set[str] | None = None,
-                                  prefiltered_symbol: bool = False, exact_sessions=None):
+                                  prefiltered_symbol: bool = False, exact_sessions=None,
+                                  prefiltered_quote_batch: bool = False):
     """Read a narrow observation slice inside an existing ParquetSource fence.
 
     The caller opens the canonical snapshot once, including all member proofs.
@@ -170,11 +171,15 @@ def read_verified_date_projection(source, *, start: str, end: str, columns: list
     schema = pa.schema([source.schema.field(key) for key in columns], metadata=source.schema.metadata)
     if not members:
         return pa.Table.from_batches([], schema=schema)
-    if not days and prefiltered_symbol and symbol_column is not None and symbols is not None and len(symbols) == 1:
-        # Stock-profile facts read one security from broad issuer tables. Apply
-        # the predicate in the native Parquet decoder before materializing the
-        # permitted value columns. Preserve the normal Arrow path for other
-        # consumers and non-string symbol schemas. No thread-pool setting here.
+    # For a public quote batch, match the requested sessions and symbols in
+    # the decoder before reading wide receipt columns. Keep other consumers,
+    # uncommon quote schemas and empty selections on their existing paths.
+    # Date64 can appear as a millisecond timestamp or a date depending
+    # on the reader. Only use native batch membership for text clocks.
+    single = not days and prefiltered_symbol and symbols is not None and len(symbols) == 1
+    batch = (prefiltered_quote_batch and not pa.types.is_date(dtype)
+             and all(pa.types.is_string(f.type) or pa.types.is_large_string(f.type) for f in schema))
+    if symbol_column is not None and symbols and (single or batch):
         symbol_type = source.schema.field(symbol_column).type
         if pa.types.is_string(symbol_type) or pa.types.is_large_string(symbol_type):
             try:
@@ -185,9 +190,13 @@ def read_verified_date_projection(source, *, start: str, end: str, columns: list
             pl = None
         if pl is not None:
             try:
-                matches = pl.col(symbol_column) == pl.lit(next(iter(symbols)))
+                matches = (pl.col(symbol_column) == pl.lit(next(iter(symbols))) if len(symbols) == 1
+                           else pl.col(symbol_column).is_in(sorted(symbols)))
+                when = pl.col("date").is_between(pl.lit(lower), pl.lit(upper))
+                if days:
+                    when &= pl.col("date").is_in(days)
                 scan = pl.scan_parquet(members, glob=False, hive_partitioning=False, parallel="prefiltered")
-                found = (scan.filter(matches & pl.col("date").is_between(pl.lit(lower), pl.lit(upper)))
+                found = (scan.filter(matches & when)
                          .select(columns).collect().to_arrow())
                 return found.cast(schema)  # original dtypes, field order and metadata
             except pl.exceptions.PolarsError as exc:
@@ -288,7 +297,7 @@ class OfficialDailyQuoteSource:
     def _load_sessions(
         self, sessions: set[str], *, symbols: set[str] | None = None, working: bool = False,
         observed_range: tuple[str,str] | None = None,
-        include_verified_nontrade: bool = False,
+        include_verified_nontrade: bool = False, prefiltered_quote_batch: bool = False,
     ) -> dict[str, dict[str, dict[str, Any]]]:
         """Read each venue once for one exact public response's quote needs.
 
@@ -320,6 +329,7 @@ class OfficialDailyQuoteSource:
                         rows = read_verified_date_projection(snapshot, start=bounds[0], end=bounds[1],
                             columns=selected, symbol_column=symbol_column, symbols=symbols,
                             prefiltered_symbol=bool(symbols and len(symbols)==1),
+                            prefiltered_quote_batch=prefiltered_quote_batch,
                             **({"exact_sessions":sessions} if not observed_range and len(sessions)>1 else {})).to_pylist()
                 else:
                     with pq.ParquetFile(path) as parquet:
@@ -475,7 +485,10 @@ class OfficialDailyQuoteSource:
                 self._signature = signature
             cached = {day: self._sessions[day] for day in sessions if day in self._sessions}
             missing = sessions - cached.keys()
-            projected = self._load_sessions(missing, symbols=symbols) if missing else {}
+            # Only this partial batch repeats across records. The independent
+            # full inventory projection already has its own exact cache.
+            projected = (self._load_sessions(missing, symbols=symbols, prefiltered_quote_batch=True)
+                         if missing else {})
             if self.signature() != signature:
                 raise OSError("official daily source changed during batch construction")
         yield _OfficialDailyQuoteReadView(self, cached | projected)

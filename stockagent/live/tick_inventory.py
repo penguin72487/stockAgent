@@ -5,7 +5,7 @@ cross-provider deduplication, or changes to source data happen here.
 """
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import UTC, datetime
 import hashlib
 import json
@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import time
 
 VERSION = 1
@@ -84,15 +85,15 @@ class _Sources:
         if self.footer_pool is not None:
             self.footer_pool.shutdown(wait=True, cancel_futures=True)
 
-    def read(self, key, paths, loader, *, resume=False):
+    def read(self, key, paths, loader, *, resume=None, previous_key=None):
         paths = list(paths)
         if len(paths) > 1:
             paths = sorted(set(paths))
         try:
             before = [[str(p), _signature(p)] for p in paths]
-            cached = self.previous.get(key, {})
+            cached = self.previous.get(previous_key or key, {})
             same = isinstance(cached, dict) and cached.get("signature") == before and "value" in cached
-            incomplete = same and resume and isinstance(cached["value"], dict) and cached["value"].get("pending")
+            incomplete = same and resume is not None and resume(cached["value"])
             if same and not incomplete:
                 self.hits += 1
                 self.current[key] = cached
@@ -102,6 +103,8 @@ class _Sources:
             # result is reusable only if source identities stayed unchanged.
             if before == [[str(p), _signature(p)] for p in paths]:
                 self.current[key] = {"signature": before, "value": value}
+            elif resume is not None:
+                raise RuntimeError("capture directory changed during audit")
             return value
         except (OSError, ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error) as error:
             self.errors += 1
@@ -336,6 +339,171 @@ def _captures(root, relative, title, market, cache):
     return output + _unindexed_capture_parts(capture_root, relative, title, market, records, cache)
 
 
+class _CaptureScope:
+    """Selection dependencies of immutable capture parts, never raw market data."""
+
+    def __init__(self, records):
+        from stockagent.data.shioaji_capture_parts import _PART_RE, _legacy_write_window_ns
+        self.match = _PART_RE.fullmatch
+        self.same_owners = False
+        self.owners, self.windows = set(), {}
+        legacy = []
+        for _, item in records.values():
+            worker = item.get("worker_index")
+            if item.get("capture_id"):
+                self.owners.add((str(item["capture_id"]), worker))
+            else:
+                try:
+                    lo, hi = _legacy_write_window_ns(item)
+                except (ValueError, TypeError, KeyError, RuntimeError):
+                    continue
+                legacy.append((worker, lo, hi))
+                self.windows.setdefault(worker, []).append((lo, hi))
+        # Only incomplete scans and the one-time v2 import need a market-wide key.
+        encoded = json.dumps([sorted(self.owners), sorted(legacy)]).encode()
+        self.key = hashlib.sha256(encoded).hexdigest()[:20]
+
+    def owned(self, name, pairs=None, spans=None):
+        match = self.match(name)
+        if not match:
+            return False
+        worker, capture = int(match.group("worker")), match.group("capture_id")
+        if capture is not None:
+            pair = (capture, worker)
+            if pairs is not None:
+                pairs.add(pair)
+            return pair in self.owners
+        stamp = int(match.group("stamp_ns"))
+        if spans is not None:
+            begin, end = spans.get(worker, (stamp, stamp + 1))
+            spans[worker] = (min(begin, stamp), max(end, stamp + 1))
+        return any(lo <= stamp < hi for lo, hi in self.windows.get(worker, ()))
+
+    def projection(self, value):
+        # Include both selected and unselected pairs. A later manifest can
+        # claim an old part, or disappear and expose one. For legacy names
+        # only the worker's windows intersecting its observed span matter.
+        pairs, spans = value["dependencies"]
+        flags = [(capture, worker) in self.owners for capture, worker in pairs]
+        clipped = sorted((worker, max(lo, begin), min(hi, end))
+                         for worker, begin, end in spans for lo, hi in self.windows.get(worker, ())
+                         if lo < end and begin < hi)
+        body = [pairs, spans, flags, clipped, value["count"], value["files"], value["invalid"]]
+        return hashlib.sha256(json.dumps(body, separators=(",", ":")).encode()).hexdigest()
+
+    def needs_scan(self, value):
+        if not isinstance(value, dict) or value.get("pending") is not False or "projection" not in value:
+            return True
+        # A whole private Tick cache is published atomically. The same owner
+        # stamp and exact directory stat certify that the selection did not
+        # change. Consult the local proof only across a change of selectors.
+        if self.same_owners and "dependencies" in value:
+            return False
+        try:
+            return self.projection(value) != value["projection"]
+        except (ValueError, TypeError, KeyError):
+            return True
+
+
+def _tail_digest(directory, items):
+    body = json.dumps([str(directory), items], sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(body.encode()).hexdigest()
+
+
+def _tail_records(row, directory):
+    if isinstance(row, dict) and row.get("path") == str(directory):
+        items = row.get("items")
+        if isinstance(items, dict) and row.get("digest") == _tail_digest(directory, items):
+            return items
+    return {}
+
+
+def _part_identity(entry):
+    # Never use DirEntry.stat's cached result to verify a finished read.
+    st = os.stat(entry.path, follow_symlinks=False)
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("capture file type changed during audit")
+    return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+
+def _capture_directory(directory, previous, cache, scope, *, imported, tail=None):
+    """Always redo membership on change. Only an identical file can supply its row count."""
+    previous = previous if isinstance(previous, dict) else {}
+    inherited = (previous.get("pending") is False
+                 and (imported or previous.get("imported_scope") == scope.key))
+    if inherited and time.monotonic() >= cache.audit_deadline:
+        return {**previous, "imported_scope": scope.key}
+    partial = previous.get("pending") is True and isinstance(previous.get("members"), dict)
+    members = dict(previous["members"]) if partial else {}
+    unchanged = imported or previous.get("pending_scope") == scope.key
+    if partial and not unchanged:
+        # Never retain a footer now covered by a manifest. Formerly covered
+        # names will be discovered on the next scan before the hour can close.
+        members = {name: count for name, count in members.items() if not scope.owned(name)}
+    pending = partial and unchanged and time.monotonic() >= cache.audit_deadline
+    pairs, spans, batch = set(), {}, []
+    identities = {}
+    unowned = 0
+
+    def flush():
+        counts = cache.footer_counts([Path(entry.path) for entry in batch])
+        cache.footer_reads += len(batch)
+        for entry, count in zip(batch, counts, strict=True):
+            if tail is not None:
+                identity = identities.pop(entry.name)
+                if _part_identity(entry) != identity:
+                    raise RuntimeError("capture file changed during audit")
+                if _integer(count) is not None:
+                    tail[1][entry.name] = [identity, count]
+            members[entry.name] = count
+        batch.clear()
+
+    with (nullcontext(()) if pending else os.scandir(directory)) as entries:
+        for entry in entries:
+            if time.monotonic() >= cache.audit_deadline:
+                pending = True
+                break
+            if not entry.name.endswith(".parquet") or not entry.is_file(follow_symlinks=False):
+                continue
+            if scope.owned(entry.name, pairs, spans):
+                continue
+            unowned += 1
+            if not inherited and entry.name not in members:
+                if tail is not None:
+                    identity = _part_identity(entry)
+                    item = tail[0].get(entry.name)
+                    if (isinstance(item, list) and len(item) == 2 and item[0] == identity
+                            and _integer(item[1]) is not None):
+                        members[entry.name] = item[1]
+                        tail[1][entry.name] = item
+                        continue
+                    identities[entry.name] = identity
+                batch.append(entry)
+                if len(batch) >= (64 if cache.audit_seconds > 2 else 1):
+                    flush()
+    if batch:
+        flush()
+    if inherited:
+        # Upgrade exact v2 directory + owner matches from names alone. Until
+        # the complete enumeration fits, the existing counts stay v2-bound.
+        if pending:
+            return {**previous, "imported_scope": scope.key}
+        if unowned != previous["files"]:
+            raise ValueError("capture directory no longer matches its imported file count")
+        value = {field: previous[field] for field in ("count", "files", "invalid", "pending")}
+    else:
+        value = {"count": sum(count for count in members.values() if count is not None),
+                 "files": len(members), "invalid": sum(count is None for count in members.values()),
+                 "pending": pending}
+    if pending:
+        value.update(members=members, pending_scope=scope.key)
+    else:
+        value["dependencies"] = [[[capture, worker] for capture, worker in sorted(pairs)],
+                                 [[worker, *span] for worker, span in sorted(spans.items())]]
+        value["projection"] = scope.projection(value)
+    return value
+
+
 def _unindexed_capture_parts(capture_root, relative, title, market, records, cache):
     """Inventory retained pieces outside the current manifest selection.
 
@@ -344,23 +512,22 @@ def _unindexed_capture_parts(capture_root, relative, title, market, records, cac
     shared time budget bound cold work. Incomplete hours resume from already
     checked immutable names; a changed directory discards that partial proof.
     """
-    from stockagent.data.shioaji_capture_parts import _PART_RE, _legacy_write_window_ns
-    owners, legacy = set(), []
-    for _, item in records.values():
-        worker = item.get("worker_index")
-        if item.get("capture_id"):
-            owners.add((str(item["capture_id"]), worker))
-        else:
-            try:
-                legacy.append((worker, *_legacy_write_window_ns(item)))
-            except (ValueError, TypeError, KeyError, RuntimeError):
-                continue
-    owner_key = hashlib.sha256(json.dumps([sorted(owners), sorted(legacy)]).encode()).hexdigest()[:20]
+    scope = _CaptureScope(records)
+    stamp = "capture-owner-v3:" + relative
+    marker = {"signature": [], "value": scope.key}
+    scope.same_owners = cache.previous.get(stamp) == marker
+    cache.current[stamp] = marker
     if cache.audit_deadline is None:
         cache.audit_deadline = time.monotonic() + cache.audit_seconds
     output = []
     for kind, folder in (("trade", "ticks"), ("book", "book_events"), ("book_snapshot", "book_1s")):
         parts = []
+        # One private proof per feed and kind. Stable and first-seen hours
+        # keep the compact aggregate only. The first append seeds the proof.
+        tail_key = f"capture-tail-v1:{relative}:{folder}"
+        envelope = cache.previous.get(tail_key)
+        prior = envelope.get("value") if isinstance(envelope, dict) else None
+        newest = -1
         for day in sorted((capture_root / folder).glob("trade_date=*")):
             trading_date = day.name.removeprefix("trade_date=")
             if not _DAY.fullmatch(trading_date):
@@ -369,46 +536,31 @@ def _unindexed_capture_parts(capture_root, relative, title, market, records, cac
                 hours = sorted(Path(entry.path) for entry in entries
                                if entry.name.startswith("hour=") and entry.is_dir(follow_symlinks=False))
             for directory in [day, *hours]:
-                def read(previous, directory=directory):
-                    members = dict((previous or {}).get("members", {}))
-                    pending = False
-                    batch = []
-                    def flush():
-                        counts = cache.footer_counts([Path(entry.path) for entry in batch])
-                        cache.footer_reads += len(batch)
-                        members.update((entry.name, count) for entry, count in zip(batch, counts, strict=True))
-                        batch.clear()
-                    # Do not materialize millions of Path objects in a tuple.
-                    with os.scandir(directory) as entries:
-                        for entry in entries:
-                            if time.monotonic() >= cache.audit_deadline:
-                                pending = True
-                                break
-                            if not entry.name.endswith(".parquet") or not entry.is_file(follow_symlinks=False):
-                                continue
-                            match = _PART_RE.fullmatch(entry.name)
-                            if match:
-                                worker = int(match.group("worker"))
-                                capture_id = match.group("capture_id")
-                                if (capture_id, worker) in owners:
-                                    continue
-                                stamp = int(match.group("stamp_ns"))
-                                if capture_id is None and any(w == worker and lo <= stamp < hi for w, lo, hi in legacy):
-                                    continue
-                            if entry.name not in members:
-                                batch.append(entry)
-                                if len(batch) >= (64 if cache.audit_seconds > 2 else 1):
-                                    flush()
-                    if batch:
-                        flush()
-                    value = {"count": sum(count for count in members.values() if count is not None),
-                             "files": len(members), "invalid": sum(count is None for count in members.values()),
-                             "pending": pending}
-                    if pending:
-                        value["members"] = members
-                    return value
-                key = f"unindexed-v2:{relative}:{folder}:{trading_date}:{directory.name}:{owner_key}"
-                value = cache.read(key, [directory], read, resume=True)
+                suffix = f"{relative}:{folder}:{trading_date}:{directory.name}"
+                key = "unindexed-v3:" + suffix
+                imported = key not in cache.previous
+                previous_key = f"unindexed-v2:{suffix}:{scope.key}" if imported else key
+                tail = None
+
+                def read(previous):
+                    nonlocal tail
+                    if directory != day and previous is None and not imported:
+                        tail = (_tail_records(prior, directory), {})
+                    return _capture_directory(directory, previous, cache, scope, imported=imported, tail=tail)
+
+                value = cache.read(key, [directory], read, resume=scope.needs_scan, previous_key=previous_key)
+                retain = isinstance(prior, dict) and prior.get("path") == str(directory)
+                if value is not None and (tail is not None or retain):
+                    signature = cache.current[key]["signature"][0][1]
+                    if signature and signature[3] > newest:
+                        if tail is not None and (tail[1] or not value.get("pending") or not retain):
+                            records_by_name = tail[1]
+                            evidence = {"path": str(directory), "items": records_by_name,
+                                        "digest": _tail_digest(directory, records_by_name)}
+                            cache.current[tail_key] = {"signature": [], "value": evidence}
+                        else:
+                            cache.current[tail_key] = envelope
+                        newest = signature[3]
                 parts.append((trading_date, value))
         files = sum(value["files"] for _, value in parts if value is not None)
         invalid = sum(value["invalid"] if value is not None else 1 for _, value in parts)
