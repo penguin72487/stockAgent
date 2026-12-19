@@ -21,6 +21,22 @@ CACHE_PARTS = {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache",
                ".venv", "node_modules", ".skill-sync-backups", ".ipynb_checkpoints"}
 SOURCE_ROOTS = {"stockagent", "scripts", "test", "configs", "docs", "deploy",
                 "services", "downloader", "schemas", ".agents", ".vscode"}
+# The standalone tools directory also hosts local operator work. Keep new
+# paths in review until admitted for both classification and outgoing checks.
+REVIEWED_TOOL_SOURCES = frozenset({
+    "tools/agent_collab_protocol.py",
+    "tools/finmind_changes.py",
+    "tools/stockagent_cold_codec.py",
+    "tools/stockagent_cold_history.py",
+    "tools/stockagent_cold_increment.py",
+    "tools/stockagent_cold_registry.py",
+    "tools/stockagent_cold_retained.py",
+    "tools/stockagent_cold_stream.py",
+    "tools/stockagent_cold_stream_panel.py",
+    "tools/stockagent_history.py",
+    "tools/stockagent_reference_index.py",
+    "tools/stockagent_typed_projection.py",
+})
 PRIVATE_SUFFIXES = {".pem", ".key", ".pfx", ".p12"}
 PRIVATE_NAMES = {"credentials.json", "secrets.json", "secrets.yaml", "secrets.yml",
                  ".netrc", ".pypirc", "id_rsa", "id_ed25519", "service-account.json"}
@@ -67,7 +83,7 @@ def decision(path: str, size: int = 0, *, large_bytes: int = 5 * 1024**2) -> dic
         category, reason = "keep", "reviewed fixture input; retain minimal non-private bytes"
     elif p.suffix.lower() in PAYLOAD_SUFFIXES:
         category, reason = "exclude", "generated binary, archive, runtime log or database"
-    elif first in SOURCE_ROOTS or len(parts) == 1:
+    elif first in SOURCE_ROOTS or len(parts) == 1 or path in REVIEWED_TOOL_SOURCES:
         category, reason = "keep", "source/config/test/evidence candidate; inspect purpose and callers"
     else:
         category, reason = "review", "unrecognized role; inspect before staging or deleting"
@@ -97,6 +113,8 @@ def daily_decision(path: str, size: int, *, tracked: bool) -> dict:
             return role
         if p.match("requirements*.txt") or (tracked and suffix in {".py", ".sh", ".ps1"}):
             return role
+    elif path in REVIEWED_TOOL_SOURCES:
+        return role
     elif root in SOURCE_ROOTS:
         if suffix in {".py", ".sh", ".ps1", ".js", ".mjs", ".cjs", ".ts", ".cs",
                       ".cpp", ".cu", ".h", ".css", ".html", ".md"}:

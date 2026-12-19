@@ -242,3 +242,42 @@ def test_missing_node_passes_cannot_publish(tmp_path, monkeypatch):
     checks = {}
     assert not gates.verify_candidate(tmp_path, set(), {"web"}, tmp_path, checks)
     assert checks["node"]["passed"] == 0
+
+
+@pytest.mark.parametrize("status, passed, valid", [(0, 4, True), (0, 0, False), (1, 4, False)])
+def test_cuda_cold_suite_runs_once_outside_gpu_tests(tmp_path, monkeypatch, status, passed, valid):
+    capacity = "test/test_completed_forward_capacity.py"
+    file = tmp_path / capacity
+    file.parent.mkdir()
+    file.touch()
+    calls = {}
+
+    def simulate(checkout, argv, log):
+        assert log.stem not in calls
+        calls[log.stem] = argv
+        if log.stem == "pytest_cold":
+            return {"exit_code": status, "passed": passed}
+        return {"exit_code": 0, "passed": 1}
+
+    checks = {}
+    monkeypatch.setattr(gates, "run_check", simulate)
+    assert gates.verify_candidate(tmp_path, {capacity}, {"research"}, tmp_path, checks) is valid
+    assert calls["cuda"][-2:] == ["--require-cuda", "--strict"]
+    assert calls["pytest_cold"][2:] == ["--cuda-cold", capacity]
+    assert checks["cuda_cold_suites"] == [capacity]
+    if valid:
+        ordinary = calls["pytest"][2:]
+        assert capacity not in ordinary
+        assert "test/test_backtest_tensor_consistency.py" in ordinary
+        assert sorted([*ordinary, capacity]) == checks["python_suites"]
+
+
+def test_cuda_cold_gate_does_not_expand_selection(tmp_path, monkeypatch):
+    def simulate(checkout, argv, log):
+        assert log.stem != "pytest_cold"
+        return {"exit_code": 0, "passed": 1}
+
+    checks = {}
+    monkeypatch.setattr(gates, "run_check", simulate)
+    assert gates.verify_candidate(tmp_path, set(), {"git"}, tmp_path, checks)
+    assert "cuda_cold_suites" not in checks

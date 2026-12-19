@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
 import re
 import subprocess
 import sys
@@ -31,6 +32,12 @@ SUITES = {
     "web": ("incremental_kv_cache", "incremental_proof_map", "training_monitor",
             "data_monitor_feature_math", "public_dashboard_readiness"),
 }
+
+
+# These CPU-only transactions assert that CUDA has never been initialized.
+# GPU tests in a shared interpreter can legitimately initialize it. Keep one
+# private interpreter for this suite, independent of collection order.
+CUDA_COLD = frozenset({"test/test_completed_forward_capacity.py"})
 
 
 def run_selected_tests(names: list[str]) -> int:
@@ -154,7 +161,15 @@ def verify_candidate(checkout: Path, changed: set[str], topics: set[str],
             return False
         if not checks["node"].get("passed"):
             return False
-    if not check("pytest", [sys.executable, "/daily-checks.py", *sorted(modules)]):
+    cold = modules & CUDA_COLD
+    if cold:
+        checks["cuda_cold_suites"] = sorted(cold)
+        if not check("pytest_cold", [sys.executable, "/daily-checks.py", "--cuda-cold", *sorted(cold)]):
+            return False
+        if not checks["pytest_cold"].get("passed"):
+            return False
+    # The unchanged GPU and Git checks remain in the normal environment.
+    if not check("pytest", [sys.executable, "/daily-checks.py", *sorted(modules - cold)]):
         return False
     return checks["pytest"].get("passed", 0) > 0
 
@@ -163,4 +178,10 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--sources"]:
         check_sources(sys.argv[2:])
         raise SystemExit(0)
+    if sys.argv[1:2] == ["--cuda-cold"]:
+        names = sys.argv[2:]
+        if not names or not set(names) <= CUDA_COLD:
+            raise SystemExit("unexpected CUDA-cold suite")
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""
+        raise SystemExit(run_selected_tests(names))
     raise SystemExit(run_selected_tests(sys.argv[1:]))
