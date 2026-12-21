@@ -3167,7 +3167,7 @@ def main(argv: list[str] | None = None) -> int:
                 finite_option_validate = None
             if args.loop and required_keys is None and args.dataset is None:
                 from stockagent.data_sync import workspace_identity_session
-                workspace_identity_session.enable()
+                workspace_identity_session.enable_stream()
                 scheduled_status = _ScheduledStatus(root)
 
             def history_storage_turn(connection=None):

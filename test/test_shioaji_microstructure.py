@@ -503,6 +503,25 @@ def test_market_cap_universe_combines_twse_and_tpex_company_stocks() -> None:
     assert output["market"].to_list() == ["twse", "tpex"]
 
 
+@pytest.mark.parametrize("reader", [normalize_tick, normalize_book])
+@pytest.mark.parametrize(("value", "expected"), [
+    (None, None), ("0", None), ("False", None), (2, None), (0.0, None),
+    (True, True), (False, False), (1, True), (0, False),
+])
+def test_stock_capture_preserves_explicit_flags_only(reader, value, expected, tmp_path):
+    data = {"code": "2330", "date": date(2026, 7, 20), "datetime": datetime(2026, 7, 20, 9, 1)}
+    args = dict(event_seq=1, worker_index=0, receive_ts_ns=10, receive_monotonic_ns=3)
+    missing = reader("TSE", Payload(data), **args)
+    marked = reader("TSE", Payload(dict(data, simtrade=value, suspend=value, intraday_odd=value)), **args)
+    names = ("simtrade", "suspend", "intraday_odd")
+    path = tmp_path / "flags.parquet"
+    pl.DataFrame([{n: r[n] for n in names} for r in [missing, marked]],
+                 schema={n: pl.Boolean for n in names}).write_parquet(path)
+    unknown, saved = pl.read_parquet(path).rows()
+    assert all(flag is None for flag in unknown)
+    assert all(flag is expected for flag in saved)
+
+
 def test_tick_and_book_normalization_preserve_event_and_receive_time() -> None:
     event_dt = datetime(2026, 7, 20, 9, 0, 1, 123456)
     common = {

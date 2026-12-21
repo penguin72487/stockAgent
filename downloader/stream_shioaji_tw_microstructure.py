@@ -167,6 +167,15 @@ def _exchange_ts_ns(value: Any) -> int:
     return int(localized.timestamp() * 1_000_000_000)
 
 
+def _stock_flag(value: object) -> bool | None:
+    """A missing or malformed stock flag cannot certify a regular trade."""
+    if type(value) is bool:
+        return value
+    if type(value) is int and value in (0, 1):
+        return bool(value)
+    return None
+
+
 def normalize_tick(
     exchange: Any,
     tick: Any,
@@ -218,7 +227,7 @@ def normalize_tick(
     ):
         row[name] = _int(values.get(name))
     for name in ("suspend", "simtrade", "intraday_odd"):
-        row[name] = bool(values.get(name, False))
+        row[name] = _stock_flag(values.get(name))
     return row
 
 
@@ -247,9 +256,9 @@ def normalize_book(
         "exchange_ts_ns": _exchange_ts_ns(values["datetime"]),
         "receive_ts_ns": receive_ts_ns,
         "receive_monotonic_ns": receive_monotonic_ns,
-        "suspend": bool(values.get("suspend", False)),
-        "simtrade": bool(values.get("simtrade", False)),
-        "intraday_odd": bool(values.get("intraday_odd", False)),
+        "suspend": _stock_flag(values.get("suspend")),
+        "simtrade": _stock_flag(values.get("simtrade")),
+        "intraday_odd": _stock_flag(values.get("intraday_odd")),
     }
     fields = {
         "bid_price": _levels(values.get("bid_price"), numeric="float"),
