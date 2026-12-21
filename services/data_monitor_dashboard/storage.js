@@ -1952,19 +1952,17 @@
       review: "收盤或獨立對帳有待確認，暫停估時。",
       next: "前段已封口，後段等待相依核對或接續。",
       final: "八組均待最後對帳和讀者驗收。",
+      reconciled: "八組收支與 44 個後段封包已核對。待核對正式帳本切換日、持倉及服務讀者。",
       inactive: "原重算程序已退出，需檢查最後收盤收據。",
       audit: "獨立核帳未接上，核對後才能採用。"
     };
-    const note = active && job.days < 17 && Number.isSafeInteger(job.segment_minutes) && job.segment_minutes > 0
-      ? "本段約再 " + number(job.segment_minutes) + " 分鐘。八組全量接續後另估。" :
-      active ? (eta ? "依續算均速，" + (late ? "後段" : "前 190 日") + "約再 " + number(job.eta_minutes) + " 分鐘。"
+    const note = active ? (eta ? "依續算均速，" + (late ? "後段" : "前 190 日") + "約再 " + number(job.eta_minutes) + " 分鐘。"
                                 : "樣本累積中，暫無估時。") : notes[job.state] || "進度觀測逾時，暫停估時。";
-    const issue = (job.days < 17 ? "前 17 日只補算受影響帳戶，保留 122 個策略日。" : "") +
-      "已修正 ETF 級距、6 筆過期限價及 12 組特殊日規則。後 44 日按發布時序重放。";
+    const issue = "沿用前 100 日對帳。已修正 ETF 級距、6 筆過期限價及無漲跌幅限制 ETF 的收盤核對。後 44 日按發布時序重放。";
     const audit = Number.isSafeInteger(job.audited) && job.audited > 0 && job.audited <= job.days &&
       Number.isSafeInteger(job.fills) && job.fills >= 0
       ? " 已核對收支 " + number(job.audited) + " 日、" + number(job.fills) + " 筆模擬成交。" : "";
-    return automationCard("paper-replay", label, active ? "自動重算中" : job.state === "next" ? "待接續" : "待核對",
+    return automationCard("paper-replay", label, active ? "自動重算中" : job.state === "next" ? "待接續" : job.state === "reconciled" ? "待讀者切換" : "待核對",
       "8 組策略已計算至 " + job.asof + " 收盤。穿價全平，碰價按量，當日不再進場。" + audit + " " + issue, note + " 正式帳本尚未替換。",
       stamp, active ? "running" : "blocked", {current: job.days, total: job.total, unit: "個交易日"});
   }
@@ -2017,7 +2015,15 @@
     if (data?.inference) cards.unshift(inferenceCard(data.inference, stale));
     if (data?.paper_replay) cards.unshift(replayCard(data.paper_replay, stale));
     const acq = data?.continuous;
-    if (acq?.state) {
+    if (acq?.state === "collecting" && !stale && Number.isSafeInteger(acq.accepted) &&
+        Number.isSafeInteger(acq.rows) && Number.isFinite(Date.parse(acq.batch_observed))) {
+      const quota = Number.isSafeInteger(acq.usage) && Number.isSafeInteger(acq.capacity) &&
+                    acq.capacity > 0 && acq.usage <= acq.capacity && Math.abs(Date.now() - Date.parse(acq.quota_at)) <= 300000;
+      cards.unshift(automationCard("continuous", "FinMind · 持續補件", "自動執行中",
+        "上批於 " + date(acq.batch_observed) + " 完成 " + number(acq.accepted) + " 項，共 " + number(acq.rows) + " 列。",
+        "優先追新，美股分鐘線最後補歷史。開盤不停。" + (quota ? "進度條顯示全帳號近一小時用量。" : "用量待更新。"),
+        acq.observed, "running", quota ? {current: acq.usage, total: acq.capacity, unit: "次請求"} : null));
+    } else if (acq?.state) {
       const live = !stale && ["draining","observing"].includes(acq.state);
       cards.unshift(automationCard("continuous", "FinMind · 補件讀者換版",
         live ? acq.state === "observing" ? "新版接手中" : "原批次執行中" : "交接待核對",
