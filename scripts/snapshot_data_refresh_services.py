@@ -1235,31 +1235,39 @@ def _evidence_schedule(now, *, index=_EVIDENCE_INDEX, hourly=_EVIDENCE_HOURLY, u
 
 
 def _continuous_acquisition(root: Path, now: datetime) -> dict:
-    """Observe the live receipt boundary. No provider calls or directory walks."""
-    task = root / "artifacts/operations/architecture-migration-20261212/one-cut/single-ops-1951"
+    """Only the live collector's own receipts, no provider requests or queue scan."""
+    task = root / "artifacts/operations/architecture-migration-20261212/one-cut/single-ops-2236"
     try:
-        plan = _activity_proof("fm-order.json", "cb3177369c6cf6339dc2f7db331efb26db7b0c08d5b5549ff0331702d5efa29f", task)
-        base = (root / "data_finmind/complement").resolve(strict=True)
+        ready = _activity_proof("fm-complement-ready.json", "491d8712859c69eaf0b6753bdc364d426025e156088c65da716e151fb7cc4f05", task)
+        area = (root / "data_finmind").resolve(strict=True)
+        base = (area / "complement").resolve(strict=True)
         current = _automation_read(base / "worker_status.json", 16384)
-        at = _automation_time(plan["at"], now)
-        status = "review" if now.timestamp() >= plan["deadline"] else "draining"
-        if (task / "fm-complement-deferred.json").exists():
-            status = "review"
-        if (task / "fm-complement-ready.json").exists():
-            ready = _automation_read(task / "fm-complement-ready.json", 16384)
-            if (ready["child"] != current["owner_pid"] or current["phase"] not in {"running","waiting"}
-                    or ready["child"] == plan["owners"]["complement"]["child"]):
-                status = "review"
-            else:
-                at = _automation_time(ready["observed"], now)
-                sample = _automation_read(base / "json_pipeline_last.json", 65536)
-                if (_automation_time(sample["observed_at_utc"], now) >= at and sample["contract_version"] == 36
-                        and sample["configuration_sha256"] == "f0bbf0b663ee0e0ae4a0cad0cd3259537e8fdeb11ef8e0f9741c8253b9d13bef"
-                        and _automation_count(sample["accepted_tasks"]) > 0 and sample["failed_tasks"] == 0
-                        and sample["retained_receipt_windows"]["failed"] == 0):
-                    return {}
-                status = "observing"
-        return dict(state=status, observed=at.isoformat())
+        at = _automation_time(ready["observed"], now)
+        live = _automation_time(current["observed_at_utc"], now)
+        if (current["owner_pid"] != ready["child"] or current["phase"] not in {"running", "waiting"}
+                or current["loaded_runtime_sha256"] != ready["runtime"] or live < at
+                or (now-live).total_seconds() > 1800):
+            return dict(state="review", observed=live.isoformat())
+        sample = _automation_read(base / "json_pipeline_last.json", 65536)
+        seen = _automation_time(sample["observed_at_utc"], now)
+        if seen < at:
+            return dict(state="observing", observed=live.isoformat())
+        if (sample["contract_version"] != 36 or sample["configuration_sha256"] !=
+                "f0bbf0b663ee0e0ae4a0cad0cd3259537e8fdeb11ef8e0f9741c8253b9d13bef"
+                or sample["failed_tasks"] != 0 or sample["retained_receipt_windows"]["failed"] != 0):
+            return dict(state="review", observed=seen.isoformat())
+        out = dict(state="collecting", observed=live.isoformat(), batch_observed=seen.isoformat(),
+                   accepted=_automation_count(sample["accepted_tasks"]), rows=_automation_count(sample["rows"]))
+        try:
+            account = _automation_read(area / "account_status.json", 16384)
+            paid = _automation_time(account["observed_at_utc"], now)
+            used = _automation_count(account["provider_used_in_hour"])
+            cap = _automation_count(account["official_requests_per_hour"])
+            if used <= cap and cap > 0 and (now-paid).total_seconds() <= 300:
+                out.update(usage=used, capacity=cap, quota_at=paid.isoformat())
+        except _ACTIVITY_ERRORS:
+            pass
+        return out
     except _ACTIVITY_ERRORS:
         return dict(state="review")
 
@@ -1267,15 +1275,15 @@ def _continuous_acquisition(root: Path, now: datetime) -> dict:
 def _paper_replay_summary(root: Path, now: datetime, *, cgroups=Path("/sys/fs/cgroup/system.slice")) -> dict:
     """Only a sealed trading day and independently checked totals are eligible."""
     lab = root / "artifacts/operations/architecture-migration-20261212/one-cut"
-    task = lab / "single-ops-1951/revision"
+    task = lab / "single-ops-2236/revision"
     audit = task / "audit"
     try:
-        began = _activity_proof("revision-order.json", "2e994179393eca199961932b414a236f5d7853d9e4e8a3be353c5fe88fcb1ee0", task.parent)
+        began = _activity_proof("revised-order.json", "7f0ad58938d1d0233e455fcf4b305a6d960128ba63f45081eb99593a80f50d32", task.parent)
         v = _automation_read(task / "ledger/prefix.json", 4096)
         n = _automation_count(v["days"])
         stamp = _automation_time(v["at"], now)
         session = datetime.strptime(v["asof"], "%Y-%m-%d")
-        if (not 1 <= n <= 190 or not "2026-01-02" <= v["asof"] <= "2026-10-16"
+        if (v.get("prior") != "dec0a60dd746a018c6947312af933f28d3ee96bbe8ccf451041b244a141ebbac" or not 100 <= n <= 190 or not "2026-01-02" <= v["asof"] <= "2026-10-16"
                 or (n == 190) != (v["asof"] == "2026-10-16")
                 or v["calendar"] != 234 or v["markets"] != 8 or v["may_promote"] is not False
                 or v["assumption"] != "2026_paper_only_one_tick_touch_capacity_strict_cross_full_no_reentry_v1"
@@ -1284,15 +1292,30 @@ def _paper_replay_summary(root: Path, now: datetime, *, cgroups=Path("/sys/fs/cg
         result = dict(days=n, total=234, batch=190, asof=session.date().isoformat(), observed=stamp.isoformat())
         progress = _automation_read(audit / "progress.json", 65536)
         checked = _automation_count(progress["days"])
-        if (0 < checked <= n and progress["script"] == "44bd573fe3ffed69eb837f4cfa91cd010b5b559733f1788bbc66f40d379ef2a7"
+        if (0 < checked <= n and progress["script"] == "a97b4510ce6ae64e1f8ea2bda606437f0455662ae8875165300c42eb608e8a65"
                 and not progress["issues"] and progress["totals"]["strategy_days"] == checked * 8
                 and progress["asof"] <= v["asof"] and (checked != n or progress["asof"] == v["asof"])):
             result.update(audited=checked, fills=_automation_count(progress["totals"]["fills"]))
+        validation = task.parent / "validation"
+        if n == 190 and result.get("audited") == n and (validation / "accepted.json").exists():
+            final = _automation_read(validation / "accepted.json", 65536)
+            if (final["status"] != "verified_private_tail_counter_assertion_only"
+                    or final["order"] != "7f0ad58938d1d0233e455fcf4b305a6d960128ba63f45081eb99593a80f50d32" or final["invocation"] != "86f9684c14494d2784b8584e9b603193"
+                    or not final["original_block_preserved"] or final["verified_days"] != 234
+                    or final["tail_days"] != 44 or final["asof"] != "2026-12-21"
+                    or final["may_promote"] is not False or final["broker_orders"] != 0
+                    or len(final["sealed_days"]) != 44 or final["sealed_days"][final["asof"]] != final["tip"]
+                    or final["front"] != _automation_read(task / "front.json", 16384)["check"]):
+                return dict(result, state="review")
+            result.update(state="reconciled", days=234, batch=234, audited=234, asof=final["asof"],
+                          fills=result["fills"] + _automation_count(final["tail_totals"]["fills"]),
+                          observed=_automation_time(final["at"], now).isoformat())
+            return result
         if (task / "blocked.json").exists() or (audit / "blocked.json").exists() or (task / "ledger/unresolved.json").exists():
             return dict(result, state="review")
         def alive():
             try:
-                with (cgroups / "stockagent-revision-1951.service/cgroup.events").open("rb") as stream:
+                with (cgroups / "stockagent-revision-2236b.service/cgroup.events").open("rb") as stream:
                     flags = stream.read(256).splitlines()
                 return b"populated 1" in flags and b"frozen 1" not in flags
             except OSError:
@@ -1300,7 +1323,7 @@ def _paper_replay_summary(root: Path, now: datetime, *, cgroups=Path("/sys/fs/cg
         if n == 190:
             if not (audit / "verified.json").exists():
                 return dict(result, state="review")
-            progress_path = lab / "single-tail-1951/work/progress.json"
+            progress_path = lab / "single-ops-2236/tail-b/work/progress.json"
             if progress_path.exists():
                 tail = _automation_read(progress_path, 8192)
                 done = _automation_count(tail["days"])
@@ -1322,20 +1345,16 @@ def _paper_replay_summary(root: Path, now: datetime, *, cgroups=Path("/sys/fs/cg
             return dict(result, state="inactive")
         if n - result.get("audited", 0) > 1:
             return dict(result, state="audit")
+        started = _automation_time(began["at"], now)
+        if n == 100:
+            stamp = started
+            result.update(observed=stamp.isoformat())
         if (now - stamp).total_seconds() > 300:
             return dict(result, state="stale")
-        if n >= 6:
-            started = _automation_time(began["at"], now)
-            seconds = (stamp - started).total_seconds() / (n - 4)
-            # One-account corrections and the eight-account run are different populations.
+        if n > 100 and result.get("audited", 0) >= 101:
+            seconds = (stamp - started).total_seconds() / (n - 100)
             if 0 < seconds <= 300:
-                if n < 17:
-                    result["segment_minutes"] = max(1, round(seconds * (17-n) / 60))
-                elif n >= 21:
-                    start_full = _automation_time((audit / "day-2026-01-26.json").stat().st_mtime, now)
-                    rate = (stamp-start_full).total_seconds() / (n-17)
-                    if 0 < rate < 300:
-                        result["eta_minutes"] = max(1, round(rate * (190-n) / 60))
+                result["eta_minutes"] = max(1, round(seconds * (190 - n) / 60))
         return dict(result, state="running")
     except _ACTIVITY_ERRORS:
         return {"state": "unconfirmed"}
