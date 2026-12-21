@@ -37,7 +37,7 @@
 | `code:web-snapshot` | `services/*_dashboard/*`、`public_daily_quotes.py`、共用快照與前端增量更新 | 可與儲存域平行開發（隔離驗證） |
 | `code:training-recipe` | 訓練資料投影、自然分片與完整配方驗證 | 可與儲存域平行；不動正式訓練鎖 |
 | `collab:protocol` | 跨代理協作工具、文件與交接索引 | 輕量短租約 |
-| `git:commit` | Git 暫存與提交（預設保留給 23:30 `stockagent-daily-git.timer`） | 兩代理皆不手動提交推送 |
+| `git:commit` | Git 暫存與提交（預設保留給 22:30 `stockagent-daily-git.timer`） | 兩代理皆不手動提交推送 |
 
 ---
 

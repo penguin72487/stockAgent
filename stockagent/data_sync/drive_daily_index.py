@@ -146,7 +146,7 @@ def seal(queue):
     return spool.identity({k: v for k, v in queue.items() if k != 'observed_at_epoch'})
 
 
-def reconcile(cold: Path, base: Path, catalog: Path, state: Path, drive, *, recheck):
+def reconcile(cold: Path, base: Path, catalog: Path, state: Path, drive, *, recheck, retired_reference_evidence=False):
     """Retain every prior verified version. Advance just the independently passing heads."""
     path = state/'current.json'
     old = previous(path)
@@ -193,6 +193,21 @@ def reconcile(cold: Path, base: Path, catalog: Path, state: Path, drive, *, rech
         except (OSError, SnapshotError, KeyError, TypeError, AttributeError, ValueError):
             failed += 1
 
+    archived_report = None
+    if retired_reference_evidence:
+        from stockagent.data_sync import reference_archive_evidence as retired
+        try:
+            extra, archived_objects, archived_report = retired.collect(cold, base, drive, listing, public, old)
+            require(not (set(extra) & set(heads.values())))
+            for digest, record in extra.items():
+                require(digest not in approved or approved[digest] == record)
+            approved.update(extra)
+        except (OSError, SnapshotError, KeyError, TypeError, AttributeError, ValueError):
+            # Keep the original queue independently useful if this historical check fails.
+            extra, archived_objects, archived_report = {}, {}, None
+    else:
+        archived_objects = {}
+
     # The native queue can refresh during network I/O. Ignore a timestamp-only refresh.
     recheck()
     require(seal(read_queue(base)) == seal(queue) and spool.document(catalog) == source)
@@ -206,9 +221,15 @@ def reconcile(cold: Path, base: Path, catalog: Path, state: Path, drive, *, rech
     current.update(heads)
     prior = set(old['objects'])
     versions = {**old['versions'], **approved}
-    fresh = {**old, 'heads': current, 'versions': versions, 'objects': sorted(prior.union(objects))}
+    fresh = {**old, 'heads': current, 'versions': versions,
+             'objects': sorted(prior.union(objects).union(archived_objects))}
     if fresh != old:
         write_private(path, {**fresh, 'sha256': spool.identity(fresh)})
+    if archived_report is not None:
+        try:
+            retired.receipt(state, archived_report, fresh)
+        except (OSError, SnapshotError, KeyError, TypeError, ValueError):
+            pass
     retained = len(versions.keys() - set(current.values()))
     pending, pending_history = total - len(heads), historical - history
     stage = ('waiting_evidence' if failed or missing or counts.get('history_identity_pending')

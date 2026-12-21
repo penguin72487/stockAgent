@@ -1433,6 +1433,95 @@ def _metadata_legacy_delay(result):
     return .05
 
 
+class _IdleFrontiers:
+    """Rule out work only when *both* unfiltered due indexes are empty.
+
+    These hints cannot authorize any request. Every actual selection still
+    goes through all owner, pacing, admission and fairness checks. Connection
+    triggers evict affected publishers, even for rolled-back DML. Reads
+    never populate the hints inside a transaction. No persistent writes.
+    """
+
+    def __init__(self, db):
+        self.db, self.deadlines = db, {}
+        self.enabled = False
+        if type(db) is not sqlite3.Connection or db.in_transaction:
+            return
+        try:
+            if self._triggers() or self._shadowed():
+                return
+            # Do not retain the owner in the SQLite callback after close.
+            deadlines = self.deadlines
+
+            def invalidate(provider):
+                deadlines.pop(provider, None)
+
+            db.create_function('news_frontier_dirty_v1', 1, invalidate)
+            db.execute('SAVEPOINT news_idle_frontiers')
+            try:
+                for table, columns in (('articles', 'provider,state,due'),
+                                       ('discovery', 'provider,due,superseded_by_windows_json')):
+                    for action, watch in (('INSERT', 'NEW'), ('DELETE', 'OLD'),
+                                          ('UPDATE OF ' + columns, 'OLD,NEW')):
+                        body = ''.join(f'SELECT news_frontier_dirty_v1({r}.provider);' for r in watch.split(','))
+                        name = 'news_idle_v1_' + table + '_' + action.split()[0]
+                        db.execute(f'CREATE TEMP TRIGGER {name} AFTER {action} ON main.{table} BEGIN {body} END')
+                self.triggers = self._triggers()
+                self.schema = self._schema()
+                self.external = db.execute('PRAGMA main.data_version').fetchone()[0]
+                self.enabled = True
+            except BaseException:
+                db.execute('ROLLBACK TO news_idle_frontiers')
+                raise
+            finally:
+                db.execute('RELEASE news_idle_frontiers')
+        except sqlite3.Error:
+            self.enabled = False
+
+    def _triggers(self):
+        return tuple(tuple(row) for row in self.db.execute(
+            "SELECT name,sql FROM sqlite_temp_master WHERE type='trigger' AND name GLOB 'news_idle_v1_*' ORDER BY name"))
+
+    def _shadowed(self):
+        return self.db.execute("SELECT 1 FROM sqlite_temp_master WHERE type IN ('table','view') "
+                               "AND lower(name) IN ('articles','discovery')").fetchone()
+
+    def _schema(self):
+        return (self.db.execute('PRAGMA main.schema_version').fetchone()[0],
+                self.db.execute('PRAGMA temp.schema_version').fetchone()[0])
+
+    def idle(self, queue, provider):
+        if not self.enabled or self.db is not queue.db or self.db.in_transaction:
+            return False
+        db = self.db
+        try:
+            external = db.execute('PRAGMA main.data_version').fetchone()[0]
+            schema = self._schema()
+            if schema != self.schema:
+                self.deadlines.clear()
+                if schema[0] != self.schema[0] or self._triggers() != self.triggers or self._shadowed():
+                    self.enabled = False
+                    return False
+                self.schema = schema
+            if external != self.external:
+                self.deadlines.clear()
+                self.external = external
+            if provider not in self.deadlines:
+                article = queue._unscoped_article_wake_deadlines([provider], None).get(provider)
+                page = db.execute('SELECT due FROM discovery INDEXED BY discovery_due_frontier '
+                                  'WHERE provider=? AND superseded_by_windows_json IS NULL '
+                                  'ORDER BY due LIMIT 1', (provider,)).fetchone()
+                values = [n for n in (article, page[0] if page else None) if n is not None]
+                if (any(type(n) not in (int, float) or not math.isfinite(n) for n in values)
+                        or external != db.execute('PRAGMA main.data_version').fetchone()[0]):
+                    return False
+                self.deadlines[provider] = min(values, default=math.inf)
+            return time.time() < self.deadlines[provider]
+        except (TypeError, sqlite3.Error):
+            self.enabled = False
+            return False
+
+
 def run_cycle(queue: NewsQueue, http: NewsHTTP, config: dict, *, max_articles: int, max_discovery_requests: int = 64,
               executor=None, max_run_seconds: float | None = None, provider_ids: set[str] | None = None,
               continuous_budgets: bool = False, refresh_metadata=None, defer_final_status: bool = False,
@@ -1453,7 +1542,7 @@ def run_cycle(queue: NewsQueue, http: NewsHTTP, config: dict, *, max_articles: i
     if continuous_budgets and config.get("adaptive_rate", {}).get("enabled") and http.capacity_controller is None:
         from downloader.news_fulltext_capacity import PublisherCapacity
         http.capacity_controller = PublisherCapacity(http, config)
-    queue.http_capacity_snapshot = http.capacity_snapshot
+    queue.http_capacity_snapshot = getattr(http, 'heartbeat_capacity_snapshot', http.capacity_snapshot)
     queue.provider_cooldown_snapshot = http.cooldown_snapshot
     queue.http_traffic_snapshot = http.traffic_snapshot
     requests_at_start = dict(http.requests_by_provider)
@@ -1493,6 +1582,11 @@ def run_cycle(queue: NewsQueue, http: NewsHTTP, config: dict, *, max_articles: i
     last_original_resolution = started - config['original_url_resolution_interval_seconds']
     pending_records, futures = [], {}
     pending_bytes, pending_raw_bytes, last_flush, last_status = 0, 0, time.monotonic(), 0
+    # Rapid resident cycles already publish a complete, acknowledged view
+    # between runs. Keep their 15-second running heartbeat on the owner's
+    # clock. A fresh owner, disk recovery and one-shot runs start as before.
+    if continuous_budgets and defer_final_status:
+        last_status = getattr(queue, '_service_cycle_published_at', 0)
     active = {provider: 0 for provider, source in queue.registry.sources.items()
               if source.request_enabled and (provider_ids is None or provider in provider_ids)}
     priority_providers = tuple(provider for provider in config.get('provider_priority', ()) if provider in active)
@@ -1504,6 +1598,11 @@ def run_cycle(queue: NewsQueue, http: NewsHTTP, config: dict, *, max_articles: i
     metadata_legacy_due = {provider: 0.0 for provider in metadata_legacy_providers}
     metadata_legacy_ready = continuous_budgets and bool(metadata_legacy_providers)
     provider_order = deque(active)
+    idle_frontiers = None
+    if continuous_budgets and type(queue) is NewsQueue:
+        idle_frontiers = getattr(queue, '_idle_frontiers', None)
+        if idle_frontiers is None:
+            idle_frontiers = queue._idle_frontiers = _IdleFrontiers(queue.db)
     # Sample before requeueing complete articles or seeding discovery. A
     # blocked cycle cannot dispatch either, so repeating those writes while
     # waiting for backing space only consumes the reserve and changes status.
@@ -1782,6 +1881,15 @@ def run_cycle(queue: NewsQueue, http: NewsHTTP, config: dict, *, max_articles: i
                     if not (continuous_budgets and spare_for_other
                             and http.may_prefetch_short_local_pacing(provider, _SHORT_PACING_PREFETCH_SECONDS)):
                         continue
+                # Independent candidate metadata still has its own chance.
+                if (idle_frontiers is not None
+                        and provider not in getattr(queue, 'native_candidate_ready_providers', ())
+                        and idle_frontiers.idle(queue, provider)):
+                    queue.metrics.count(provider, 'frontier_idle_dispatch_skips')
+                    continue
+                if cycle_stopping():
+                    draining = True
+                    break
                 submitted_before_provider = submitted_in_round
                 excluded_origins = tuple(http.blocked_robots_origins(provider))
                 excluded_hosts = http.blocked_gateway_hosts(provider)
@@ -2402,18 +2510,23 @@ def _publish_service_cycle(queue, http, result, activity, *, include_cycle_rate=
         if include_cycle_rate:
             options['run_seconds'] = cycle['wall_seconds']
             options['accepted_this_run'] = cycle['durably_accepted_versions']
-    return queue.status(requests_by_provider=http.requests_by_provider, response_bytes=http.response_bytes,
-                        activity=activity, provider_cooldowns=http.cooldown_snapshot(), **options)
+    snapshot = queue.status(requests_by_provider=http.requests_by_provider, response_bytes=http.response_bytes,
+                            activity=activity, provider_cooldowns=http.cooldown_snapshot(), **options)
+    if hasattr(queue, '_service_cycle_published_at'):
+        queue._service_cycle_published_at = time.monotonic() if activity != 'waiting_disk' else 0
+    return snapshot
 
 
 @contextmanager
 def _service_cycle_snapshots(queue):
     """Scope inventory's last completed cycle to this resident owner only."""
     queue._service_last_completed_cycle = None
+    queue._service_cycle_published_at = 0
     try:
         yield
     finally:
         del queue._service_last_completed_cycle
+        del queue._service_cycle_published_at
 
 
 def run_service(queue: NewsQueue, http: NewsHTTP, config: dict, *, max_articles: int, max_discovery_requests: int,
@@ -2427,7 +2540,7 @@ def run_service(queue: NewsQueue, http: NewsHTTP, config: dict, *, max_articles:
     http.metrics = queue.metrics
     # Metadata inventory publishes status before the first cycle. Give it the
     # same loaded source deadlines/capacity as every later progress heartbeat.
-    queue.http_capacity_snapshot = http.capacity_snapshot
+    queue.http_capacity_snapshot = getattr(http, 'heartbeat_capacity_snapshot', http.capacity_snapshot)
     queue.provider_cooldown_snapshot = http.cooldown_snapshot
     queue.http_traffic_snapshot = http.traffic_snapshot
     from downloader.news_fulltext_wake import OwnerMailboxWake

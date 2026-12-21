@@ -6,10 +6,13 @@ their existing authority and recovery contracts.
 """
 from __future__ import annotations
 
+import base64
 from copy import deepcopy
 from datetime import datetime, timezone
+import json
 import math
 import sqlite3
+import zlib
 
 
 STATUS_PROJECTION_CONTRACT_VERSION = 3
@@ -24,6 +27,60 @@ STATUS_VALUE_COPY_CONTRACT_VERSION = 1
 
 _JSON_SCALARS = frozenset((type(None), bool, int, float, str))
 _NOT_COPIED = object()
+
+# The public projection uses completion_observation, not transfer calibration.
+# Keep diagnostics lossless and in the same atomic file; never dereference a
+# moving rate_calibration.json from a reader of an older heartbeat.
+_PACKED_HISTORY = 'history_zlib_base64_v1'
+_MAX_HISTORY_BYTES = 16 * 1024 * 1024
+
+
+def heartbeat_calibration(provider, state, cache):
+    """Encode a provider's immutable window generation only when replaced.
+
+    The capacity controller never edits a committed sample. Every append
+    replaces the history list. Keep a strong reference to exactly one list
+    per provider, not a process-global cache or a reusable integer id.
+    """
+    history = state['history']
+    if not history or _PACKED_HISTORY in state:
+        return {key: copy_status_value(value[-CAPACITY_STATUS_HISTORY_LIMIT:] if key == 'history'
+                                       else value) for key, value in state.items()}
+    previous = cache.get(provider)
+    if previous is None or previous[0] is not history:
+        raw = json.dumps(history[-CAPACITY_STATUS_HISTORY_LIMIT:], ensure_ascii=False,
+                         separators=(',', ':')).encode()
+        encoded = (base64.b64encode(zlib.compress(raw, 1)).decode('ascii')
+                   if len(raw) <= _MAX_HISTORY_BYTES else None)
+        cache[provider] = history, encoded if encoded and len(encoded) < len(raw) else None
+    encoded = cache[provider][1]
+    result = {key: copy_status_value(value) for key, value in state.items() if key != 'history'}
+    if encoded is None:
+        result['history'] = copy_status_value(history[-CAPACITY_STATUS_HISTORY_LIMIT:])
+    else:
+        result[_PACKED_HISTORY] = encoded
+    return result
+
+
+def read_heartbeat_calibration(state):
+    """Restore private historical diagnostics. Refuse truncation or two heads."""
+    if not isinstance(state, dict) or _PACKED_HISTORY not in state:
+        return state
+    encoded = state[_PACKED_HISTORY]
+    if ('history' in state or type(encoded) is not str or len(encoded) > _MAX_HISTORY_BYTES):
+        raise ValueError('invalid_news_capacity_history')
+    try:
+        stream = zlib.decompressobj()
+        raw = stream.decompress(base64.b64decode(encoded, validate=True), _MAX_HISTORY_BYTES + 1)
+        if len(raw) > _MAX_HISTORY_BYTES or not stream.eof or stream.unused_data:
+            raise ValueError('invalid_news_capacity_history')
+        rows = json.loads(raw)
+    except (ValueError, zlib.error) as exc:
+        raise ValueError('invalid_news_capacity_history') from exc
+    if (type(rows) is not list or not 0 < len(rows) <= CAPACITY_STATUS_HISTORY_LIMIT
+            or any(type(row) is not dict for row in rows)):
+        raise ValueError('invalid_news_capacity_history')
+    return {key: value for key, value in state.items() if key != _PACKED_HISTORY} | {'history': rows}
 
 
 def cnyes_local_replay_retries(db, source, focus):

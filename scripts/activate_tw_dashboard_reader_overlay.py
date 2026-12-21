@@ -715,7 +715,7 @@ def main():
             _handoff_reader(release, old, roster, paper_scope, browser, record)
     # A failed WAN path is not a reason to roll back a verified local reader.
     try:
-        public = browser("https://penguin72487.dpdns.org","public-grid")
+        public = browser("https://penguin72487.com","public-grid")
         if configured_release(ROOT,role="public")!=release:
             raise ValueError("public release changed during external readback")
         if not (versions or inventory) and json.loads(_control_bytes(release, receipt=True)).get("public_ui"):

@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 
 from downloader.artifact_io import atomic_write_json
 from scripts.probe_browser_runtime import browser_profile_launch_options
+from scripts.tw_public_observed_release import PUBLIC_TW_URL as PUBLIC_URL
 from stockagent.live.tw_day_trade_futures_preview import (
     FUTURES_OPEN, MAX_REFERENCE_SYMBOLS, OBSERVATION_END, PREVIEW_COMMIT_END, opening_coverage_summary,
 )
@@ -32,7 +33,6 @@ from scripts.tw_signal_phase_evidence import (
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PUBLIC_URL = "https://penguin72487.dpdns.org/tw-day-trade/"
 # A missing/removed mode cannot make this acceptance turn green by shrinking
 # the roster. Change this independently when the formal deployment changes.
 EXPECTED = frozenset({
@@ -872,6 +872,7 @@ def main() -> int:
         parser.error("observer receipt must be new")
     output.parent.mkdir(parents=True, exist_ok=True)
     proof = {"contract": "native_public_tw_signal_phase_observation_v2", "phase": args.phase,
+             "observed_url": PUBLIC_URL,
              "session_date": now.date().isoformat(), "armed_at": now.isoformat(),
              "phase_start": start.isoformat(), "display_deadline": due.isoformat(),
              "observation_end": deadline.isoformat(), "simulated": True, "broker_orders": False,

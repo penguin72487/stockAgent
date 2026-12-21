@@ -695,6 +695,7 @@ def publish(
     retained_recovery=False,
     write_admission=None,
     migration_restore_waiver=None,
+    journal_preparation=None,
 ):
     """Attempt a lossless generation at the original private publisher. None selects its normal ZIP writer."""
     if (dataset not in MEASURED and not retained_recovery) or not eligible(dataset, metadata):
@@ -786,7 +787,16 @@ def publish(
         if admit_install:
             admit_install(count)
 
+    def waiting():
+        if progress is not None:
+            progress("waiting_D_publication_turn", 0, 0)
+
+    # The operation owner pins the closed source. Drop the shared activity
+    # and catalog fences during frame work. Exit the D locks before waiting
+    # for either outer fence, including fallback and unchanged returns.
+    turn = journal_preparation(waiting) if journal_preparation is not None else contextlib.nullcontext()
     with (
+        turn as before_head,
         p._try_publication_lock(locks / "publish-retention-global.lock", shared=True),
         p._try_publication_lock(locks / ("publish-" + dataset + ".lock")),
     ):
@@ -866,6 +876,15 @@ def publish(
             if previous.manifest["schema_version"] == SCHEMA and physical == _logical(
                 base_rows
             ):
+                if journal_preparation is not None:
+                    if not callable(before_head):
+                        raise SnapshotError("SQLite reuse lacks a valid catalog owner")
+                    before_head()
+                    if p.resolve_latest_packed(cold, dataset, require_objects=False).manifest_sha256 != previous.manifest_sha256:
+                        raise SnapshotError("SQLite delta fixed head changed at reuse")
+                    for entry in entries:
+                        p._ensure_source_stat(source / entry.path, entry)
+                    guard()
                 return previous
             inv = landing / "inventory.gz"
             inventory_sha = p._write_inventory(inv, entries)
@@ -1024,6 +1043,17 @@ def publish(
                 adaptive_inventory_memory=True,
                 progress=report_verification,
             )
+            if journal_preparation is not None:
+                if not callable(before_head):
+                    raise SnapshotError("SQLite publication lacks a valid catalog owner")
+                # Rejoin before the final control checks and before any
+                # manifest or head is made visible. Nothing in the data path
+                # needs this short lease.
+                before_head()
+                if p.resolve_latest_packed(cold, dataset, require_objects=False).manifest_sha256 != previous.manifest_sha256:
+                    raise SnapshotError("SQLite delta fixed head changed at handoff")
+                if defer_decode and not retained_recovery and restore_waiver() != migration_restore_waiver:
+                    raise SnapshotError("SQLite restoration scope changed before commit")
             for entry in entries:
                 p._ensure_source_stat(source / entry.path, entry)
             if (

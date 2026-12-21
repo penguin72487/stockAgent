@@ -346,7 +346,7 @@ def test_market_history_shows_current_connection_wait_over_previous_quota_result
     assert market['status_label'] == '連線額度保留即時行情'
 
 
-def test_us_market_open_keeps_last_verified_read_only_login_outcome(tmp_path):
+def test_us_market_open_does_not_promote_historical_login_outcome(tmp_path, monkeypatch):
     paths = ShioajiMonitorPaths.from_repo(tmp_path)
     schedule = paths.us_history_schedule
     schedule.parent.mkdir(parents=True)
@@ -354,13 +354,20 @@ def test_us_market_open_keeps_last_verified_read_only_login_outcome(tmp_path):
     access = schedule.with_name('marketdata_access.json')
     access.write_text(json.dumps({'state': 'production_marketdata_permission_rejected',
         'observed_at_utc': '2026-12-06T18:00:00Z', 'read_only': True, 'token': 'not-for-frontend'}))
+    read = monitor._read_json
+
+    def safe_read(path):
+        assert path != access
+        return read(path)
+
+    monkeypatch.setattr(monitor, "_read_json", safe_read)
     result = monitor._us_history_pipelines(paths)
     assert len(result) == 2
     for row in result:
         assert row['status_label'] == '美股正規盤中，盤外續抓'
         clocks = {metric['label']: metric['value'] for metric in row['metrics']}
-        assert clocks['正式登入觀測時間'] == '2026-12-06T18:00:00+00:00'
-        assert '正式環境行情權限' in clocks['最近正式登入結果']
+        assert '正式登入觀測時間' not in clocks
+        assert '最近正式登入結果' not in clocks
     assert 'not-for-frontend' not in json.dumps(result, ensure_ascii=False)
 
 

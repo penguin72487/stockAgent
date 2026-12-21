@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import stat
 import sys
 import tempfile
 import time
@@ -37,6 +38,7 @@ from stockagent.data.finlab_transport import (  # noqa: E402
     HTTP_COUNTERS, WorkerHTTPTransport, SignedMinutePrefetch, validate_prefetch_sdk,
 )
 from stockagent.data_sync.desync_snapshots import SnapshotError  # noqa: E402
+from stockagent.data_sync import source_seals  # noqa: E402
 from scripts.finlab_columnar import (  # noqa: E402
     PROCESSING_CONTRACT_VERSION, PROCESSING_ENGINE, date_column, source_attrs,
     to_polars, write_parquet, timestamp_bounds,
@@ -244,7 +246,7 @@ def _futures_workspace_objects(root: Path, key: str) -> Path:
 
 def fetch_partition(root: Path, key: str, day: date, *, now: datetime,
                     reference_root: Path | None = None, force_download: bool = True,
-                    futures_workspace: bool = False) -> dict:
+                    futures_workspace: bool = False, _seals=None) -> dict:
     from finlab import data
 
     if futures_workspace:
@@ -257,16 +259,107 @@ def fetch_partition(root: Path, key: str, day: date, *, now: datetime,
                      **({"save_to_storage": False} if key.startswith("tw_tick:") else {}))
     try:
         return persist_partition_frame(root, key, day, frame, reference_root=reference_root,
-                                       futures_workspace=futures_workspace)
+                                       futures_workspace=futures_workspace, _seals=_seals)
     except (SnapshotError, OSError) as exc:
         if futures_workspace:
             raise FuturesWorkspacePersistenceUnknown() from exc
         raise
 
 
+def _index_partitions(root, parts):
+    """One optional E transaction per completed provider window. No history scan.
+
+    A source receipt remains authoritative. A stamp proves only the bytes
+    of one immutable object, never provider coverage or release eligibility.
+    SourceSeals.match requires a separately selected exact prior manifest.
+    """
+    if not parts or root != REPO_ROOT / "data_finlab":
+        return False
+    try:
+        location = source_seals._location(root)
+        if location is None or location[0] != root:
+            return False
+        device = root.stat().st_dev
+        batches, rows = [], []
+        for part in parts:
+            current = part.path.lstat()
+            relative = part.path.relative_to(root)
+            if (relative.parent.as_posix() not in ("intraday/objects", "intraday/objects/futures-workspace-v1")
+                    or not re.fullmatch(r"[0-9a-f]{64}", part.sha256)
+                    or not relative.name.endswith("-" + part.sha256[:24] + ".parquet")
+                    or source_seals.generation(current) != part.identity or current.st_dev != device
+                    or not stat.S_ISREG(current.st_mode) or stat.S_IMODE(current.st_mode) != part.mode
+                    or current.st_uid != os.geteuid() or current.st_nlink != 1 or part.mode & 0o222
+                    or part.path.resolve(strict=True) != part.path):
+                return False
+            # Stable by partition/bytes across window boundaries, corrections,
+            # replays and reboot. The volatile inode stamp is kept separately.
+            path = os.fsencode(relative)
+            record = hashlib.sha256(b"finlab-day-v1\0" + path + b"\0" + bytes.fromhex(part.sha256))
+            identity = b"\0finlab-day-v1/" + record.digest()
+            batches.append((identity, record.hexdigest(), 1, current.st_size))
+            rows.append((path, location[2], source_seals._encoded(part.identity, part.mode),
+                         part.sha256, identity))
+        with source_seals._writable_index(location, 128 * 1024 + len(rows) * 16384) as db:
+            db.executemany("INSERT INTO batches VALUES (?,?,?,?) ON CONFLICT(path) DO NOTHING", batches)
+            for item in batches:
+                if db.execute("SELECT * FROM batches WHERE path=?", item[:1]).fetchone() != item:
+                    raise SnapshotError("Conflicting FinLab partition identity")
+            db.executemany("INSERT INTO members VALUES (?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET "
+                           "boot=excluded.boot,generation=excluded.generation "
+                           "WHERE (sha,batch_path)=(excluded.sha,excluded.batch_path) AND "
+                           "(boot,generation) IS NOT (excluded.boot,excluded.generation)", rows)
+        return True
+    except Exception:
+        # This is called only *after* durable source receipts. A busy or
+        # unavailable disposable index must never reissue a provider request.
+        return False
+
+
+def _sealed_partition(frame, attrs, directory, objects, key, day):
+    """Digest Arrow output into the already-open fd. Never replace a collision."""
+    with tempfile.NamedTemporaryFile(
+        dir=directory, prefix=".finlab-intraday-", suffix=".parquet.tmp", delete=False,
+    ) as handle:
+        temporary = Path(handle.name)
+        try:
+            sink = source_seals._ParquetDigest(handle)
+            write_parquet(frame, sink, attrs=attrs)
+            handle.flush()
+            digest = sink.digest.hexdigest()
+            name = f"{safe_stem(key)}-{day.isoformat()}-{digest[:24]}.parquet"
+            destination = directory / name
+            os.fchmod(handle.fileno(), 0o400)
+            info = os.fstat(handle.fileno())
+            if (info.st_size != sink.size or info.st_nlink != 1 or not stat.S_ISREG(info.st_mode)
+                    or source_seals.generation(temporary.lstat()) != source_seals.generation(info)):
+                raise SnapshotError("FinLab temporary partition changed")
+            try:
+                os.link(temporary, destination, follow_symlinks=False)
+            except FileExistsError:
+                # Existing writable and pre-upgrade objects keep their modes.
+                # A digest of the *new* stream cannot prove the existing file.
+                before = destination.lstat()
+                if (not stat.S_ISREG(before.st_mode) or before.st_size != sink.size
+                        or _file_sha256(destination) != digest
+                        or source_seals.generation(before) != source_seals.generation(destination.lstat())):
+                    raise ValueError("intraday content-addressed object hash mismatch")
+                info = before
+            else:
+                temporary.unlink()
+                info = os.fstat(handle.fileno())
+                if (info.st_size != sink.size or info.st_nlink != 1 or info.st_mode & 0o222
+                        or source_seals.generation(info) != source_seals.generation(destination.lstat())):
+                    raise SnapshotError("FinLab partition changed at publication")
+            return source_seals.SealedMember(objects / name, digest, source_seals.generation(info),
+                                             stat.S_IMODE(info.st_mode))
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
 def persist_partition_frame(root: Path, key: str, day: date, frame, *,
                             reference_root: Path | None = None, attrs: dict | None = None,
-                            futures_workspace: bool = False) -> dict:
+                            futures_workspace: bool = False, _seals=None) -> dict:
     """One shared validation/unit/object/receipt path for single dates and ranges."""
     attrs = source_attrs(frame) if attrs is None else attrs
     frame = to_polars(frame)
@@ -316,42 +409,24 @@ def persist_partition_frame(root: Path, key: str, day: date, frame, *,
         directory_fd = (os.open(objects, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                         if futures_workspace else None)
         directory_handle = Path(f"/proc/self/fd/{directory_fd}") if directory_fd is not None else objects
-        temporary = None
         try:
-            with tempfile.NamedTemporaryFile(
-                dir=directory_handle, prefix=".finlab-intraday-", suffix=".parquet.tmp", delete=False,
-            ) as handle:
-                temporary = Path(handle.name)
-            write_parquet(frame, temporary, attrs=attrs)
-            digest = hashlib.sha256()
-            with temporary.open("rb") as handle:
-                for chunk in iter(lambda: handle.read(8 * 1024 * 1024), b""):
-                    digest.update(chunk)
-            digest_text = digest.hexdigest()
-            destination = objects / f"{safe_stem(key)}-{day.isoformat()}-{digest_text[:24]}.parquet"
-            anchored_destination = directory_handle / destination.name
-            if anchored_destination.exists():
-                existing = hashlib.sha256()
-                with anchored_destination.open("rb") as handle:
-                    for chunk in iter(lambda: handle.read(8 * 1024 * 1024), b""):
-                        existing.update(chunk)
-                if existing.hexdigest() != digest_text:
-                    raise ValueError("intraday content-addressed object hash mismatch")
-            else:
-                os.replace(temporary, anchored_destination)
+            part = _sealed_partition(frame, attrs, directory_handle, objects, key, day)
             payload.update({
-                "parquet_path": str(destination.relative_to(root)),
-                "parquet_size_bytes": anchored_destination.stat().st_size,
-                "sha256": digest_text,
+                "parquet_path": str(part.path.relative_to(root)),
+                "parquet_size_bytes": part.identity[2],
+                "sha256": part.sha256,
             })
         finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
             if directory_fd is not None:
                 os.close(directory_fd)
     if futures_workspace:
         _futures_workspace_objects(root, key)  # Do not publish a receipt for a vanished mount.
     _atomic_json(receipt_path, payload)
+    if status == "downloaded_unverified_for_pit" and not part.mode & 0o222:
+        if _seals is None:
+            _index_partitions(root, [part])
+        else:
+            _seals.append(part)
     return payload
 
 
@@ -473,15 +548,17 @@ def fetch_futures_range(root: Path, key: str, days: list[date]) -> dict[str, dic
                 or missing is not None and day in missing
                 else record_futures_window_single_retry(root, key, day, reason)} for day in days}
 
-    outcomes = {}
+    outcomes, seals = {}, []
     for day, part, attrs in partitions:
         try:
-            receipt = persist_partition_frame(root, key, day, part, attrs=attrs, futures_workspace=True)
+            receipt = persist_partition_frame(root, key, day, part, attrs=attrs, futures_workspace=True,
+                                              _seals=seals)
             outcomes[day.isoformat()] = {'status': receipt['status']}
         except (SnapshotError, OSError, ValueError):
             # The request already happened. Retain earlier immutable receipts,
             # and let the parent recover an interrupted publication by date.
             break
+    _index_partitions(root, seals)
     return outcomes
 
 
@@ -499,7 +576,7 @@ def record_futures_window_single_retry(root: Path, key: str, day: date, reason: 
 
 
 def fetch_partitions(root: Path, key: str, days: list[date], *, now: datetime,
-                     reference_root: Path | None = None) -> dict:
+                     reference_root: Path | None = None, _handoff=False) -> dict:
     """Official <=31-calendar-day query; persist only exact requested stock-days.
 
     A not-ready window falls back to individual days without inventing supply.
@@ -516,6 +593,7 @@ def fetch_partitions(root: Path, key: str, days: list[date], *, now: datetime,
     sdk_calls = fallback_calls = 0
     source_seconds = persist_seconds = 0.0
     outcomes = []
+    seals = []
 
     def failed(day, exc):
         failure = record_failed_partition(root, key, day, exc)
@@ -533,7 +611,8 @@ def fetch_partitions(root: Path, key: str, days: list[date], *, now: datetime,
         started = time.monotonic()
         try:
             for day, part, part_attrs in _validated_range_parts(frame, key, days):
-                receipt = persist_partition_frame(root, key, day, part, reference_root=reference_root, attrs=part_attrs)
+                receipt = persist_partition_frame(root, key, day, part, reference_root=reference_root,
+                                                  attrs=part_attrs, _seals=seals)
                 outcomes.append({"trade_date": day.isoformat(), "receipt": receipt})
         finally:
             persist_seconds += time.monotonic() - started
@@ -555,7 +634,8 @@ def fetch_partitions(root: Path, key: str, days: list[date], *, now: datetime,
                 if current:
                     windows.append(current)
                 for window in windows:
-                    result = fetch_partitions(root, key, window, now=now, reference_root=reference_root)
+                    result = fetch_partitions(root, key, window, now=now, reference_root=reference_root, _handoff=True)
+                    seals.extend(result["_sealed"])
                     sdk_calls += result["sdk_calls"]
                     fallback_calls += 1 + result["fallback_calls"]
                     source_seconds += result["source_seconds"]
@@ -572,7 +652,7 @@ def fetch_partitions(root: Path, key: str, days: list[date], *, now: datetime,
                     started = time.monotonic()
                     try:
                         receipt = fetch_partition(root, key, day, now=now,
-                            reference_root=reference_root, force_download=False)
+                            reference_root=reference_root, force_download=False, _seals=seals)
                         outcome = {"trade_date": day.isoformat(), "receipt": receipt}
                     except Exception as single_error:
                         outcome = failed(day, single_error)
@@ -586,10 +666,13 @@ def fetch_partitions(root: Path, key: str, days: list[date], *, now: datetime,
             committed = {item["trade_date"] for item in outcomes}
             outcomes.extend(failed(day, exc) for day in days if day.isoformat() not in committed)
     outcomes.sort(key=lambda item: item["trade_date"])
+    if not _handoff:
+        _index_partitions(root, seals)
     after_http = _transport_metrics()
     http = {key: after_http.get(key, 0) - before_http.get(key, 0) for key in HTTP_COUNTERS}
     http.update({key: after_http.get(key) for key in ("http_peak_inflight", "source_backoff_until_utc")})
-    return {"outcomes": outcomes, "sdk_calls": sdk_calls, "fallback_calls": fallback_calls,
+    return {**({"_sealed": seals} if _handoff else {}),
+            "outcomes": outcomes, "sdk_calls": sdk_calls, "fallback_calls": fallback_calls,
             "source_seconds": source_seconds, "persist_seconds": persist_seconds,
             "http": http,
             "timing_basis": "SDK_range_and_validation_persistence; fallback_includes_persistence"}

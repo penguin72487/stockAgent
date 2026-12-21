@@ -32,6 +32,17 @@ def selected_urls(args):
                     yield normalize_url(line)
 
 
+def _diagnostic_status(result):
+    """Expand private calibration only for detailed operator output."""
+    from downloader.news_fulltext_status import read_heartbeat_calibration
+    capacity = result.get('http_capacity') or {}
+    calibration = capacity.get('calibration') or {}
+    if not isinstance(calibration.get('providers'), dict):
+        return result
+    providers = {p: read_heartbeat_calibration(state) for p, state in calibration['providers'].items()}
+    return {**result, 'http_capacity': {**capacity, 'calibration': {**calibration, 'providers': providers}}}
+
+
 def print_status(result, *, compact=False):
     """Keep daemon handoff logs bounded; the canonical status file stays full.
 
@@ -49,7 +60,7 @@ def print_status(result, *, compact=False):
         value.update(log_contract_version=1, full_status_snapshot="status.json",
                      configured_or_observed_provider_count=len(providers) if isinstance(providers, dict) else None)
     else:
-        value = result
+        value = _diagnostic_status(result)
     print(json.dumps(value, ensure_ascii=False, indent=None if compact else 2), flush=True)
 
 
@@ -146,7 +157,8 @@ def main(argv=None):
         print_status(result)
         return 0
     if args.command == "status":
-        print((root / "status.json").read_text())
+        value = _diagnostic_status(json.loads((root / "status.json").read_bytes()))
+        print(json.dumps(value, ensure_ascii=False, separators=(',', ':')))
         return 0
     if args.command == "verify":
         result = verify_bodies(root)

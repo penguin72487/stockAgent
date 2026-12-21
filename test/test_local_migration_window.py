@@ -13,6 +13,208 @@ from stockagent.data_sync import local_migration_window as migration
 from stockagent.data_sync.desync_snapshots import SnapshotError
 
 
+@pytest.fixture
+def first_issue(tmp_path, monkeypatch):
+    """Small, disconnected authority and the four signed-off feeds."""
+    if os.geteuid() != 0:
+        pytest.skip('production authorizations are root-owned')
+    import sqlite3
+    from contextlib import closing
+    from datetime import timezone
+
+    from scripts import check_storage_migration as check
+    from tools import stockagent_reference_index as index
+
+    now = time.time()
+    repo, cold, versions = tmp_path/'repo', tmp_path/'D', tmp_path/'versions'
+    source = repo/'data_us_shioaji/parts'
+    operation = versions/'operations'/'original'
+    assets = repo/'artifacts/operations/architecture-migration-20261212/one-cut'
+    source.parent.mkdir(parents=True)
+    for top in (cold,cold/'.local-state/private-history'):
+        for branch in ('heads','manifests'):
+            (top/branch).mkdir(parents=True)
+
+    def save(path, body):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(body))
+        path.chmod(0o600)
+
+    us = migration._US
+    entry = {'dataset':us, 'source':'data_us_shioaji/parts','publish':False,'role':'training-and-source-audit'}
+    body = {'catalog':[entry, {'dataset':'tw-shioaji-history'}, {'dataset':'us-other'}], 'policy':{}}
+    digest = migration._catalog_key(body)
+    save(operation/'plan.json', dict(body, contract='all_catalog_incremental_migration_v1',plan_sha256=digest))
+    save(versions/'current.json',dict(operation_directory=str(operation),plan_sha256=digest))
+    save(repo/'configs/data_sync/packed_datasets.json',dict(datasets=[entry]))
+    row = {'source':str(source),'state':'waiting_source_owner','domain':'host_private','attempts':490,
+           'publication':{'state':'waiting_source_directory','source_status':{'dataset':us,'source':str(source),
+                'publish':False,'publish_ready':False,'source_exists':False,'active_blockers':[]}}}
+    good = {'state':'verified','snapshot_id':'prior','manifest_sha256':'a'*64}
+    progress = dict(contract='all_catalog_incremental_migration_v1',source_count=3,plan_sha256=digest,
+                    datasets={us:row,'tw-shioaji-history':good,'us-other':dict(good)})
+    save(operation/'progress.json',progress)
+    timer = repo/'artifacts/data_repair/shioaji_us_history/scheduler.json'
+    save(timer,dict(observed_at_utc=datetime.fromtimestamp(now,timezone.utc).isoformat(),
+          source='shioaji_us_equity_all_sessions_v1',scheduler='stockagent-shioaji-us-history.timer',
+          state='deferred',reason='production_route_not_authorized',provider_calls=0,
+          market_data_response_verified=False,next_eligible_timer_at_utc=None,
+          provenance=dict(stage='route_admission',environment=None,simulation=None,
+                          login_attempted=False,query_attempted=False)))
+    material = tmp_path/'material'
+    drive, db_path = tmp_path/'drive.json', tmp_path/'refs.sqlite'
+    pins = [material/k for k in ('.training-pins','research-pins','deployment_pins')]+[tmp_path/'retention']
+    adapter = assets/'single-edges-143/retention_adapter.py'
+    for path in pins:
+        path.mkdir(parents=True)
+    for f in (adapter,drive):
+        save(f, {})
+    monkeypatch.setattr(check,'ROOT',repo)
+    for k,v in dict(INDEX=db_path,MATERIAL=material,RETENTION=pins[-1],DRIVE=drive).items():
+        monkeypatch.setattr(migration,'_US_'+k,v)
+    mark = migration._us_control_marker
+    feeds = {}
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.executescript('PRAGMA application_id=0x53415249;'+index.DDL)
+        for i, (name, role, scope, gap) in enumerate((
+                ('committed','commit','commit/private/'+us+'/gap-'+'1'*64,'no_committed_version'),
+                ('head','head','head/unknown/'+us+'/gap-'+'2'*64,'no_head'),
+                ('pins','deployment','deployment/materialized/tw-shioaji-history/key',None),
+                ('drive','backup','backup/drive/us-other/current',None)),1):
+            token = bytes([i])*32
+            db.execute('INSERT INTO frames VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+                       (i,scope,token,token,'owner',role,token,'partial' if gap else 'verified',
+                        json.dumps([gap] if gap else []),'{}',0 if gap else 1,1))
+            db.execute('INSERT INTO current VALUES (?,?,?,?)',(name,scope,i,None if gap else i))
+            db.execute('INSERT INTO checkpoints VALUES(?,?,?,?,?)',(name,token,1,1,0))
+            feeds[name] = dict(feed=name,token=token.hex(),scopes=1,missing=0,gaps={},observed_ns=int(now*1e9),
+                               retirement_authority=False)
+    feeds['pins']['signal'] = migration._catalog_key([[mark(p) for p in pins], mark(adapter)])
+    feeds['drive']['signal'] = migration._catalog_key(mark(drive))
+    save(assets/'single-ops-143/status.json',dict(contract='stockagent.references.143',feeds=feeds,failures={},
+          production_cutover=False,retirement_authority=False))
+    def probe():
+        return check._catalog_progress(versions,cold)
+    return probe, timer, source, cold, operation, pins, db_path, save
+
+
+def test_dispatch_scope_and_full_evidence_remain_distinct(first_issue):
+    probe, _, _, _, op, _, _, save = first_issue
+    source = op/'progress.json'
+    original = source.read_bytes()
+    actual = probe()
+    assert actual['state']=='deferred' and actual['accepted']==2 and actual['total']==3
+    assert actual['catalog_scope']==dict(total=3,eligible_total=2,covered=2,committed=2,refreshing=0,
+        eligible_pending=0,deferred=['us-shioaji-history'],retirement_authority=False)
+    assert actual['missing_baselines']['us-shioaji-history']['attempts']==490
+    assert original==source.read_bytes()
+    missing = json.loads(original)
+    missing['datasets']['tw-shioaji-history'] = {'state':'waiting_retry'}
+    save(source,missing)
+    active = probe()
+    assert active['state']=='waiting' and active['catalog_scope']['eligible_pending']==1
+    assert set(active['missing_baselines'])=={'tw-shioaji-history','us-shioaji-history'}
+
+
+def test_deferred_not_accepted_by_strict_cli_or_other_owners(first_issue, monkeypatch, capsys):
+    from scripts import check_storage_migration as check
+    probe = first_issue[0]()
+    monkeypatch.setattr(check, 'read_snapshot', lambda _: {'operations':{}})
+    monkeypatch.setattr(check, 'public_status', lambda _: {'state':'ready'})
+    monkeypatch.setattr(check, 'failed_local_owners', lambda: [])
+    monkeypatch.setattr(check, 'inspect_local_owners', lambda _: ([],[]))
+    monkeypatch.setattr(check, 'live_capacity', lambda _: {})
+    monkeypatch.setattr(check, 'inspect_automation', lambda _: {'baseline':probe})
+    args = ['--live', '--check-automation', '--json']
+    assert check.main(args)==0
+    assert check.main([*args, '--require-complete'])==75
+    monkeypatch.setattr(check, 'inspect_automation', lambda _: {'other':probe})
+    assert check.main(args)==75
+    monkeypatch.setattr(check, 'inspect_automation', lambda _: {'baseline':dict(probe,catalog_scope={})})
+    assert check.main(args)==75
+
+
+@pytest.mark.parametrize('change', ['parts','summary','head','manifest','backup','training','deployment','active',
+    'expired','login','provider','pending_timer','receipt','prior','seal','index_tx','seen','last_good','pin',
+    'old_training','old_research','old_deployment','missing_gap','different_role'])
+def test_first_issue_defer_is_revoked(first_issue, change):
+    import sqlite3
+    from contextlib import closing
+    probe,timer,source,cold,op,pins,db_path,save = first_issue
+    us = migration._US
+    if change == 'parts': source.mkdir()
+    if change == 'summary': save(source.parent/'summary.json', {})
+    if change == 'head': (cold/'heads'/us).mkdir()
+    if change == 'manifest': (cold/'.local-state/private-history/manifests'/us).mkdir()
+    if change == 'backup': save(migration._US_DRIVE,{'version':1})
+    if change == 'training': (pins[0]/'new').touch()
+    if change == 'deployment': (pins[2]/'new').touch()
+    if change in ('expired','login','provider','pending_timer'):
+        value=json.loads(timer.read_bytes())
+        if change=='expired': value['observed_at_utc']='2020-02-03T00:00:00+00:00'
+        if change=='login': value['provenance']['login_attempted']=True
+        if change=='provider': value['provider_calls']=1
+        if change=='pending_timer': value['next_eligible_timer_at_utc']=value['observed_at_utc']
+        save(timer,value)
+    if change=='receipt': save(op/'migration-commits'/(us+'.json'),{})
+    if change=='seal': save(op/'sealed-installs'/(us+'.json'),{})
+    if change=='prior':
+        value=json.loads((op/'progress.json').read_bytes())
+        value['datasets'][us]['freshness_refresh']={'previous_receipt':'protected'}
+        save(op/'progress.json',value)
+    if change=='active':
+        value=json.loads((op/'progress.json').read_bytes())
+        value['runtime_owner']={'active_dataset':us}
+        save(op/'progress.json',value)
+    if change=='different_role':
+        path=op/'plan.json'
+        value=json.loads(path.read_bytes())
+        value['catalog'][0]['role']='new-consumer'
+        save(path,value)
+    if change=='index_tx': db_path.with_suffix('.sqlite-wal').touch()
+    if change in ('seen','last_good','pin','missing_gap') or change.startswith('old_'):
+        with closing(sqlite3.connect(db_path)) as db, db:
+            if change=='seen': db.execute('UPDATE frames SET edge_count=1 WHERE id=1')
+            if change=='last_good': db.execute('UPDATE current SET last_good=seen WHERE feed="head"')
+            if change=='missing_gap': db.execute('DELETE FROM current WHERE feed="head"')
+            if change=='pin':
+                db.execute('UPDATE frames SET scope=? WHERE id=3',('deployment/materialized/'+us+'/pin',))
+                db.execute('UPDATE current SET scope=? WHERE seen=3',('deployment/materialized/'+us+'/pin',))
+            if change.startswith('old_'):
+                role=change[4:]
+                db.execute('INSERT INTO frames VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                    (5,role+'/materialized/'+us+'/old',b'x',b'y','owner',role,b'a','verified','[]','{}',1,1))
+    actual=probe()
+    assert actual['state']=='waiting' and actual['catalog_scope']['deferred']==[]
+    assert actual['catalog_scope']['eligible_pending']==1 and actual['catalog_scope']['eligible_total']==3
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason='production authorizations are root-owned')
+@pytest.mark.parametrize('refreshing,other,returns,expected',[
+    (8,0,0,'pending'),(0,1,0,'pending'),(0,0,0,'eligible_drained'),(0,0,2,'eligible_waiting_D_returns')])
+def test_deferred_scope_does_not_complete_authorize_or_stop_backups(tmp_path,monkeypatch,refreshing,other,returns,expected):
+    from stockagent.data_sync import interrupted_carrier_placement as carrier
+    now = time.time()
+    request=tmp_path/migration.REQUEST
+    request.write_text(json.dumps(dict(mode='continuous',contract=migration.CONTRACT,requested_at_epoch=now-1)))
+    request.chmod(0o600)
+    calls=[]
+    def requirements(*args,catalog_scope,**kwargs):
+        catalog_scope.update(deferred=[migration._US],refreshing=refreshing,eligible_pending=0,covered=67,total=68)
+        return {**dict.fromkeys(migration.LANES,0),'catalog':1,'C_retirement':other}
+    monkeypatch.setattr(migration,'STATE',tmp_path)
+    monkeypatch.setattr(migration,'pending_requirements',requirements)
+    monkeypatch.setattr(migration,'_pending_drive_returns',lambda *args: calls.append(1) or returns)
+    monkeypatch.setattr(carrier,'pending_return',lambda: returns)
+    monkeypatch.setattr(carrier,'wake_return_if_ready',lambda:pytest.fail('no side effects from a deferral'))
+    migration.reconcile(tmp_path,tmp_path,{},state=tmp_path,now=now)
+    receipt=json.loads((tmp_path/migration.STATUS).read_bytes())
+    assert receipt['state']==expected and receipt['pending']['catalog']==1
+    assert calls==([] if refreshing or other else [1])
+    policy=migration.policy(tmp_path)
+    assert policy['mode']=='continuous' and not policy.get('drive_return_only')
+
+
 @pytest.mark.skipif(os.geteuid() != 0, reason='production authorizations are root-owned')
 def test_acceptance_closes_only_the_matching_campaign(tmp_path, monkeypatch):
     def request(stamp):

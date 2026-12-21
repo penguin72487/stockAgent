@@ -523,11 +523,34 @@ class QueueContributions:
         self.declared.seed_sorted((path,MEMBER) for path, in c.execute('SELECT path FROM fm_monitor_wanted WHERE provider=? ORDER BY _finmind_bootstrap_route(path)',(provider,)))
         c.execute("INSERT INTO fm_monitor_outbox SELECT provider,'receipts',path,1 FROM fm_monitor_wanted WHERE provider=?",(provider,))
 
+    def _measure_complement_ack(self, source, state):
+        """Read two indexed keys in the same WAL snapshot, never a second census.
+
+        An absent, inconsistent or stale consumer is left to the original ACK
+        validator. This hint only ever permits retention, never a delete.
+        """
+        if self.provider != 'complement':
+            return
+        self.metrics.pop('ack_pending_events', None)
+        old = source.execute(f'SELECT epoch,seq,token FROM {CONSUMERS} WHERE name=?',
+                             ('bar-dates-v1',)).fetchone()
+        if not old or old[0] != state['epoch'] or type(old[1]) is not int or not 0 <= old[1] <= state['cutoff']:
+            return
+        pending = state['cutoff'] - old[1]
+        if pending:
+            first = source.execute(f'SELECT previous FROM {EVENTS} WHERE seq=?', (old[1] + 1,)).fetchone()
+            if not first or first[0] != old[2]:
+                return
+        elif old[2] != state['token']:
+            return
+        self.metrics['ack_pending_events'] = pending
+
     def update(self, *, prime=None):
         before=_identity(self.path)
         source=queue_snapshot_with_coordination(self.path,before,prime)
         try:
             state=_source_state(source)
+            self._measure_complement_ack(source,state)
             previous=self.head['source']
             if previous is not None:
                 if previous['identity']!=before:raise QueueProofUnavailable('FinMind queue identity changed; explicit source handoff required')

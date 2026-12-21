@@ -20,6 +20,8 @@ _BOOT = Path('/proc/sys/kernel/random/boot_id')
 _APP_ID = 0x53535031
 _HASH = re.compile(r'[0-9a-f]{64}\Z')
 _PROOF_PAGE_ROWS = 512
+_FOP = 'data_tw_index_derivatives_ticks'
+_CAPTURES = 'shioaji_fop_captures'
 
 
 def generation(info):
@@ -69,7 +71,7 @@ def hash_sealed_member(path: Path) -> SealedMember:
     return _read_sealed(path)[0]
 
 
-def _location(source: Path):
+def _location(source: Path, *, captures=False):
     """Accept only the registered provider path and the enrolled E workspace."""
     try:
         name = source.relative_to(_REPO).parts[0]
@@ -87,7 +89,11 @@ def _location(source: Path):
         return None
     config = workspace_volume.configuration()
     workspace = Path(config['mount_point'])
-    if root.stat().st_dev != workspace.stat().st_dev:
+    # FOP captures are native to the checkout. Only their disposable index
+    # lives on E. All other producers retain the original E placement guard.
+    device = root.stat().st_dev
+    if device != workspace.stat().st_dev and not (
+            captures and name == _FOP and device == _REPO.stat().st_dev):
         return None
     index_root = workspace / 'migration' / 'producer-source-seals-v1'
     # The boot identifier prevents a new mount/device assignment from
@@ -167,7 +173,6 @@ def _manifest_members(archived):
 def _writable_index(location, required_bytes):
     root, path, _, config = location
     from stockagent.data.working_parquet import admit_source_growth
-    from stockagent.data_sync import workspace_volume
 
     capacity = admit_source_growth(root, required_bytes, wait_for_sample=False)
     available, backing = capacity.get('available_bytes'), capacity.get('physical_free_bytes')
@@ -176,6 +181,14 @@ def _writable_index(location, required_bytes):
             or type(available) is not int or type(backing) is not int
             or min(available, backing) < floor + required_bytes):
         raise SnapshotError('producer seal index has no optional write headroom')
+    with _reserved_index(path, config, required_bytes, floor) as connection:
+        yield connection
+
+
+@contextmanager
+def _reserved_index(path, config, required_bytes, floor):
+    from stockagent.data_sync import workspace_volume
+
     with workspace_volume.reserve_write(required_bytes, key=hashlib.sha256(os.fsencode(path)).hexdigest(),
                                         c=config, minimum_free_bytes=floor, timeout_seconds=0.2):
         _check_directory(path.parent.parent)
@@ -237,6 +250,107 @@ def commit_batch(archived: Path, members: list[SealedMember]) -> bool:
         # The immutable generation and its portable bytes are authoritative.
         # A missing observation merely takes the normal archive hash path.
         return False
+
+
+class _ParquetDigest:
+    """Arrow writes once. Digest the bytes accepted by the sibling fd."""
+    def __init__(self, stream):
+        self.stream = stream
+        self.digest = hashlib.sha256()
+        self.size = 0
+
+    @property
+    def closed(self):
+        return self.stream.closed
+
+    def write(self, data):
+        n = self.stream.write(data)
+        if n != len(data):
+            raise OSError('short capture part write')
+        self.digest.update(data)
+        self.size += n
+        return n
+
+
+def capture_batch(directory: Path, identifier: str):
+    """Only official UUID captures produce seals. Unrelated sinks are untouched."""
+    root = _REPO / _FOP / _CAPTURES
+    if (directory.absolute() == root and re.fullmatch('[0-9a-f]{32}', identifier or '')
+            and root.resolve() == root):
+        return _CaptureBatch(root, identifier)
+    return None
+
+
+class _CaptureBatch:
+    def __init__(self, root, identifier):
+        self.root = root
+        self.identifier = identifier
+        self._parts = []
+
+    def write(self, path, frame, **options):
+        import pyarrow.parquet as pq
+        from downloader.artifact_io import _open_temporary_stream, _temporary_path
+
+        path = path.absolute()
+        if (not path.is_relative_to(self.root) or path.parent.resolve(strict=True) != path.parent
+                or not re.fullmatch(
+                    r'(ticks|book_events|book_1s)/trade_date=\d{4}-\d{2}-\d{2}/hour=\d{2}/'
+                    rf'capture={self.identifier}-worker=\d{{2,4}}-part=\d{{6,}}-\d+[.]parquet',
+                    path.relative_to(self.root).as_posix())):
+            raise SnapshotError('capture part outside the designated writer tree')
+        temporary = _temporary_path(path)
+        with _open_temporary_stream(temporary, 0o444) as stream:
+            sink = _ParquetDigest(stream)
+            try:
+                pq.write_table(frame.to_arrow(), sink, **options)
+                stream.flush()
+                # Never overwrite a prior capture, even on a name collision.
+                os.link(temporary, path, follow_symlinks=False)
+            finally:
+                temporary.unlink(missing_ok=True)
+            info = os.fstat(stream.fileno())
+            if (info.st_size != sink.size or info.st_nlink != 1 or info.st_mode & 0o222
+                    or info.st_uid != os.geteuid() or not stat.S_ISREG(info.st_mode)
+                    or generation(path.lstat()) != generation(info)):
+                raise SnapshotError('capture part identity changed at publication')
+            self._parts.append(SealedMember(path, sink.digest.hexdigest(), generation(info),
+                                            stat.S_IMODE(info.st_mode)))
+
+    def commit(self):
+        """One optional transaction per drained worker, never on the tick path."""
+        if not self._parts:
+            return False
+        try:
+            location = _location(self.root, captures=True)
+            if location is None:
+                return False
+            root, index, boot, config = location
+            device = root.stat().st_dev
+            digest = hashlib.sha256(b'capture-parts-v1\0' + boot.encode())
+            records = []
+            total = 0
+            for part in sorted(self._parts, key=lambda p: p.path):
+                relative = os.fsencode(part.path.relative_to(root))
+                if (part.identity[0] != device or generation(part.path.lstat()) != part.identity
+                        or part.path.resolve(strict=True) != part.path):
+                    raise SnapshotError('capture changed before batch commit')
+                stamp = _encoded(part.identity, part.mode)
+                digest.update(relative + b'\0' + stamp + bytes.fromhex(part.sha256))
+                records.append((relative, boot, stamp, part.sha256))
+                total += part.identity[2]
+            key = b'\0capture-v1/' + digest.digest()
+            # Charge the E ledger once for the index, independent of C writes.
+            with _reserved_index(index, config, 128 * 1024 + len(records) * 8192,
+                                 config['minimum_free_bytes']) as connection:
+                connection.execute('INSERT INTO batches VALUES (?,?,?,?) ON CONFLICT(path) DO NOTHING',
+                                   (key, digest.hexdigest(), len(records), total))
+                # Any conflicting path rolls back the whole optional batch.
+                connection.executemany('INSERT INTO members VALUES (?,?,?,?,?)',
+                                       (record + (key,) for record in records))
+            self._parts.clear()
+            return True
+        except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, subprocess.SubprocessError, SnapshotError):
+            return False
 
 
 def finmind_free_owner(root: Path) -> bool:
@@ -419,7 +533,7 @@ class SourceSeals:
 
 def open_source_seals(stack, source: Path):
     try:
-        location = _location(source)
+        location = _location(source, captures=True)
         if location is None:
             return None
         root, path, boot, config = location

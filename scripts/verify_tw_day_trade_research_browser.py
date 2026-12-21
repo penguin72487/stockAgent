@@ -19,7 +19,7 @@ def main() -> None:
     from playwright.sync_api import sync_playwright
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--url", default="https://penguin72487.dpdns.org/tw-day-trade/")
+    parser.add_argument("--url", default="https://penguin72487.com/tw-day-trade/")
     parser.add_argument("--screenshot-dir", type=Path, required=True)
     parser.add_argument("--counterfactual-date")
     parser.add_argument("--counterfactual-count", type=int)

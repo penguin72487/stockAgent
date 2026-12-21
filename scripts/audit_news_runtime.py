@@ -322,6 +322,7 @@ def main(argv=None):
                                             for path in configuration_paths(args.config)}
     capacity = status.get('http_capacity') or {}
     calibration = capacity.get('calibration') or {}
+    from downloader.news_fulltext_status import read_heartbeat_calibration
     for p, source in registry.sources.items():
         states = {r['state']: r['articles'] for r in state_rows if r['provider'] == p}
         ready_states = {'pending', 'retry', 'retry_cooldown', 'inflight'}
@@ -329,7 +330,8 @@ def main(argv=None):
         control = observed_provider_control(status,p) or {}
         result['providers'][p] = {"enabled": source.allowed, "interval_seconds": control.get('effective_interval_seconds', source.interval_seconds),
             "parallelism": control.get('parallelism', source.parallelism), "configured_baseline_interval_seconds": source.interval_seconds,
-            "runtime_capacity": control, "calibration": calibration.get('providers', {}).get(p),
+            "runtime_capacity": control,
+            "calibration": read_heartbeat_calibration(calibration.get('providers', {}).get(p)),
             "known_urls": sum(states.values()), "stored_url_heads": heads.get(p, 0),
             "missing_body_work": sum(states.get(s, 0) for s in ready_states) - bodied_ready,
             "has_dispatchable_missing_body_work": readiness[p],

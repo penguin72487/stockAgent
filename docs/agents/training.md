@@ -11,6 +11,67 @@ do not change world size/global batch or silently substitute today's builder.
 New full checkpoint progress plus D readback, not Supervisor `running`, proves
 recovery acceptance. Use the authorized target and fence the previous writer before launch. Scope and commands: [Vast training rescue](../vast_training_rescue_2026-10-13.md).
 
+## Composition and transfer
+
+For RSI-AQRS, accept reviewed model structures through an explicit interface.
+Numeric training owns coefficients, selection and risk-constrained outputs.
+Validate a saved model with the language runtime absent. Compare identical
+observations, signed lots and account outcomes across the fit prefix,
+continuous validation replay and reload. Record retrospective failure without
+reselecting on it. See [the numerical pilot](../rsi_research_2026-12-21.md).
+
+For paired numerical searches, test the saved training prefix against the
+extended account calendar, including account-only days. Shared feature
+computation requires identical observable values, eligibility and prior
+margin at both clocks. Keep executions independent. A signed margin request
+can differ from the held margin even without a new fill. Measure changes to
+lot allocation with fixed coefficients alongside equally budgeted refits.
+See [demand study and readback](../rsi_demand_2026-12-21.md).
+
+For inventory decisions, distinguish a model's one-lot marginal value from
+executed changes. Cross-fit predictors with matured labels using verified
+contract transfers. Compare the same coefficients with and without the
+inventory input. See [inventory decisions and throughput](../rsi_inventory_2026-12-21.md).
+
+For [opportunity and holding-time studies](../rsi_opportunity_2026-12-21.md),
+keep the horizon's maturity clock separate from first feasible exit, expiry,
+right censoring and missing evidence. At a restart, check both the prior
+account state and intervening settlement-only nodes. Use identical daily
+quantities and an explicit P&L tolerance to validate a shortcut against
+full-prefix replay. A fixed decision window, a retrospective holiday scope
+and a market-wide liquidity constraint have different denominators. Report
+each separately. A day strategy needs an actual intraday exit path and
+residual accounting. A short predicted holding period is insufficient.
+For blockwise refits, include the forecast scale, confidence gate and
+action threshold in the time boundary. Perturb later fit labels and require
+unchanged earlier predictions and orders. Check the first block separately.
+
+For a learned mixture, check branch gradients, requested size, executable
+integer quantities, and observed exposure separately on training-owned rows.
+Use the declared seed and both clocks. A held position can span many
+sessions without a new fill. A valid no-trade day is allowed. If an allocation
+vanishes at the whole-unit boundary, diagnose scale, eligibility, financing and
+execution capacity before changing the policy. Preserve the zero target and
+the independent option to hold inventory. Reissue the policy ABI after changes.
+
+For research-controller comparisons, freeze proposals before generating
+transfer tasks. Verify raw answers independently. Report the comparator,
+workload and timed boundary. Reused historical masks and fresh interventions
+can test engineering transfer. Market performance needs separate prospective
+evidence. See the [composition study](../rsi_composition_2026-12-21.md).
+
+Compare adaptive and fixed planners on the same development evidence and
+sealed queries. Record the chosen plan and actual implementation separately.
+A deterministic memory fallback is not evidence of learned routing, and
+identical plans cannot qualify a controller upgrade. Keep exact outcomes for
+rejections, unknowns and admitted empty ranges distinct. The [as-of
+study](../rsi_asof_2026-12-21.md) documents the owner, transfer and replay.
+The [development planner](../../scripts/plan_rsi_asof_successor.py) reads a
+verified, active research version and emits a proposal without launching it.
+The [composition audit](../../scripts/audit_rsi_composition.py) reads the
+separately pinned financial run. A passed retrospective comparison still
+requires independent prospective evidence before admission to simulation.
+
 ## Trainer Executor Boundaries
 
 - Append new experiments after all previously scheduled work, including already

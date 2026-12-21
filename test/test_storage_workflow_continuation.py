@@ -307,3 +307,90 @@ def test_source_replication_timeout_retains_history_compatibility(patched, expec
             asyncio.run(sw.SourceReplicationLifecycle().run({}))
     assert calls[0][0] == sw.stage_source_replication
     assert calls[0][1]['start_to_close_timeout'] == timedelta(hours=expected)
+
+
+@pytest.mark.parametrize('scenario', ['success','cancel','shutdown','drain','contention','changed','replaced'])
+def test_only_preparation_lends_gate_and_journal_remains_exclusive(tmp_path, monkeypatch, scenario):
+    import json
+    import os
+    import subprocess
+    import sys
+    from stockagent.data_sync import dataset_migration as dm
+    from stockagent.data_sync.packed_snapshots import PackedPublicationBusy
+    from contextlib import ExitStack
+    cfg = {'state_root': str(tmp_path)}
+    monkeypatch.setattr(sw, 'configuration', lambda: cfg)
+    monkeypatch.setattr(sw.activity, 'heartbeat', lambda *args: None)
+    monkeypatch.setattr(sw.activity, 'is_cancelled', lambda: scenario == 'cancel')
+    monkeypatch.setattr(sw.activity, 'is_worker_shutdown', lambda: scenario == 'shutdown')
+    gate, drain = tmp_path/'activity-lease.lock', tmp_path/'dataset-preparation.lock'
+    top = tmp_path/'dataset-versions'
+    op = top/'operations'/'fixed'
+    current = top/'current.json'
+    def probe(path):
+        result = subprocess.run([sys.executable, '-ISc',
+            'import sys,fcntl\nwith open(sys.argv[1],"a") as f:\n'
+            ' try:fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)\n except BlockingIOError:sys.exit(2)',
+            str(path)], check=False)
+        assert result.returncode in (0,2)
+        return result.returncode == 0
+    with ExitStack() as stack:
+        if scenario == 'drain':
+            fcntl.flock(stack.enter_context(drain.open('a')), fcntl.LOCK_EX|fcntl.LOCK_NB)
+        with sw.activity_lease() as prepare, dm._operation_owner(top) as fd, dm._operation_owner(op):
+            current.write_text(json.dumps(dict(operation_directory=str(op),plan_sha256='fixed')))
+            assert not probe(gate)
+            def turn():
+                return dm._local_census_turn(fd, current, (str(op),'fixed'),
+                       stopped=lambda:False, waiting=lambda:pytest.fail('unexpected wait'), activity_prepare=prepare)
+            if scenario == 'changed':
+                with pytest.raises(PackedPublicationBusy):
+                    with turn() as accept:
+                        current.write_text('{}')
+                        with pytest.raises(PackedPublicationBusy):
+                            accept()
+                return
+            if scenario == 'replaced':
+                with pytest.raises(ValueError):
+                    with turn() as accept:
+                        os.rename(gate, gate.with_suffix('.stale'))
+                        gate.touch()
+                        accept()
+                return
+            with turn() as accept:
+                assert probe(gate) == (scenario != 'drain')
+                assert probe(top/'owner.lock')
+                assert not probe(op/'owner.lock')
+                assert not probe(drain)
+                if scenario == 'contention':
+                    with gate.open('a') as other:
+                        fcntl.flock(other,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                        with pytest.raises(PackedPublicationBusy):
+                            accept()
+                elif scenario in ('cancel','shutdown'):
+                    with pytest.raises(PackedPublicationBusy):
+                        accept()
+                else:
+                    accept()
+                    assert not probe(gate)
+            assert not probe(gate)
+            assert not probe(top/'owner.lock')
+    assert probe(gate) and probe(drain)
+
+
+def test_rollout_must_drain_before_taking_shared_gate(tmp_path):
+    import time
+    from scripts import rollout_lakehouse_source_policy as rollout
+    gate = tmp_path/'activity-lease.lock'
+    drain = tmp_path/'dataset-preparation.lock'
+    with drain.open('a') as preparing:
+        fcntl.flock(preparing, fcntl.LOCK_SH|fcntl.LOCK_NB)
+        def waiting(path):
+            assert path == drain
+            with gate.open('a') as other:
+                fcntl.flock(other, fcntl.LOCK_EX|fcntl.LOCK_NB)
+            fcntl.flock(preparing, fcntl.LOCK_UN)
+        with rollout.worker_boundary([gate],time.monotonic()+3,on_wait=waiting) as held:
+            assert gate in held
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(preparing,fcntl.LOCK_SH|fcntl.LOCK_NB)

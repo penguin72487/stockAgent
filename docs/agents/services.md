@@ -16,11 +16,20 @@ Use the section for the service being changed. Operational acceptance requires f
   and records the deferral in `schedule.json`. Validated promotion is allowed
   at 05:15–07:25 Taipei or after Saturday 05:15 and on Sunday, outside the
   US regular session. The trading control lease and rollback checks still apply.
-- The same installer with `--with-us-history` also enrolls the read-only US
-  market-data worker. Its timer checks hourly at `:05` and at 05:00:20 Taipei.
-  It uses the shared history login lock and quote limiter, and yields the slot
-  to existing priority collectors. US field semantics and coverage are in the
-  [dataset guide](../../data_us_shioaji/README.md).
+- The same installer with `--with-us-history` enrolls the US market-data
+  schedule (hourly at `:05` and at 05:00:20 Taipei). Its current
+  `scripts/run_shioaji_us_history.sh` entry is an **offline policy observer**.
+  Shioaji's [US market-data documentation](https://github.com/Sinotrade/Shioaji/blob/master/plugins/shioaji/skills/shioaji/references/MARKET_DATA.md)
+  states the IDC test site has no US data; the current policy excludes
+  production-enabled credentials. The entry starts with an empty environment
+  and emits `production_route_not_authorized` before consulting any broker
+  credential store, SDK, login lock, or data workspace. Do not replace that
+  gate with a shared key, a simulation reply, or a guessed alternate endpoint.
+  Any future reader needs a separately authorized provider route, an exact
+  successful authenticated live market-data response, and independent
+  publication and reading receipts for the formal commit and head. A login
+  refusal alone cannot prove market-data entitlement was denied. The
+  [dataset guide](../../data_us_shioaji/README.md) describes the data format.
 - Native SDKs are process-local. Stop reviewed existing SDK owners before
   replacing the package, then restore only previously active services/timers.
   Coordinate with the existing paper-service control lease; an unmanaged SDK
@@ -543,6 +552,27 @@ Use the section for the service being changed. Operational acceptance requires f
   change the live ledger, or authorize promotion. [The coverage check](../../scripts/check_tw_day_trade_recovery_scopes.py)
   joins signed positions by original session, mode and position identity;
   passing it does not establish a Shioaji fill or replace a fresh commit fence.
+- For a verified D-backed paper close, qualify hard links and the final
+  directory exchange on the ledger's **mount ID**. Equal device numbers are
+  insufficient across bind mounts. Keep the receipt path in
+  `artifacts/operations`. The [adoption helper](../../scripts/prepare_tw_day_trade_d_adoption.py)
+  can use the corresponding `service_data/operations` path only after proving
+  the same directory inodes and mount. Retain the original root, exact journal
+  prefixes and independent image. Never substitute copy/delete for an atomic
+  exchange. See [Penguin recovery evidence](../rsi_composition_2026-12-21.md#penguin-模擬帳務).
+- A historical minute count belongs to the selected mark. An independently
+  labeled count from the same signal's current committed inventory can explain
+  a discrepancy. Keep the distinct clocks, no-fill receipts and stale flags.
+  Do not apply another date's manual settlement to the selected session.
+  Off-hours `scripts/maintain_tw_day_trade_minute_curves.py --catalog-only --no-fetch`
+  uses the existing lease to refresh derived views without ledger repair.
+  Require source-generation, date and roster agreement, or use original rows.
+- Keep total record counts separate from date-index readiness. A compact view
+  can show pending counts while the detailed reader verifies the source.
+  Reuse a decoded history file's raw day-row count only for the identical
+  file generation. A unique-position list and overnight archives have different
+  cardinality. The [private cold-read checks](../rsi_asof_2026-12-21.md#penguin-帳務和查詢)
+  cover both full and missing count proofs.
 - Minute-curve upkeep uses the existing `stockagent-tw-day-trade-minute-curves`
   timer/path owner. Automatic repair targets only the latest completed stock
   session, pins the native opening roster and calendar, and yields throughout

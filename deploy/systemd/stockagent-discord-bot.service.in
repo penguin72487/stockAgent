@@ -1,7 +1,7 @@
 [Unit]
 Description=StockAgent Discord Gateway and live scheduled signal service
-Wants=network-online.target time-sync.target stockagent-tw-day-trade-simulation.service stockagent-tw-overnight-simulation.service
-After=network-online.target time-sync.target stockagent-tw-day-trade-simulation.service stockagent-tw-overnight-simulation.service
+Wants=network-online.target time-sync.target stockagent-tw-day-trade-simulation.service
+After=network-online.target time-sync.target stockagent-tw-day-trade-simulation.service
 StartLimitIntervalSec=60
 StartLimitBurst=20
 

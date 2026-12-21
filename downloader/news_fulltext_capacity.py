@@ -312,6 +312,7 @@ class PublisherCapacity:
         self.transient_backoff_limits = {p: entries[p].get("capacity_transient_backoff_max_seconds", max(2.0, s.interval_seconds))
                                         for p, s in http.registry.sources.items() if s.request_enabled}
         self.path = Path(http.root) / "rate_calibration.json"
+        self._heartbeat_histories = {}
         focus_identity = {}
         if config.get('failure_diagnostic_focus') is not None:
             from downloader.news_fulltext_failure_focus import fingerprint, CONTRACT_VERSION as focus_version
@@ -417,7 +418,7 @@ class PublisherCapacity:
             state["interval_seconds"] = http.effective_interval(provider)
         self.tick(force=True)
 
-    def snapshot(self, *, for_status=False):
+    def snapshot(self, *, for_status=False, pack_history=False):
         # The durable calibration keeps all 128 windows for recovery/ranking.
         # A heartbeat only needs the latest 64: at the validated >=10-second
         # observation cadence they cover the whole <=600-second ETA horizon,
@@ -425,12 +426,18 @@ class PublisherCapacity:
         # Slice BEFORE copying; avoid copying discarded diagnostic subtrees.
         from downloader.news_fulltext_status import (
             CAPACITY_STATUS_HISTORY_LIMIT, STATUS_VALUE_COPY_CONTRACT_VERSION, copy_status_value,
+            heartbeat_calibration,
         )
         copy_value = copy_status_value if for_status else deepcopy
-        providers = ({provider: {key: copy_value(value[-CAPACITY_STATUS_HISTORY_LIMIT:]
+        if not for_status:
+            providers = deepcopy(self.states)
+        elif pack_history:
+            providers = {p: heartbeat_calibration(p, state, self._heartbeat_histories)
+                         for p, state in self.states.items()}
+        else:
+            providers = {provider: {key: copy_value(value[-CAPACITY_STATUS_HISTORY_LIMIT:]
                          if key == 'history' else value) for key, value in state.items()}
-                      for provider, state in self.states.items()}
-                     if for_status else deepcopy(self.states))
+                         for provider, state in self.states.items()}
         result = {"version": 1, "measurement_contract_version": MEASUREMENT_CONTRACT_VERSION, "fingerprint": self.fingerprint,
                 "not_modified_comparability_contract_version": NOT_MODIFIED_COMPARABILITY_CONTRACT_VERSION,
                 "completion_window_owner_contract_version": 1,
@@ -708,6 +715,8 @@ class PublisherCapacity:
                                       and not provisional_errors
                                       and (pressure_errors + unusable_responses) / max(1, pressure_requests) <= self.policy["maximum_error_fraction"])}
             item["last_window"] = sample
+            # Committed windows are immutable. Replacing the list also
+            # invalidates this provider's private heartbeat encoding.
             item["history"] = (item.get("history", []) + [sample])[-128:]
             changed = True
             self._reset(provider, observed, now)

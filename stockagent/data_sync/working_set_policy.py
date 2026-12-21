@@ -44,18 +44,23 @@ def walk_metadata(root, on_demand, *, skipped, prune=()):
     if mount is not None:
         skipped.add(mount)
         return
+    # scandir yields an absolute str when given our absolute root. Compare
+    # those strings before querying the entry type (even a stat can mount
+    # an archived workspace). Preserve the caller's Path objects for skipped.
+    # Never parse/intern the millions of unrelated leaf names as Paths.
+    mount_paths = {str(path): path for path in on_demand}
     pending = [root]
     while pending:
         directory = pending.pop()
         try:
             with os.scandir(directory) as entries:
                 for entry in entries:
-                    path = Path(entry.path)
-                    if path in on_demand:
-                        skipped.add(path)
+                    path = entry.path
+                    if path in mount_paths:
+                        skipped.add(mount_paths[path])
                     elif entry.is_dir(follow_symlinks=False):
                         if entry.name not in prune:
-                            pending.append(path)
+                            pending.append(directory / entry.name)
                     else:
                         yield entry
         except (FileNotFoundError, NotADirectoryError, PermissionError):

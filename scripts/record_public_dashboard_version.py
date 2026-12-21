@@ -23,7 +23,7 @@ sys.path.insert(0, str(ROOT))
 from stockagent.live.dashboard_access import TW_LOCAL_ASSETS, TW_SHARED_ASSETS, tw_asset_version, public_release_version
 from stockagent.live.service_code_release import PUBLIC_DROP_IN, configured_release, native_owner_pid, verify_owner_namespace
 
-ORIGIN = "https://penguin72487.dpdns.org"
+ORIGIN = "https://penguin72487.com"
 REF = "refs/stockagent/deployments/public-dashboard"
 HASH = re.compile("[0-9a-f]{64}")
 REQUIRED = {"app.js", "live-snapshot.js", "presentation.js", "detail-components.js", "published-signals.js",

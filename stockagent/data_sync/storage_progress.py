@@ -647,7 +647,37 @@ PRUNE_PHASES = {
     "apply-final-stage-fingerprint": "verify-encoding-stage-metadata",
     "apply-unlink-quarantine": "apply-encoding-stage-prune",
 }
+def classify_us_quote_validation(receipt, now):
+    """Return only what a current native schedule observed, not what a login implies."""
+    if (not isinstance(receipt, dict) or receipt.get("source") != "shioaji_us_equity_all_sessions_v1"
+            or receipt.get("scheduler") not in (None, "stockagent-shioaji-us-history.timer")
+            or receipt.get("state") != "deferred"):
+        return None
+    observed = timestamp(receipt.get("observed_at_utc"))
+    if observed is None or not now - 7200 <= observed <= now + 10:
+        return None
+    reason = receipt.get("reason")
+    if reason in ("production_route_not_authorized", "authentication_rejected"):
+        return reason
+    if reason == "marketdata_query_entitlement_denied":
+        proof = receipt.get("provenance")
+        if (isinstance(proof, dict) and proof.get("environment") == "production"
+                and proof.get("simulation") is False and proof.get("stage") == "marketdata_query"
+                and proof.get("attempted") is True and proof.get("provider_confirmed") is True):
+            return reason
+        return "legacy_validation_unconfirmed"
+    if isinstance(reason, str) and (reason.startswith("production_marketdata_login_") or reason in (
+            "production_marketdata_permission_rejected", "production_api_key_rejected",
+            "production_ip_rejected", "production_login_signature_timeout")):
+        return "legacy_validation_unconfirmed"
+    return None
+
+
 REASONS = {
+    "source_production_route_not_authorized": "\u6b63\u5f0f\u8def\u5f91\u672a\u6388\u6b0a\uff0c\u672a\u57f7\u884c\u884c\u60c5\u67e5\u8a62",
+    "source_authentication_rejected": "\u8eab\u5206\u9a57\u8b49\u906d\u62d2\uff0c\u672a\u9a57\u8b49\u884c\u60c5\u6b0a\u9650",
+    "source_marketdata_query_entitlement_denied": "\u6b63\u5f0f\u552f\u8b80\u884c\u60c5\u67e5\u8a62\u660e\u78ba\u906d\u62d2",
+    "source_legacy_validation_unconfirmed": "\u820a\u9a57\u8b49\u7d50\u679c\u4e0d\u8db3\u4ee5\u78ba\u8a8d\u884c\u60c5\u6b0a\u9650",
     'finmind_history_D_shortfall': '現有 D 清冊的歷史檔數少於 C 的固定來源清冊，原來源仍由現行讀取入口保留。',
     'finmind_history_full_readback_pending': '固定清冊和按需讀取可先準備，完整三樹讀回及 C 交接尚待驗收。',
     'finmind_history_index_blocked': '已保留三棵來源；需核對固定 D 清冊、E 工作空間及樣本讀回。',
@@ -668,7 +698,7 @@ REASONS = {
     'personal_copy_unconfirmed_retirement':'連續批次尚未確認本機回收，原排程分別重試並讓其他檔案接續。',
     'source_directory_pending':'已登錄的來源目錄尚未出現。下載器寫入後會由封存排程接手。',
     'source_broker_session_reserved':'行情連線正由原排程預留，待下載器首次寫入後開始封存。',
-    'source_broker_login_deferred':'永豐正式行情登入被退回，原下載器將依排程再次檢查。',
+    'source_broker_login_deferred':'原排程觀測到舊身分驗證結果；行情查詢權限尚未確認。',
     'drive_project_request_limit': 'Google Drive API 專案請求達上限。原排程會降低請求速率後重試。',
     'drive_live_reader': '仍有程序讀取此批物件，釋放引用後重試。',
     'drive_history_reference': '依現行版本、研究與續訓釘選及其他歷史版本的引用保留物件。',
@@ -1637,13 +1667,27 @@ def clock(row):
                  if (stamp := timestamp(row.get(key))) is not None), None)
 
 
+_WORKSPACE_RECEIPTS = Path('/srv/stockagent-workspace')
+
+
 def metadata(path: Path, *, limit=MAX_METADATA_BYTES) -> dict:
     """No aliases except the explicit service-layout map; no unbounded JSON."""
     try:
-        path = canonical_service_path(path)
-        if any(part.is_symlink() for part in (path, *path.parents)):
-            return {}
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        if isinstance(path, Path) and path.is_relative_to(_WORKSPACE_RECEIPTS):
+            # The E mount has no service-layout aliases. Open the file and
+            # reject links in every component in one kernel lookup.
+            from stockagent.data_sync.immutable_replication import open_readonly_no_symlinks
+            if '\x00' in str(path):
+                return {}
+            try:
+                descriptor = open_readonly_no_symlinks(path)
+            except RuntimeError:  # symlink loop in the portable resolve fallback
+                return {}
+        else:
+            path = canonical_service_path(path)
+            if any(part.is_symlink() for part in (path, *path.parents)):
+                return {}
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(descriptor, "rb") as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 return {}
@@ -2320,7 +2364,10 @@ def migration_tasks(root: Path, *, repo: Path | None = None, recovery_workspace:
             and _process_identity_matches(owner)):
         from scripts.run_handoff_index_archive_queue import lock_owner_pid
 
-        local_owner = lock_owner_pid(operation/'owner.lock') == owner['pid']
+        writer = lock_owner_pid(operation/'owner.lock')
+        if writer is None:
+            writer = lock_owner_pid(operation/'progress-writer.lock')
+        local_owner = writer == owner['pid']
         if local_owner and not live_catalog_turn:
             callbacks = [name for name, row in datasets.items() if isinstance(row, dict)
                          and row.get('state') in preparing and owner.get('activity_id')
@@ -2475,15 +2522,11 @@ def migration_tasks(root: Path, *, repo: Path | None = None, recovery_workspace:
             reason='source_directory_pending'
             if name=='us-shioaji-history' and repo is not None:
                 upstream=metadata(repo/'artifacts/data_repair/shioaji_us_history/scheduler.json', limit=16384)
-                login_deferred = (upstream.get('state') == 'deferred' and (
-                    str(upstream.get('reason', '')).startswith('production_marketdata_login_')
-                    or upstream.get('reason') in {'production_login_signature_timeout',
-                        'production_marketdata_permission_rejected', 'production_api_key_rejected',
-                        'production_ip_rejected'}))
+                clock_now=time.time() if now is None else now
+                validation=classify_us_quote_validation(upstream, clock_now)
                 scheduler = upstream.get('scheduler')
                 if (upstream.get('source')=='shioaji_us_equity_all_sessions_v1'
-                        and (scheduler=='stockagent-shioaji-us-history.timer' or scheduler is None and login_deferred)):
-                    clock_now=time.time() if now is None else now
+                        and (scheduler=='stockagent-shioaji-us-history.timer' or scheduler is None and validation)):
                     observed=timestamp(upstream.get('observed_at_utc'))
                     if observed is not None and clock_now-7200 <= observed <= clock_now+120:
                         for field,metric in (('next_check_at_utc','source_collector_check_epoch'),('next_eligible_timer_at_utc','source_collector_eligible_epoch')):
@@ -2495,8 +2538,8 @@ def migration_tasks(root: Path, *, repo: Path | None = None, recovery_workspace:
                             'higher_priority_history_waiting', 'history_login_slot_busy',
                         ):
                             reason='source_broker_session_reserved'
-                        elif login_deferred:
-                            reason='source_broker_login_deferred'
+                        elif validation:
+                            reason='source_'+validation
             row=task('migration_dependency',name,state='waiting',phase='waiting_source_directory',reason=reason,
                      observed=timestamp(pub.get('last_path_check_epoch')) or clock(progress),metrics=metrics)
             next_check = metrics.get('source_collector_check_epoch') or timestamp(data.get('retry_at_unix'))
@@ -7548,6 +7591,12 @@ def workspace_source_staging_tasks(repo: Path, config_path: Path, workspace: Pat
 def workspace_source_handoff_tasks(repo: Path) -> list[dict]:
     """Observe each reviewed source binding; never change or retire files."""
     from stockagent.data_sync import workspace_source_handoff as handoff
+    with handoff.observation_pass():
+        return _workspace_source_handoff_rows(repo)
+
+
+def _workspace_source_handoff_rows(repo: Path) -> list[dict]:
+    from stockagent.data_sync import workspace_source_handoff as handoff
     from scripts import run_workspace_source_staging as staging
     if repo != handoff.ROOT:
         raise ValueError('source handoff observer repository differs')
@@ -11377,7 +11426,9 @@ def public_status(value, *, now=None) -> dict:
         elif source_check_scheduled:
             source_reason = item.get('reason')
             eta_state, reason = 'unknown', (source_reason if source_reason in
-                {'source_directory_pending','source_broker_session_reserved','source_broker_login_deferred'}
+                {'source_directory_pending','source_broker_session_reserved','source_broker_login_deferred',
+                 'source_production_route_not_authorized','source_authentication_rejected',
+                 'source_marketdata_query_entitlement_denied','source_legacy_validation_unconfirmed'}
                 else 'source_directory_pending')
         elif not stale and _finmind_waiting_for_catalog(item, now):
             eta_state, reason = 'unknown', item['reason']

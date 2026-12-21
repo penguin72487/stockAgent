@@ -1242,6 +1242,17 @@ function retainedInventoryLabel(mode, session) {
     ? `${mode.session_date} 帳本仍有 ${number(mode.open_position_count)} 筆未平倉 · ${engineStatusLabel(mode.engine_status)}` : "";
 }
 
+function inventoryReconciliationLabel(mode) {
+  const r = mode.inventory_reconciliation;
+  if (r?.contract !== "paper_mark_and_current_inventory_v1" || r.session_date !== mode.session_date
+      || r.mark_count !== mode.open_position_count || r.mark_count === r.ledger_count
+      || ![r.mark_count, r.ledger_count, r.same_time_paper_exits].every(n => Number.isSafeInteger(n) && n >= 0)) return "";
+  const close = r.same_time_paper_exits > 0 ? `同一時刻另記 ${number(r.same_time_paper_exits)} 筆非成交紙上結算。` : "";
+  const note = r.count_difference_matches && r.mark_count - r.ledger_count === r.same_time_paper_exits && r.same_time_paper_exits > 0
+    ? "原日曲線保留當時估值。" : "差額仍待核對。";
+  return `${shortTime(r.mark_at)} 估值紀錄 ${number(r.mark_count)} 筆${r.mark_stale ? "（含過期報價）" : ""}。${close}帳本截至 ${shortTime(r.ledger_mark_at)} 未平 ${number(r.ledger_count)} 筆。${note}`;
+}
+
 function renderCommittedModeExecution() {
   if (IS_OVERNIGHT) return;
   if (!snapshot) { renderLiveModeFallback(); return; }
@@ -1405,6 +1416,7 @@ function renderModes(data) {
     const execution = executionStatusPresentation(mode.today_execution_status);
     const dayValuation = Presentation.sessionValuationText?.(mode.session_valuation, data.session_date, summaryMoney);
     const retained = retainedInventoryLabel(mode.retained_inventory, mode.session_date);
+    const inventoryNote = inventoryReconciliationLabel(mode);
     // Absence is not zero: keep the real paper-order quantities visible and
     // separately attributable to this exact rendered mode revision.
     const cardExecution = modeCardExecution(mode);
@@ -1435,7 +1447,8 @@ function renderModes(data) {
         <div data-mode-retained-inventory${retained ? "" : ' class="hidden"'}><span>前期帳本（與該日訊號分開）</span><strong>${esc(retained)}</strong></div>
         <div><span>最新訊號紙上成交</span><strong class="${esc(fillOutcome.kind)}" data-mode-execution-fill>${esc(fillOutcome.label)}</strong></div>
         <div><span>最新訊號目標／成交／缺口</span><strong data-mode-execution-counts${entryCountsKnown ? ` data-paper-entry-counts data-requested="${entryCounts[0]}" data-filled="${entryCounts[1]}" data-unfilled="${entryCounts[2]}"` : ""}>${cardExecution.sharesLabel}</strong></div>
-        <div><span>持倉／缺價</span><strong>${number(mode.open_position_count)} / ${number(mode.stale_position_count)}</strong></div>
+        <div><span>${inventoryNote ? "原日估值持倉／缺價" : "持倉／缺價"}</span><strong>${number(mode.open_position_count)} / ${number(mode.stale_position_count)}</strong></div>
+        ${inventoryNote ? `<div data-inventory-reconciliation class="mode-replay-warning" role="status"><span>持倉時點核對</span><strong>${esc(inventoryNote)}</strong></div>` : ""}
         ${Number(mode.indicative_valuation_position_count || 0) > 0 ? `<div><span>參考快照估值（非成交證據）</span><strong>${number(mode.indicative_valuation_position_count)} 個持倉</strong></div>` : ""}
         <div><span data-mode-valuation-realized-label>${mode.cumulative_nontrade_settlement_net_pnl_twd != null || Number(mode.nontrade_settlement_count || 0) > 0 ? "帳面已結算（含假設）" : "已實現淨損益"}</span><strong class="${pnlClass(mode.cumulative_realized_net_pnl_twd)}" data-mode-valuation-realized>${summaryMoney(mode.cumulative_realized_net_pnl_twd)}</strong></div>
         <div><span>未實現淨清算損益</span><strong class="${pnlClass(mode.open_net_liquidation_pnl_twd)}" data-mode-valuation-unrealized>${summaryMoney(mode.open_net_liquidation_pnl_twd)}</strong></div>
@@ -2617,6 +2630,10 @@ function revisionOf(data) {
       row.market, row.label, row.public_signal_key, row.opening_signal_revision?.index,
       row.total_equity_twd, row.open_position_count,
       row.stale_position_count, row.indicative_valuation_position_count, row.force_exit_failures,
+      row.inventory_reconciliation?.mark_at, row.inventory_reconciliation?.ledger_mark_at,
+      row.inventory_reconciliation?.ledger_count, row.inventory_reconciliation?.same_time_paper_exits,
+      row.inventory_reconciliation?.mark_stale, row.inventory_reconciliation?.count_difference_matches,
+      row.manual_close_settlement?.recorded_at,
       row.terminal_flatten_count, row.terminal_flatten_degraded_count,
       row.engine_status,
     ]),

@@ -1237,7 +1237,11 @@ def apply_plans(live: Path, plans, *, recorded_at: datetime, compact_recovery=Fa
             # postimage. Keep it private for independent native/UI readback;
             # merely loading it (or having an HTTP 200) never exchanges the ledger.
             return {**audit, "candidate": str(candidate), "published": False}
-        _exchange_directories(live, candidate)
+        exchange_path = candidate
+        if independently_restored is not None:
+            from scripts.prepare_tw_day_trade_d_adoption import atomic_candidate_path
+            exchange_path = atomic_candidate_path(live, candidate, repo_root=REPO_ROOT)
+        _exchange_directories(live, exchange_path)
         for parent in (live.parent, candidate.parent):
             descriptor = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
             try:

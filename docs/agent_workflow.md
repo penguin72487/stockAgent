@@ -127,12 +127,19 @@ stockagent-agent task update repair-example --next '執行相關測試' --note '
 stockagent-agent task progress "$task_id" --include-next --evidence 2 --paths
 stockagent-agent task progress "$task_id" --if-known "$revision"
 stockagent-agent task progress "$task_id" --expect "$revision" --verify
+stockagent-agent task progress "$task_id" --verify --next-prompt | jq -r .next_prompt
 ```
 
 第一次查詢取得 `revision`、下一步和最近的證據路徑。重查時可傳入上次回傳的
 `revision`，未變更就省略明細。需要核對任務原文時用 `--verify`。
 `--expect` 的版本不符會以狀態碼 3 結束，請重新讀取現況。查詢不啟動工作，
 也不查背景執行或驗證收據內容。開始寫入前仍須核對收據、實際持有者與進度。
+
+每次對話結尾提供可直接貼上的下一步 prompt。長任務可用 `--next-prompt`
+依任務狀態產生草稿，再加上本輪已核對的成果與下一個驗收目標。草稿只引用
+任務 ID 和版本，不轉貼自由文字或私有路徑。任務狀態變更時重新核對，保持
+既有暫停與權限。搭配 `--if-known` 時，版本未變會連同明細省略草稿。
+一般問題直接附上適合接續的提問，不必另外開任務。
 
 若 `stockagent-agent task --help` 列出 `handoff`，可用
 `stockagent-agent task handoff repair-example --refresh` 從本機任務收據建立或更新

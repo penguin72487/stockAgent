@@ -2988,7 +2988,7 @@ class PublicDashboardServer(ThreadingHTTPServer):
         # Decode it BEFORE admitting that commit; a cold diagnostic read must
         # not make the subsequently captured financial state appear too new.
         from stockagent.live.tw_day_trade_dashboard import (
-            dashboard_opening_attempt_rows, dashboard_opening_diagnostics,
+            dashboard_opening_attempt_rows, dashboard_opening_diagnostics, dated_opening_diagnostics,
         )
         opening_diagnostics = None
         opening_rows = None
@@ -3059,6 +3059,9 @@ class PublicDashboardServer(ThreadingHTTPServer):
                     self.repo_root / "artifacts/live/tw_day_trade_simulation",
                     display_session, markets,
                 )
+            elif normalized_date:
+                opening_diagnostics = dated_opening_diagnostics(
+                    self.repo_root / "artifacts/live/tw_day_trade_simulation", normalized_date, markets)
             # Keep even the legacy, historical and changing-source paths out
             # of the financial admission window.
             if opening_diagnostics is None:

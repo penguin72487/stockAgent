@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 from datetime import UTC, datetime
 import fcntl
 import hashlib
@@ -200,7 +201,595 @@ def _automation_time(value, now):
     return stamp.astimezone(UTC)
 
 
-def _automation_ticks(base, service, now):
+_ACTIVITY_ROOT = REPO_ROOT / "artifacts/operations/architecture-migration-20261212/one-cut"
+_ACTIVITY_ROUTE = Path("/root/.local/share/stockagent/architecture-migration-20261212/route584-0830")
+_ACTIVITY_ERRORS = (OSError, ValueError, TypeError, KeyError, ArithmeticError, RecursionError, AttributeError)
+
+
+def _activity_proof(name, digest, root=_ACTIVITY_ROOT):
+    raw = _automation_read(root / name, 16384, raw=True)
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError("changed rollout")
+    return json.loads(raw)
+
+
+_SQL_TURN = _ACTIVITY_ROOT / "single-ops-0830/sqlite-roll"
+_SQL_WORKER = "632d241eb4c01b31df3b52745f0e47d56235e311f7854cb9c4ead3948b6c5c46"
+
+
+def _sql_turn(now, directory=_SQL_TURN):
+    try:
+        change = _automation_read(directory / "accepted.json", 32768)
+    except FileNotFoundError:
+        try:
+            state = _automation_read(directory / "queue.json", 4096)
+        except FileNotFoundError:
+            return None, None
+        if (state["contract"] != "stockagent.sqlite_turn.v1" or state["worker"] != _SQL_WORKER
+                or state["stage"] not in ("checkpoint", "queued", "installing", "blocked")):
+            return "unconfirmed", None
+        age = (now - _automation_time(state["at"], now)).total_seconds()
+        return (state["stage"] if age <= 180 or state["stage"] == "blocked" else "unconfirmed"), None
+    if (change["worker"] != _SQL_WORKER or change["old_pid"] != 340183 or change["chain"] is not True
+            or change["timer_preserved"] is not True or change["reissued"] != 0
+            or not change["new_pid"].isdecimal() or int(change["new_pid"]) <= 1 or change["new_pid"] == "340183"):
+        raise ValueError("invalid SQLite handover")
+    if _automation_read(directory / "worker-after.json", 32768)["code_identity_sha256"] != _SQL_WORKER:
+        raise ValueError("unconfirmed worker")
+    if _automation_read(directory / "reader-after.json", 2 * 1024**2)["reader_code_sha256"] != change["reader"]:
+        raise ValueError("unconfirmed readers")
+    return None, change
+
+
+def _pair_deltas(now, parent=_ACTIVITY_ROOT / "single-diff-1141"):
+    """Report only closed WSL frames, never count them as retired bytes."""
+    approval = "16720beb8ef6bba9be6407116d3bb69b322c9ab2f20614441ccb6b4feac56c23"
+    plan = _activity_proof("approved.json", approval, root=parent)
+    ready = []
+    for oid, count in ((744,4), (594,602)):
+        try:
+            row = _automation_read(parent / "data" / f"delta-{oid}.json", 8192)
+        except FileNotFoundError:
+            continue
+        info = row["changed"]
+        if (row["contract"] != "penguin.selected.delta.1141.v1" or row["basis"] != plan["basis"][str(oid)]
+                or row["program"] != "85113e0d8e44f6838e860bc91b4760f3b6a621f8640e4910a5c1f7185a1d2c7c" or row["approval"] != approval
+                or info["object"] != row["basis"]["origin"] or info["oid"] != oid or info["stored"] != f"delta-{oid}.zst"
+                or _automation_count(row["roundtrip"]) != count or info["changed"] != count
+                or not 0 < _automation_count(info["bytes"]) or row["installed"] is not False
+                or row["released_bytes"] != 0 or not plan["at"] <= row["at"] <= now.timestamp()+5):
+            raise ValueError("unconfirmed delta receipt")
+        st = (parent / "data" / info["stored"]).lstat()
+        if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or info["bytes"] != st.st_size
+                or [st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns] != row["identity"]):
+            raise ValueError("frame changed")
+        ready.append((count,row["at"],info["bytes"]))
+    if ready:
+        return dict(verified=sum(x[0] for x in ready), stored=sum(x[2] for x in ready),
+                    observed=datetime.fromtimestamp(max(x[1] for x in ready),UTC).isoformat())
+
+
+def _join_live(pid, ticks, unit, proc=Path("/proc")):
+    try:
+        p = proc / str(_automation_count(pid))
+        row = (p / "stat").read_bytes().rsplit(b") ", 1)[-1].split()
+        return (pid > 1 and len(row) >= 20 and row[0] not in (b"X", b"Z")
+                and int(row[19]) == _automation_count(ticks)
+                and (p / "cgroup").read_text().strip() == "0::/system.slice/" + unit)
+    except FileNotFoundError:
+        return False
+
+
+def _join_activity(now, *, root=_ACTIVITY_ROOT, route=_ACTIVITY_ROUTE.with_name("route17-1320")):
+    """Observe a bounded set of signed stages. Never infer deletion or training adoption."""
+    owner = root / "single-run-1547"
+    source = root / "single-source-switch-1547"
+    program = "6531561ed3b7ea91bca11cafa08533cb9c5b0e31138423222704b003df45872f"
+    def optional(p):
+        try:
+            return _automation_read(p, 16384)
+        except FileNotFoundError:
+            return None
+    def stage(kind, receipt=None, timestamp="at"):
+        d = {"stage": kind}
+        if receipt is not None and timestamp in receipt:
+            d["observed"] = _automation_time(receipt[timestamp], now).isoformat()
+        return d
+    reg = optional(owner / "started.json")
+    error = optional(owner / "blocked.json")
+    live = False
+    if reg is not None:
+        if (reg["unit"] != "stockagent-join-1547.service" or reg["route"] != program
+                or reg["watcher"] != "00ff4ba47edd53c244844c2b7da11b4e14e276376cc4700ac74952742dbc850f"
+                or _automation_count(reg["windows_pid"]) <= 1):
+            raise ValueError("unexpected enrollment")
+        _automation_time(reg["at"], now)
+        live = error is None and _join_live(reg["pid"], reg["ticks"], reg["unit"])
+    state = (stage("blocked", error) if error is not None else stage("assigned", reg)
+             if live else stage("unconfirmed", reg) if reg is not None else stage("unassigned"))
+    source_state = state
+    try:
+        installed = optional(source / "installed.json")
+        if installed is not None:
+            intent = _activity_proof("intent.json", installed["intent"], root=source)
+            if (intent["identity"]["source"] != "88ed4ce7852b997fc1d1c21c15d7af7120d102b9a045c0a20c4f651e61e0a244"
+                    or intent["identity"]["tool"] != "5fd439b37de4a44703cad926b583a4682d0b44930a3d786d0f5f2e8e79bc5594"
+                    or installed["after"] != intent["after"] or installed["after"] != {
+                        "scripts/download_finlab_intraday.py": "546ffc0be89a861b400b886476e6fa61f881814c991f445cedfce93e91b94d2e",
+                        "scripts/download_finlab_market_intraday.py": "0eb0193a662bd2afa882a88761fb4f70cff864c1eea05b42063f7082fb96e406"}
+                    or installed["dispatched"] != 0 or installed["reloaded"] != 0
+                    or installed["native_adoption"] is not False):
+                raise ValueError("unknown source installation")
+            _automation_time(installed["at"], now)
+            source_state = None  # Closed installation, no assertion about subsequent downloader runs.
+        elif optional(source / "intent.json") is not None:
+            source_state = stage("installing" if live else "incomplete", reg)
+    except _ACTIVITY_ERRORS:
+        source_state = stage("unconfirmed")
+    try:
+        bad = optional(route / "failed.json")
+        if bad is not None:
+            return stage("intent" if bad.get("open_intent") else "issued" if bad.get("issued") else "preflight", bad), source_state
+        if optional(route / "native-failed.json") is not None:
+            return stage("native_failure"), source_state
+        if error is not None:
+            return state, source_state
+        entry = optional(route / "enroll.json")
+        if entry is None:
+            return state, source_state
+        if (reg is None or entry["program"] != program or entry["seq"] != 168 or entry["reissued"] is not False
+                or entry["at"] < reg["at"] or entry["until"] <= now.timestamp()):
+            return stage("unconfirmed", entry), source_state
+        listener = optional(route / "listener.json")
+        offer = optional(route / "offer.json")
+        if listener is None:
+            return stage("listener" if live and offer is None else "unconfirmed", entry), source_state
+        proof = hashlib.sha256(_automation_read(route / "enroll.json", 16384, raw=True)).hexdigest()
+        # The Windows watcher starts the actual listener as a child process.
+        if (listener["approval"] != proof or _automation_count(listener["pid"]) <= 1
+                or listener["armed"] < entry["at"]):
+            raise ValueError("unbound listener")
+        if offer is None:
+            return stage("grants" if live else "unconfirmed", listener, "armed"), source_state
+        if (offer["program"] != program or offer["staged"] != proof or offer["listener"] != listener["pid"]
+                or offer["expected"] != 2 or offer["unit"] != "stockagent-route17-1320.service"
+                or offer["until"] <= now.timestamp() or not _join_live(offer["pid"], offer["ticks"], offer["unit"])):
+            return stage("unconfirmed"), source_state
+        token = hashlib.sha256(_automation_read(route / "offer.json", 16384, raw=True)).hexdigest()
+        step = stage("locking", offer, "stamp")
+        # First missing stage ends the contiguous chain.
+        for name, field, label in (("native-bound", "token", "detach"), ("detached", "ticket", "pins"),
+                                  ("retired", "offer", "index"), ("switched", "ticket", "pair"),
+                                  ("000-intent", "ticket", "consent"), ("native", "ticket", "closing")):
+            row = optional(route / (name + ".json"))
+            if row is None:
+                break
+            if row[field] != token:
+                raise ValueError("mixed transactions")
+            step = stage(label, row) if "at" in row else dict(step, stage=label)
+        return step, source_state
+    except _ACTIVITY_ERRORS:
+        return stage("unconfirmed"), source_state
+
+
+def _activity_route(directory=_ACTIVITY_ROUTE.with_name("route584-1141")):
+    """Never infer reclaimed bytes from a backup or from file absence."""
+    _activity_proof("single-ops-0830/active584.json", "4c54ac26905bbd8549a46783719006a4dfa9687582e6ed7ccd8f21de32090f3f")
+    _activity_proof("single-ops-0830/backup584.json", "8691e4b2c422ac6f45f1dff7891982efac92f089f1fc8fe8682c4dee5a13b1a2")
+    registration = _activity_proof("single-ops-1141/admitted.json", "07755e59c14af8ea39ab8d3781ec4c077516697f4e95c34daf82fff7bd9d0eee")
+    if hashlib.sha256(_automation_read(directory/"enroll.json", 4096, raw=True)).hexdigest() != registration["approval"]:
+        return "unconfirmed"
+    required = dict(paired=1, objects=1, source_originals=0, originals=0, open_intents=0,
+                    release=True, allocated=199684096)
+    try:
+        doc = _automation_read(directory / "closed.json", 32768)
+        if all(type(doc.get(k)) is type(v) and doc[k] == v for k, v in required.items()):
+            def sealed(name):
+                raw = _automation_read(directory / (name + ".json"), 32768, raw=True)
+                return json.loads(raw), hashlib.sha256(raw).hexdigest()
+            offer, ticket = sealed("offer")
+            pair, digest = sealed("native")
+            index, proof = sealed("index")
+            if (offer["staged"] == registration["approval"] and offer["program"] == registration["program"]
+                    and doc["ticket"] == ticket == pair["ticket"] and pair["release"] == required["allocated"]
+                    and doc["native"] == digest and doc["index"] == proof and index["active"] is True
+                    and index["current_old_edges"] == 0 and index["prior15"] and index["prior24"]):
+                return None
+            return "unconfirmed"
+        return "unconfirmed"
+    except FileNotFoundError:
+        pass
+    process = Path("/proc") / str(_automation_count(registration["pid"]))
+    line = (process / "stat").read_bytes().rsplit(b") ", 1)[-1].split()
+    if (len(line) < 20 or line[0] in (b"X", b"Z") or int(line[19]) != registration["ticks"]
+            or (process / "cgroup").read_text().strip() != "0::/system.slice/stockagent-route584-1141.service"):
+        return "unconfirmed"
+    for name, phase in (("failed", "unconfirmed"), ("native-failed", "unconfirmed"), ("native", "pair"),
+                        ("000-intent", "intent"), ("switched", "switched"), ("offer", "offer")):
+        try:
+            item = _automation_read(directory / (name + ".json"), 32768)
+            if not isinstance(item, dict) or not item:
+                return "unconfirmed"
+            if phase == "offer" and (item.get("scope") != "heads584" or item.get("expected") != 1
+                                     or item.get("staged") != registration["approval"]):
+                return "unconfirmed"
+            if phase == "pair" and (item.get("count") != 1 or item.get("release") != 199684096):
+                return "unconfirmed"
+            return phase
+        except FileNotFoundError:
+            continue
+    if datetime.now(UTC).timestamp() >= registration["expires"] or _automation_read(directory/"listener.json", 4096) != registration["listener"]:
+        return "unconfirmed"
+    return "journal"
+
+
+def _openbb_turn(now, directory=_ACTIVITY_ROOT / "single-ops-1141/openbb-roll"):
+    try:
+        proof = _automation_read(directory / "accepted.json", 16384)
+    except FileNotFoundError:
+        try:
+            state = _automation_read(directory / "queue.json", 4096)
+        except FileNotFoundError:
+            return None, None
+        if state["contract"] != "stockagent.openbb_turn.v1" or state["worker"] != "baef67693be0b114bc4227d010b1fbd1fb022ddfbdc60cf8483532039dbfd880":
+            return "unconfirmed", None
+        if state["stage"] == "blocked":
+            return "blocked", None
+        if (now - _automation_time(state["at"], now)).total_seconds() > 180:
+            return "unconfirmed", None
+        return (state["stage"] if state["stage"] in ("checkpoint", "queued", "installing") else "unconfirmed"), None
+    if (proof["old_pid"] != 1182266 or not proof["new_pid"].isdecimal() or int(proof["new_pid"]) <= 1
+            or proof["new_pid"] == "1182266" or proof["chain"] is not True or proof["timer_preserved"] is not True
+            or proof["reissued"] != 0 or proof["worker"] != "baef67693be0b114bc4227d010b1fbd1fb022ddfbdc60cf8483532039dbfd880"
+            or proof["reader"] != "4010406cc5a19fcb80fd837b4ac4a958b9cb7746a72571c05c856a3fd375f746"
+            or _automation_read(directory/"worker-after.json", 32768)["code_identity_sha256"] != proof["worker"]
+            or _automation_read(directory/"reader-after.json", 32768)["reader_code_sha256"] != proof["reader"]):
+        raise ValueError("invalid OpenBB handoff")
+    return None, proof
+
+
+def _activity_paused(catalog, path=Path("/etc/stockagent/crypto-archive.paused.json")):
+    from stockagent.data_sync.sealed_install_evidence import archived_refresh_held
+
+    policy = _automation_read(path, 16384)
+    names = ("binance", "binance-public-archive", "okx")
+    return (policy["contract"] == "penguin.crypto-archive.pause.v1" and policy["paused"] is True
+            and isinstance(policy["datasets"], list)
+            and all(k in policy["datasets"] and archived_refresh_held(k, catalog["datasets"][k]) for k in names))
+
+
+def _owns_preparation(pid, lock, *, shared=False):
+    """Read the known worker's lock in a ProcSubset=pid service. Never open the lock."""
+    from stockagent.data_sync.kernel_locks import whole_file_locks
+
+    meta = lock.lstat()
+    if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid() or meta.st_nlink != 1
+            or meta.st_mode & 0o022 or lock.resolve(strict=True) != lock):
+        return False
+    process = Path("/proc") / str(pid)
+    device = (os.major(meta.st_dev), os.minor(meta.st_dev))
+    with os.scandir(process / "fd") as entries:
+        for entry in entries:
+            try:
+                if not entry.name.isdecimal() or os.readlink(entry.path) != str(lock):
+                    continue
+                with (process / "fdinfo" / entry.name).open("rb") as fp:
+                    info = fp.read(32769)
+                if len(info) > 32768:
+                    continue
+                locks = chr(10).join(line[5:].strip() for line in info.decode("ascii").splitlines()
+                                  if line.startswith("lock:"))
+                if (("FLOCK", "READ" if shared else "WRITE", pid, False) in whole_file_locks(locks, device, meta.st_ino)
+                        and os.path.samestat(meta, os.stat(entry.path)) and os.path.samestat(meta, lock.lstat())):
+                    return True
+            except FileNotFoundError:
+                continue
+    return False
+
+
+def _openbb_preparation(catalog, operation, now, dataset="local-openbb"):
+    """The single local callback releases the catalog activity slot, retaining owner.lock."""
+    import re
+
+    if dataset not in {"local-openbb", "finmind-free"}:
+        raise ValueError("unknown preparation")
+    runtime = catalog["runtime_owner"]
+    pid = _automation_count(runtime["pid"])
+    row = catalog["datasets"][dataset]
+    callbacks = [key for key, item in catalog["datasets"].items()
+                 if item.get("state") in {"preparing_local_sqlite", "preparing_local_controls"}
+                 and item.get("owner_activity_id") == runtime["activity_id"]]
+    attempt = row["attempt_id"]
+    controls = row["state"] == "preparing_local_controls"
+    if (not pid or not _automation_count(row["attempts"]) or (not controls and row["state"] != "preparing_local_sqlite")
+            or not runtime["activity_id"] or callbacks != [dataset]
+            or not re.fullmatch("[0-9a-f]{32}", attempt)
+            or (runtime["active_dataset"], runtime["active_attempt_id"]) not in
+            ((None, None), (dataset, attempt))):
+        raise ValueError("ambiguous preparation")
+    path = operation / "publication" / (dataset + ".json")
+    before = path.lstat()
+    receipt = _automation_read(path, 32768)
+    observed = _automation_time(receipt["observed_at_utc"], now)
+    if (receipt["dataset"] != dataset or receipt["attempt_id"] != attempt or receipt["acceptance"] is not False
+            or observed < max(_automation_time(t["started_at_utc"], now) for t in (runtime, row))
+            or (now - observed).total_seconds() > 300):
+        raise ValueError("unverified preparation")
+    work = dict(state="running", observed=observed.isoformat())
+    if controls:
+        if (receipt["stage"] != "freezing_mutable_controls" or receipt.get("files_total") is not None
+                or _automation_count(receipt["controls_frozen"]) > _automation_count(receipt["files_examined"])):
+            raise ValueError("invalid control preparation")
+        work.update(attempt=row["attempts"], phase="controls", examined=receipt["files_examined"],
+                    frozen=receipt["controls_frozen"], frozenBytes=_automation_count(receipt["control_bytes_frozen"]))
+    elif (not re.fullmatch("[0-9a-f]{64}", receipt["sqlite_state_identity"])
+          or not 0 < _automation_count(receipt["sqlite_state_index"]) <= _automation_count(receipt["sqlite_states_total"])):
+        raise ValueError("invalid database preparation")
+    elif dataset == "finmind-free":
+        work.update(attempt=row["attempts"], database=receipt["sqlite_state_index"], databases=receipt["sqlite_states_total"])
+    try:
+        if not (_owns_preparation(pid, operation / "owner.lock")
+                or (_owns_preparation(pid, operation / "owner.lock", shared=True)
+                    and _owns_preparation(pid, operation / "progress-writer.lock"))):
+            raise ValueError("preparation lock owner mismatch")
+    except PermissionError as exc:
+        # The public observer has no process inspection capabilities. Only a
+        # denied procfs inspection can use this read-only heartbeat projection.
+        proc = Path("/proc") / str(pid)
+        denied = Path(exc.filename or "")
+        auth = "0::/system.slice/stockagent-storage-lifecycle.service"
+        if (exc.errno != 13 or (denied != proc / "fd" and denied.parent not in (proc / "fd", proc / "fdinfo"))
+                or (proc / "cgroup").read_text().strip() != auth
+                or before.st_nlink != 1 or abs(before.st_mtime - observed.timestamp()) > 3
+                or not -3 <= (now - observed).total_seconds() <= 120):
+            raise ValueError("no matching heartbeat") from exc
+        fields = (proc / "stat").read_bytes().rsplit(b") ", 1)[-1].split()
+        if len(fields) < 20 or fields[0] in (b"X", b"Z") or _automation_count(runtime["start_ticks"]) != int(fields[19]):
+            raise ValueError("worker changed")
+        work["evidence"] = "heartbeat"
+    if metadata_signature(path.lstat()) != metadata_signature(before):
+        raise ValueError("preparation changed")
+    if controls:
+        return work
+    stage = receipt["stage"]
+    if stage == "checking_sqlite_snapshot":
+        return dict(work, phase="sqlite_check")
+    if stage != "snapshotting_sqlite_state":
+        raise ValueError("unknown preparation phase")
+    work["phase"] = "sqlite_pages"
+    done, total = receipt.get("phase_completed_items"), receipt.get("phase_total_items")
+    if done is not None or total is not None:
+        if not 0 < _automation_count(total) or _automation_count(done) > total:
+            raise ValueError("invalid page counts")
+        work.update(current=done, total=total, unit="pages")
+    return work
+
+
+_OPENBB_BLOCK = "a764207d08e33992c326f1d0eb910b3d0397346d30dba7fa3845ffcb9af729dc"
+_MERGED_READER = "4010406cc5a19fcb80fd837b4ac4a958b9cb7746a72571c05c856a3fd375f746"
+
+
+def _journal_supersedes(now, predecessor, directory, receipt, *, queued):
+    """Prove the withdrawn OpenBB attempt is still unissued before coalescing."""
+    if "absorbed_openbb" not in receipt:
+        return False
+    old = directory.parent.parent / "single-ops-1141/openbb-roll"
+    stopped = _activity_proof("blocked.json", _OPENBB_BLOCK, root=old)
+    if (receipt["absorbed_openbb"] != _OPENBB_BLOCK or stopped["intent"] is not False
+            or stopped["accepted"] is not False or not predecessor or predecessor["worker"] != _SQL_WORKER
+            or predecessor["new_pid"] != "1182266" or predecessor["old_pid"] != 340183
+            or predecessor["reader"] != "dcc74139da597d56a466a443dcfa86fe5218b0742a1760e916f4c4ea65baa5f8"
+            or predecessor["chain"] is not True or predecessor["timer_preserved"] is not True
+            or predecessor["reissued"] != 0 or receipt["at"] < stopped["at"]):
+        raise ValueError("unverified combined OpenBB handover")
+    _automation_time(receipt["at"], now)
+    for path in (old / "intent.json", old / "accepted.json", directory / "blocked.json"):
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        raise ValueError("conflicting handover evidence")
+    if queued:
+        registration = _automation_read(directory / "registered.json", 4096)
+        pid = _automation_count(registration["pid"])
+        process = Path("/proc") / str(pid)
+        state = (process / "stat").read_bytes().rsplit(b") ", 1)[-1].split()
+        if (pid <= 1 or len(state) < 20 or state[0] in (b"X", b"Z")
+                or int(state[19]) != _automation_count(registration["ticks"])
+                or registration["target"] != receipt["worker"] or registration["dispatch"] != 0
+                or not stopped["at"] <= registration["at"] <= receipt["at"]
+                or registration["expires"] <= now.timestamp()
+                or registration["previous"] != "8c42bc0309d8ca0044be904fe292ece9dce7186f8843b3d56bc9b1a0ab1dfef8"
+                or (process / "cgroup").read_text().strip() != "0::/system.slice/stockagent-journal-1320.service"):
+            raise ValueError("unconfirmed combined handover owner")
+    return True
+
+
+def _journal_handoff(now, predecessor, directory=_ACTIVITY_ROOT / "single-ops-1320/journal-roll", *, activity=None):
+    """Admit the original OpenBB chain or the exact signed, unissued predecessor."""
+    worker = "e8883cdcda30f3b6ffdd2df1c02d8792991bad1ff69acca794b65a96a3df65a4"
+    try:
+        applied = _automation_read(directory / "accepted.json", 16384)
+    except FileNotFoundError:
+        try:
+            event = _automation_read(directory / "queue.json", 4096)
+        except FileNotFoundError:
+            return None, None
+        if (event["contract"] != "stockagent.journal_turn.v1" or event["worker"] != worker
+                or event["stage"] not in {"predecessor", "checkpoint", "queued", "installing", "blocked"}):
+            raise ValueError("unknown handoff")
+        if event["stage"] != "blocked" and (now - _automation_time(event["at"], now)).total_seconds() > 210:
+            return "unconfirmed", None
+        if (event["stage"] in {"checkpoint", "queued", "installing"}
+                and _journal_supersedes(now, predecessor, directory, event, queued=True)
+                and activity is not None and activity.get("openbb_turn") == "blocked"):
+            activity.pop("openbb_turn")
+        return event["stage"], None
+    combined = _journal_supersedes(now, predecessor, directory, applied, queued=False)
+    expected_worker = _SQL_WORKER if combined else "baef67693be0b114bc4227d010b1fbd1fb022ddfbdc60cf8483532039dbfd880"
+    if (not predecessor or predecessor["worker"] != expected_worker
+            or str(applied["old_pid"]) != predecessor["new_pid"] or applied["new_pid"] == predecessor["new_pid"]
+            or not applied["new_pid"].isdecimal() or int(applied["new_pid"]) <= 1
+            or applied["chain"] is not True or applied["timer_preserved"] is not True or applied["reissued"] != 0
+            or applied["worker"] != worker or applied["reader"] != (_MERGED_READER if combined else predecessor["reader"])
+            or _automation_read(directory / "worker-after.json", 32768)["code_identity_sha256"] != worker
+            or _automation_read(directory / "reader-after.json", 2 * 1024**2)["reader_code_sha256"] != applied["reader"]):
+        raise ValueError("invalid handoff from OpenBB")
+    if combined and activity is not None and activity.get("openbb_turn") == "blocked":
+        activity.pop("openbb_turn")
+    return None, applied
+
+
+def _stream_handoff(previous, directory=_ACTIVITY_ROOT / "single-ops-1935/roll"):
+    """Only replace the original worker PID after a signed reader and service transition."""
+    try:
+        item = _automation_read(directory / "accepted.json", 16384)
+    except FileNotFoundError:
+        return previous
+    if (not previous or previous["worker"] != "e8883cdcda30f3b6ffdd2df1c02d8792991bad1ff69acca794b65a96a3df65a4"
+            or previous["reader"] != _MERGED_READER or previous["new_pid"] != str(item["old_pid"])
+            or item["new_pid"] == previous["new_pid"] or not item["new_pid"].isdecimal()
+            or int(item["new_pid"]) <= 1 or item["chain"] is not True or item["timer_preserved"] is not True
+            or item["reissued"] != 0 or item["worker"] != "49a3b44c6df2672e57cbfed3f93f62ee28922e2d3b1272dbe60bce0c6994d8ca"
+            or item["reader"] != "711b317571fb440065a364af7cc3ab47224c2a2efcccff9bb9e69387fbf32a10"
+            or _automation_read(directory / "worker-after.json", 32768)["code_identity_sha256"] != item["worker"]
+            or _automation_read(directory / "reader-after.json", 2 * 1024**2)["reader_code_sha256"] != item["reader"]):
+        raise ValueError("unconfirmed streaming handover")
+    return item
+
+
+def _union_handoff(previous, directory=_ACTIVITY_ROOT / "single-ops-2219/roll"):
+    """Only replace the original worker PID after a signed reader and service transition."""
+    try:
+        item = _automation_read(directory / "accepted.json", 16384)
+    except FileNotFoundError:
+        return previous
+    if (not previous or previous["worker"] != "49a3b44c6df2672e57cbfed3f93f62ee28922e2d3b1272dbe60bce0c6994d8ca"
+            or previous["reader"] != "711b317571fb440065a364af7cc3ab47224c2a2efcccff9bb9e69387fbf32a10" or previous["new_pid"] != str(item["old_pid"])
+            or item["new_pid"] == previous["new_pid"] or not item["new_pid"].isdecimal()
+            or int(item["new_pid"]) <= 1 or item["chain"] is not True or item["timer_preserved"] is not True
+            or type(item["reissued"]) is not int or item["reissued"] != 0 or item["worker"] != "7f68f3e5859c5baf1fc0f84f447fa7f54c39638e0d5c4b8125d9e17abf4ee955"
+            or item["reader"] != "bf66c262bb78fb957751110768760d486512a6fb83175eb8b8221b3164b24c44"
+            or _automation_read(directory / "worker-after.json", 32768)["code_identity_sha256"] != item["worker"]
+            or _automation_read(directory / "reader-after.json", 2 * 1024**2)["reader_code_sha256"] != item["reader"]):
+        raise ValueError("unconfirmed union handover")
+    return item
+
+
+def _admission_handoff(previous, directory=_ACTIVITY_ROOT / "single-ops-2219/intake-roll"):
+    return _validated_worker_transition(previous, directory,
+        "7f68f3e5859c5baf1fc0f84f447fa7f54c39638e0d5c4b8125d9e17abf4ee955",
+        "12ff1db066ca832a8a2bdced5136d1a6cf610c1d753bd9a9fbdbb5ff321f3ae5")
+
+
+def _frontier_handoff(previous, directory=_ACTIVITY_ROOT / "single-ops-0520/roll"):
+    return _validated_worker_transition(previous, directory,
+        "12ff1db066ca832a8a2bdced5136d1a6cf610c1d753bd9a9fbdbb5ff321f3ae5",
+        "fbaa711a41731edcb2f870602f1c2ddf769c38e417b113a4d1a26e90399d2802")
+
+
+def _route_handoff(previous, directory=_ACTIVITY_ROOT / "single-ops-0520/route-roll"):
+    return _validated_worker_transition(previous, directory,
+        "fbaa711a41731edcb2f870602f1c2ddf769c38e417b113a4d1a26e90399d2802",
+        "fe1f6e5fe2d53c08def99ba45c710356784ee50afc2e004b343cd2252ea220fd",
+        new_reader="a685d978b4a38c4fe04b057ca51f28355d1acfb4a97e4ce1987b56118f0a7947")
+
+
+def _validated_worker_transition(previous, directory, before, worker, *, new_reader=None):
+    """Require receipts for both the original reader and the new worker binding."""
+    try:
+        item = _automation_read(directory / "accepted.json", 16384)
+    except FileNotFoundError:
+        return previous
+    prior_reader = "bf66c262bb78fb957751110768760d486512a6fb83175eb8b8221b3164b24c44"
+    reader = new_reader or prior_reader
+    observed = _automation_read(directory / "reader-after.json", 2 * 1024**2)
+    if (not previous or previous["worker"] != before
+            or previous["reader"] != prior_reader or previous["new_pid"] != str(item["old_pid"])
+            or item["new_pid"] == previous["new_pid"] or not item["new_pid"].isdecimal()
+            or int(item["new_pid"]) <= 1 or item["chain"] is not True or item["timer_preserved"] is not True
+            or type(item["reissued"]) is not int or item["reissued"] != 0 or item["worker"] != worker
+            or item["reader"] != reader or observed["reader_code_sha256"] != reader
+            or observed["loaded_worker_code_identity"] != worker
+            or _automation_read(directory / "worker-after.json", 32768)["code_identity_sha256"] != worker):
+        raise ValueError("unconfirmed storage worker handoff")
+    return item
+
+
+def _activity_rollout(catalog, service, now, publication):
+    result = {}
+    try:
+        if _activity_paused(catalog):
+            result["archive_pause"] = True
+    except _ACTIVITY_ERRORS + (ImportError, RuntimeError):
+        pass
+    if catalog["datasets"].get("local-openbb", {}).get("state") == "preparing_local_sqlite":
+        result["openbb"] = {"state": "unconfirmed"}
+    approved = _activity_proof("single-ops-0830/accepted.json", "83cac1c7f88059aa15ba50795178131c5aca11b4dea77b952ba8d3d71f4f8bf1")
+    try:
+        stage, fresh = _sql_turn(now)
+        if stage:
+            result["sql_turn"] = stage
+        if fresh:
+            approved = fresh
+    except _ACTIVITY_ERRORS:
+        result["sql_turn"] = "unconfirmed"
+    try:
+        phase, successor = _openbb_turn(now)
+        if phase:
+            result["openbb_turn"] = phase
+        if successor:
+            approved = successor
+    except _ACTIVITY_ERRORS:
+        result["openbb_turn"] = "unconfirmed"
+    try:
+        stage, journal = _journal_handoff(now, approved, activity=result)
+        if stage:
+            result["journal_turn"] = stage
+        if journal:
+            approved = _route_handoff(_frontier_handoff(_admission_handoff(_union_handoff(_stream_handoff(journal)))))
+    except _ACTIVITY_ERRORS:
+        result["journal_turn"] = "unconfirmed"
+    runtime = catalog["runtime_owner"]
+    pid = _automation_count(runtime["pid"])
+    if (service.get("ActiveState") != "active" or service.get("SubState") != "running"
+            or approved["new_pid"] != str(pid) or service.get("MainPID") != str(pid)):
+        return result
+    process = (Path("/proc") / str(pid) / "stat").read_bytes().rsplit(b") ", 1)[-1].split()
+    if len(process) < 20 or process[0] in (b"X", b"Z") or runtime["start_ticks"] != int(process[19]):
+        return result
+    for dataset, key in (("yahoo-market", "yahoo"), ("local-openbb", "openbb"), ("finmind-free", "finmind")):
+        try:
+            row = catalog["datasets"].get(dataset)
+            if not row or (key == "finmind" and row["state"] not in {"processing", "preparing_local_sqlite", "preparing_local_controls"}):
+                continue
+            if row["state"] in {"migration_committed", "verified", "completed"}:
+                continue
+            if key == "yahoo":
+                _activity_proof("single-yahoo-0830/ready.json", "4daa96e54f2ea4c5e47f25423e0f3d6c8b0edeccf30089120e4dd627d623863d")
+            if row["state"] == "processing" or (key in {"openbb", "finmind"} and row["state"] in {"preparing_local_sqlite", "preparing_local_controls"}):
+                work = publication(dataset)
+                if work and work.get("observed"):
+                    result[key] = work
+            elif row["state"] in {"waiting_retry", "waiting_source_owner", "pending"}:
+                reason = "queued"
+                if row["state"] == "waiting_source_owner":
+                    reason = "owner"
+                elif row["state"] == "waiting_retry":
+                    hint = row.get("E_capacity_wait", {}).get("observed_at_utc")
+                    if hint and _automation_time(hint, now).timestamp() > approved["at"]:
+                        reason = "capacity"
+                    elif _automation_time(row["started_at_utc"], now).timestamp() > approved["at"]:
+                        reason = "retry"
+                if key == "openbb" and row.get("error_type") == "IncompleteIncrementalWorkspace" and row["state"] == "waiting_retry":
+                    reason = "consumed"
+                result[key] = {"state": reason}
+        except _ACTIVITY_ERRORS:
+            result[key] = {"state": "unconfirmed"}
+    return result
+
+
+def _automation_ticks(base, service, now, *, activity=None):
     """Never join an old worker's progress to a new attempt or infer a committed head."""
     import re
 
@@ -221,7 +810,23 @@ def _automation_ticks(base, service, now):
     catalog = _automation_read(progress, 16 * 1024**2)
     if catalog["contract"] != current["contract"] or catalog["plan_sha256"] != current["plan_sha256"]:
         raise ValueError("catalog changed")
-    row = catalog["datasets"][_TICK_DATASET]
+    def publication(dataset):
+        if dataset in {"local-openbb", "finmind-free"} and catalog["datasets"][dataset]["state"] in {"preparing_local_sqlite", "preparing_local_controls"}:
+            return _openbb_preparation(catalog, operation, now, dataset)
+        return _source_progress(dataset, catalog, service, operation, now, head, selected, progress, owner_stamp)
+
+    if activity is not None and base == _AUTOMATION_ROOT:
+        try:
+            facts = _activity_rollout(catalog, service, now, publication)
+            if selected == metadata_signature(head.lstat()) and owner_stamp == metadata_signature(progress.lstat()):
+                activity.update(facts)
+        except _ACTIVITY_ERRORS:
+            pass
+    return publication(_TICK_DATASET)
+
+
+def _source_progress(dataset, catalog, service, operation, now, head, selected, progress, owner_stamp):
+    row = catalog["datasets"][dataset]
     attempt = _automation_count(row["attempts"])
     if row["state"] in {"verified", "migration_committed", "completed"}:
         return None
@@ -242,15 +847,25 @@ def _automation_ticks(base, service, now):
     pid = _automation_count(runtime["pid"])
     if (service.get("ActiveState") != "active" or service.get("SubState") != "running"
             or str(pid) != service.get("MainPID") or not pid or not attempt
-            or runtime["active_dataset"] != _TICK_DATASET
+            or runtime["active_dataset"] != dataset
             or not runtime["activity_id"] or runtime["activity_id"] != row["owner_activity_id"]
             or not row["attempt_id"] or row["attempt_id"] != runtime["active_attempt_id"]):
         raise ValueError("inactive source")
-    receipt = _automation_read(operation / "publication" / (_TICK_DATASET + ".json"), 32768)
+    receipt = _automation_read(operation / "publication" / (dataset + ".json"), 32768)
     process = (Path("/proc") / str(pid) / "stat").read_bytes().rsplit(b") ", 1)[-1].split()
+    delta_observation = (
+        dataset in {"local-openbb", "finmind-free"} and receipt.get("stage") == "publishing_sqlite_state"
+        and set(receipt) == {"attempt_id", "completed_bytes", "dataset", "observed_at_utc", "sqlite_state_identity",
+                             "sqlite_state_index", "sqlite_states_total", "sqlite_substage", "stage", "total_bytes"}
+        and receipt["sqlite_substage"] in {"encoding", "checking_sqlite_encoded_objects",
+                                          "reconstructing_sqlite_blocks", "waiting_D_publication_turn"}
+        and len(receipt["sqlite_state_identity"]) == 64
+        and set(receipt["sqlite_state_identity"]) <= set("0123456789abcdef")
+        and 0 < _automation_count(receipt["sqlite_state_index"]) <= _automation_count(receipt["sqlite_states_total"])
+    )
     if (len(process) < 20 or process[0] in (b"X", b"Z") or _automation_count(runtime["start_ticks"]) != int(process[19])
-            or receipt["dataset"] != _TICK_DATASET or receipt["attempt_id"] != row["attempt_id"]
-            or receipt["acceptance"] is not False):
+            or receipt["dataset"] != dataset or receipt["attempt_id"] != row["attempt_id"]
+            or (not delta_observation and receipt.get("acceptance") is not False)):
         raise ValueError("mismatched publication")
     if selected != metadata_signature(head.lstat()) or owner_stamp != metadata_signature(progress.lstat()):
         raise ValueError("changed storage owner")
@@ -259,7 +874,27 @@ def _automation_ticks(base, service, now):
         raise ValueError("publication predates owner")
     stage = receipt["stage"]
     result = dict(attempt=attempt, observed=observed.isoformat(), state="running", phase="processing")
-    if stage == "routing_and_hashing":
+    if dataset != _TICK_DATASET and receipt.get("files_total"):
+        result["sourceTotal"] = _automation_count(receipt["files_total"])
+    if stage == "publishing_sqlite_state" and dataset in {"local-openbb", "finmind-free"}:
+        substage = receipt.get("sqlite_substage")
+        if substage in {"encoding", "checking_sqlite_encoded_objects", "reconstructing_sqlite_blocks"}:
+            count, total = map(_automation_count, (receipt["completed_bytes"], receipt["total_bytes"]))
+            if not 0 <= count <= total or not total:
+                raise ValueError("inconsistent SQLite byte counters")
+            result.update(phase="sqlite_encode" if substage == "encoding" else "sqlite_verify",
+                          current=count, total=total, unit="bytes", step=substage,
+                          database=_automation_count(receipt["sqlite_state_index"]))
+        elif substage == "waiting_D_publication_turn":
+            result.update(state="turn")
+    elif stage in {"loading_previous_inventory", "validating_previous_inventory", "discovering_sqlite_states", "censusing_source"}:
+        result["phase"] = {"loading_previous_inventory":"load", "validating_previous_inventory":"validate",
+                           "discovering_sqlite_states":"discover", "censusing_source":"census"}[stage]
+        if stage in {"discovering_sqlite_states", "censusing_source"}:
+            examined = receipt.get("files_examined", receipt.get("files_completed"))
+            if examined is not None:
+                result["examined"] = _automation_count(examined)
+    elif stage == "routing_and_hashing":
         count, total = map(_automation_count, (receipt["files_completed"], receipt["files_total"]))
         if not 0 <= count <= total or total == 0:
             raise ValueError("inconsistent file counters")
@@ -276,17 +911,33 @@ def _automation_ticks(base, service, now):
         result.update(state="capacity" if stage == "waiting_D_source_capacity" else "turn")
     elif stage == "installing_sealed_source_batch":
         result.update(phase="install")
-    elif stage in {"verifying_source_stability", "verifying_observation_cohort_stability",
-                   "verifying_complete_file_storage", "source_fences_verified"}:
+    elif stage in {"verifying_complete_file_storage", "computing_portable_cohort_fingerprint",
+                   "verifying_observation_cohort_stability"}:
+        result["phase"] = {"verifying_complete_file_storage": "binding",
+                           "computing_portable_cohort_fingerprint": "fingerprint",
+                           "verifying_observation_cohort_stability": "stability"}[stage]
+        if receipt.get("phase_total_items") is not None and receipt.get("phase_completed_items") is not None:
+            count, total = map(_automation_count, (receipt["phase_completed_items"], receipt["phase_total_items"]))
+            if not total or not 0 <= count <= total:
+                raise ValueError("inconsistent sealed scope")
+            result.update(current=count, total=total, unit="items")
+        # Missing phase counters must never fall back to the previous stage's completed files.
+        return result
+    elif stage in {"verifying_source_stability", "source_fences_verified"}:
         result["phase"] = "verifying"
     elif stage in {"committing_complete_inventory", "counting_inventory_object_references"}:
         result["phase"] = "inventory"
-    if (result["phase"] in {"verifying", "inventory", "packing"} and "current" not in result
+    if (result["phase"] in {"verifying", "inventory", "packing", "load", "validate"} and "current" not in result
             and receipt.get("phase_total_items") and receipt.get("phase_completed_items") is not None):
         count, total = map(_automation_count, (receipt["phase_completed_items"], receipt["phase_total_items"]))
         if count > total:
             raise ValueError("inconsistent phase counters")
         result.update(current=count, total=total, unit="items")
+    if dataset != _TICK_DATASET and result.get("sourceTotal") and "current" not in result:
+        completed = _automation_count(receipt["files_completed"])
+        if completed > result["sourceTotal"]:
+            raise ValueError("inconsistent source counters")
+        result.update(current=completed, total=result["sourceTotal"], unit="files")
     return result
 
 
@@ -377,12 +1028,457 @@ def _automation_cold(path, unit, now):
     return result
 
 
+_EVIDENCE_MANIFESTS = (
+    ("taifex_public", "taifex-public-history"),
+    ("training_recipes", "training-dataset-recipes"),
+    ("tw_minute_source", "tw-minute-source-cold"),
+    ("tw_minute_training", "tw-minute-train"),
+    ("tw_public", "tw-public"),
+)
+_EVIDENCE_INDEX = Path("/root/.local/share/stockagent/architecture-migration-20261212"
+                       "/positive-references-143/positive.sqlite")
+_EVIDENCE_HOURLY = REPO_ROOT / ("artifacts/operations/architecture-migration-20261212/"
+                                "one-cut/dot-inventory-gap-164/schedule-state.json")
+_EVIDENCE_STATUS = REPO_ROOT / ("artifacts/operations/architecture-migration-20261212/"
+                                "one-cut/single-ops-143/status.json")
+_EVIDENCE_US = REPO_ROOT / "artifacts/data_repair/shioaji_us_history/scheduler.json"
+
+
+def _evidence_next(value, now):
+    if not isinstance(value, str):
+        return None
+    stamp = datetime.fromisoformat(value)
+    if stamp.tzinfo is not None and 0 < (stamp - now).total_seconds() < 86400 * 2:
+        return stamp.astimezone(UTC).isoformat()
+    return None
+
+
+def _evidence_observations(db, now, status):
+    """Accept an unchanged revision's newer check only from its matching signed-off feed."""
+    checkpoints = db.execute(
+        "SELECT feed, observed_ns, token, descriptor_count, missing FROM checkpoints "
+        "WHERE feed IN ('committed','head')").fetchall()
+    stamps = {feed: _automation_time(epoch / 1e9, now) for feed, epoch, *_ in checkpoints}
+    # A checkpoint is written only when its token changes. A normal no-change
+    # observation advances the per-feed clock in the producer's small report.
+    errors = (OSError, ValueError, TypeError, KeyError, ArithmeticError, RecursionError, AttributeError)
+    try:
+        report = _automation_read(status, 16384)
+        if (report["contract"] != "stockagent.references.143" or report["failures"] != {}
+                or report["production_cutover"] is not False or report["retirement_authority"] is not False
+                or type(report["observed_ns"]) is not int):
+            return stamps
+        _automation_time(report["observed_ns"] / 1e9, now)
+    except errors:
+        return stamps
+    for feed, epoch, token, scopes, missing in checkpoints:
+        try:
+            row = report["feeds"][feed]
+            stamp = row["observed_ns"]
+            if (row["feed"] == feed and type(token) is bytes and len(token) == 32
+                    and row["token"] == token.hex() and row["retirement_authority"] is False
+                    and _automation_count(row["scopes"]) == scopes
+                    and _automation_count(row["missing"]) == missing
+                    and _automation_count(row["payload_bytes_read"]) == 0
+                    and type(stamp) is int and epoch < stamp <= report["observed_ns"]):
+                stamps[feed] = _automation_time(stamp / 1e9, now)
+        except errors:
+            continue
+    return stamps
+
+
+def _evidence_index(path, now, *, commits=None, status=_EVIDENCE_STATUS):
+    """Bounded control-only lookups. Never scan or open archive payloads."""
+    path = Path(path)
+    def clear():
+        return not any(Path(str(path) + s).exists() for s in ("-journal", "-wal", "-shm"))
+    before = path.lstat()
+    if (path.resolve(strict=True) != path or not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+            or before.st_uid != os.geteuid() or before.st_mode & 0o022 or not clear()):
+        raise ValueError("unexpected reference index")
+    with closing(sqlite3.connect(path.as_uri() + "?immutable=1&mode=ro", uri=True, timeout=0)) as db:
+        db.executescript("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")
+        if db.execute("PRAGMA application_id").fetchone() != (0x53415249,):
+            raise ValueError("unexpected index schema")
+        stamps = _evidence_observations(db, now, status)
+        select = ("SELECT f.quality, f.gaps, f.evidence FROM current c JOIN frames f ON f.id=c.seen "
+                  "WHERE c.feed=? AND c.scope ")
+        checks = [(key, "committed", "=", f"commit/public/{name}/catalog", "manifest_missing")
+                  for key, name in _EVIDENCE_MANIFESTS]
+        checks.extend((
+            ("us_committed", "committed", "LIKE", "commit/%/us-shioaji-history/%", "no_committed_version"),
+            ("us_current", "head", "LIKE", "head/%/us-shioaji-history/%", "no_head"),
+        ))
+        rows = {}
+        pending = {}
+        for key, feed, op, scope, gap in checks:
+            stamp = stamps.get(feed)
+            states = db.execute(select + op + " ? LIMIT 8", (feed, scope)).fetchall()
+            if op == "=" and len(states) == 1 and isinstance(states[0][2], bytes) and len(states[0][2]) == 32:
+                pending[key] = states[0][2].hex()
+            if stamp is None or (now - stamp).total_seconds() > 10800:
+                rows[key] = "unknown"
+                continue
+            if len(states) == 1 and states[0][0] == "partial" and json.loads(states[0][1]) == [gap]:
+                rows[key] = "missing"
+            elif 0 < len(states) < 8 and all(q == "verified" and json.loads(gaps) == [] for q, gaps, _ in states):
+                rows[key] = "indexed"
+            else:
+                rows[key] = "unknown"
+    if not clear() or metadata_signature(path.lstat()) != metadata_signature(before):
+        raise ValueError("index changed during observation")
+    if commits is not None:
+        commits.update(pending)
+    return rows, {key: stamp.isoformat() for key, stamp in stamps.items()}
+
+
+_EVIDENCE_ARCHIVE_DIR = Path("/var/lib/stockagent/drive-migration/daily-index")
+# Public counts for the exact, immutable retirement anchor used by checked_public.
+_EVIDENCE_MEMBERS = {"taifex_public": 5, "training_recipes": 5, "tw_minute_source": 24,
+                     "tw_minute_training": 3, "tw_public": 70}
+
+
+def _archive_evidence(now, receipt, ledger, *, commits):
+    """Join archive proofs to the precise indexed commit. Never alter local gap counts."""
+    from stockagent.data_sync import reference_archive_evidence as archive
+
+    if (receipt.name != "retired-reference-evidence.json"
+            or ledger != receipt.with_name("current.json")):
+        raise ValueError("unexpected archive pair")
+
+    def signature():
+        return tuple(metadata_signature(p.lstat()) for p in (receipt, ledger, archive.ANCHOR))
+
+    before = signature()
+    # The daily checker owns ledger validation. Read its large ledger exactly once.
+    proof = archive.checked_public(receipt.parent, now=now)
+    control, digest = archive.read(archive.ANCHOR, 16384)
+    observed = _automation_read(receipt, 16384)
+    if signature() != before or digest != archive.ANCHOR_SHA:
+        raise ValueError("archive proof changed")
+    result = {}
+    for key, name in _EVIDENCE_MANIFESTS:
+        row = observed["rows"][name]
+        count = _EVIDENCE_MEMBERS[key]
+        if (proof["rows"][name] == "archive_verified"
+                and commits.get(key) == control["items"][name]["commit"]
+                and type(row.get("expected")) is int and row["expected"] == count):
+            result[key] = {"state": "archive_verified", "observed_at_utc": proof["observed_at_utc"],
+                           "members": count, "expected": count, "restore_performed": False}
+    return result
+
+
+def _observed_policy_only(receipt):
+    """An admission decision cannot establish account or quote permissions."""
+    proof = receipt.get("provenance")
+    return (receipt.get("scheduler") == "stockagent-shioaji-us-history.timer"
+            and receipt.get("state") == "deferred" and receipt.get("reason") == "production_route_not_authorized"
+            and receipt.get("next_eligible_timer_at_utc", False) is None
+            and type(receipt.get("provider_calls")) is int and receipt["provider_calls"] == 0
+            and receipt.get("market_data_response_verified") is False and isinstance(proof, dict)
+            and proof.get("stage") == "route_admission" and proof.get("environment", False) is None
+            and proof.get("simulation", False) is None and proof.get("login_attempted") is False
+            and proof.get("query_attempted") is False)
+
+
+def _evidence_schedule(now, *, index=_EVIDENCE_INDEX, hourly=_EVIDENCE_HOURLY, us=_EVIDENCE_US,
+                       archive=_EVIDENCE_ARCHIVE_DIR / "retired-reference-evidence.json",
+                       ledger=_EVIDENCE_ARCHIVE_DIR / "current.json"):
+    result = {"rows": {key: "unknown" for key, _ in _EVIDENCE_MANIFESTS}
+                      | {"us_committed": "unknown", "us_current": "unknown"}}
+    errors = (OSError, ValueError, TypeError, KeyError, ArithmeticError, RecursionError, AttributeError)
+    try:
+        commits = {}
+        result["rows"], result["index_observed"] = _evidence_index(index, now, commits=commits)
+    except errors + (sqlite3.Error,):
+        pass
+    try:
+        status = _automation_read(hourly, 4096)
+        if (status.keys() <= {"version", "observed", "enabled", "last_check", "next_check"}
+                and type(status["version"]) is int and status["version"] == 1 and type(status["enabled"]) is bool):
+            stamp = _automation_time(status["observed"], now)
+            if (now - stamp).total_seconds() <= 10800:
+                job = {"observed": stamp.isoformat(), "enabled": status["enabled"]}
+                if status.get("last_check"):
+                    last = _automation_time(status["last_check"], now)
+                    if last <= stamp:
+                        job["last_check"] = last.isoformat()
+                next_check = _evidence_next(status.get("next_check"), now)
+                if job["enabled"] and next_check:
+                    job["next"] = next_check
+                result["hourly"] = job
+    except errors:
+        pass
+    try:
+        receipt = _automation_read(us, 16384)
+        if (receipt.get("source") == "shioaji_us_equity_all_sessions_v1"
+                and receipt.get("scheduler") in (None, "stockagent-shioaji-us-history.timer")):
+            stamp = _automation_time(receipt["observed_at_utc"], now)
+            if (now - stamp).total_seconds() <= 7200:
+                job = {"observed": stamp.isoformat()}
+                from stockagent.data_sync.storage_progress import classify_us_quote_validation
+                validation = classify_us_quote_validation(receipt, now.timestamp())
+                if validation == "production_route_not_authorized":
+                    if _observed_policy_only(receipt):
+                        job.update(validation=validation, policy_only=True)
+                elif validation:
+                    job["validation"] = validation
+                result["us_receipt"] = job
+    except errors:
+        pass
+    try:
+        if commits:
+            result["archive_rows"] = _archive_evidence(now, archive, ledger, commits=commits)
+    except errors + (RuntimeError, ImportError):
+        pass
+    return result
+
+
+def _continuous_acquisition(root: Path, now: datetime) -> dict:
+    """Observe the live receipt boundary. No provider calls or directory walks."""
+    task = root / "artifacts/operations/architecture-migration-20261212/one-cut/single-ops-1951"
+    try:
+        plan = _activity_proof("fm-order.json", "cb3177369c6cf6339dc2f7db331efb26db7b0c08d5b5549ff0331702d5efa29f", task)
+        base = (root / "data_finmind/complement").resolve(strict=True)
+        current = _automation_read(base / "worker_status.json", 16384)
+        at = _automation_time(plan["at"], now)
+        status = "review" if now.timestamp() >= plan["deadline"] else "draining"
+        if (task / "fm-complement-deferred.json").exists():
+            status = "review"
+        if (task / "fm-complement-ready.json").exists():
+            ready = _automation_read(task / "fm-complement-ready.json", 16384)
+            if (ready["child"] != current["owner_pid"] or current["phase"] not in {"running","waiting"}
+                    or ready["child"] == plan["owners"]["complement"]["child"]):
+                status = "review"
+            else:
+                at = _automation_time(ready["observed"], now)
+                sample = _automation_read(base / "json_pipeline_last.json", 65536)
+                if (_automation_time(sample["observed_at_utc"], now) >= at and sample["contract_version"] == 36
+                        and sample["configuration_sha256"] == "f0bbf0b663ee0e0ae4a0cad0cd3259537e8fdeb11ef8e0f9741c8253b9d13bef"
+                        and _automation_count(sample["accepted_tasks"]) > 0 and sample["failed_tasks"] == 0
+                        and sample["retained_receipt_windows"]["failed"] == 0):
+                    return {}
+                status = "observing"
+        return dict(state=status, observed=at.isoformat())
+    except _ACTIVITY_ERRORS:
+        return dict(state="review")
+
+
+def _paper_replay_summary(root: Path, now: datetime, *, cgroups=Path("/sys/fs/cgroup/system.slice")) -> dict:
+    """Only a sealed trading day and independently checked totals are eligible."""
+    lab = root / "artifacts/operations/architecture-migration-20261212/one-cut"
+    task = lab / "single-ops-1951/revision"
+    audit = task / "audit"
+    try:
+        began = _activity_proof("revision-order.json", "2e994179393eca199961932b414a236f5d7853d9e4e8a3be353c5fe88fcb1ee0", task.parent)
+        v = _automation_read(task / "ledger/prefix.json", 4096)
+        n = _automation_count(v["days"])
+        stamp = _automation_time(v["at"], now)
+        session = datetime.strptime(v["asof"], "%Y-%m-%d")
+        if (not 1 <= n <= 190 or not "2026-01-02" <= v["asof"] <= "2026-10-16"
+                or (n == 190) != (v["asof"] == "2026-10-16")
+                or v["calendar"] != 234 or v["markets"] != 8 or v["may_promote"] is not False
+                or v["assumption"] != "2026_paper_only_one_tick_touch_capacity_strict_cross_full_no_reentry_v1"
+                or v["status"] != "settled_official_close"):
+            raise ValueError("unexpected paper scope")
+        result = dict(days=n, total=234, batch=190, asof=session.date().isoformat(), observed=stamp.isoformat())
+        progress = _automation_read(audit / "progress.json", 65536)
+        checked = _automation_count(progress["days"])
+        if (0 < checked <= n and progress["script"] == "44bd573fe3ffed69eb837f4cfa91cd010b5b559733f1788bbc66f40d379ef2a7"
+                and not progress["issues"] and progress["totals"]["strategy_days"] == checked * 8
+                and progress["asof"] <= v["asof"] and (checked != n or progress["asof"] == v["asof"])):
+            result.update(audited=checked, fills=_automation_count(progress["totals"]["fills"]))
+        if (task / "blocked.json").exists() or (audit / "blocked.json").exists() or (task / "ledger/unresolved.json").exists():
+            return dict(result, state="review")
+        def alive():
+            try:
+                with (cgroups / "stockagent-revision-1951.service/cgroup.events").open("rb") as stream:
+                    flags = stream.read(256).splitlines()
+                return b"populated 1" in flags and b"frozen 1" not in flags
+            except OSError:
+                return False
+        if n == 190:
+            if not (audit / "verified.json").exists():
+                return dict(result, state="review")
+            progress_path = lab / "single-tail-1951/work/progress.json"
+            if progress_path.exists():
+                tail = _automation_read(progress_path, 8192)
+                done = _automation_count(tail["days"])
+                timestamp = _automation_time(tail["at"], now)
+                day = datetime.strptime(tail["asof"], "%Y-%m-%d").date().isoformat()
+                if (not 0 < done <= 44 or not "2026-10-19" <= day <= "2026-12-21"
+                        or tail["status"] != "verified_private_close" or tail["may_promote"] is not False
+                        or timestamp < stamp):
+                    raise ValueError("unexpected late session receipt")
+                result.update(days=190+done, batch=234, asof=day, observed=timestamp.isoformat())
+                if done == 44:
+                    return dict(result, state="final")
+                if alive() and (now-timestamp).total_seconds() <= 1800:
+                    rate = tail["elapsed_seconds"]/done
+                    if 0 < rate < 1800:
+                        result["eta_minutes"] = max(1, round(rate * (44-done)/60))
+            return dict(result, state="running" if alive() else "next")
+        if not alive():
+            return dict(result, state="inactive")
+        if n - result.get("audited", 0) > 1:
+            return dict(result, state="audit")
+        if (now - stamp).total_seconds() > 300:
+            return dict(result, state="stale")
+        if n >= 6:
+            started = _automation_time(began["at"], now)
+            seconds = (stamp - started).total_seconds() / (n - 4)
+            # One-account corrections and the eight-account run are different populations.
+            if 0 < seconds <= 300:
+                if n < 17:
+                    result["segment_minutes"] = max(1, round(seconds * (17-n) / 60))
+                elif n >= 21:
+                    start_full = _automation_time((audit / "day-2026-01-26.json").stat().st_mtime, now)
+                    rate = (stamp-start_full).total_seconds() / (n-17)
+                    if 0 < rate < 300:
+                        result["eta_minutes"] = max(1, round(rate * (190-n) / 60))
+        return dict(result, state="running")
+    except _ACTIVITY_ERRORS:
+        return {"state": "unconfirmed"}
+
+
+def _paper_last_summary(root: Path, now: datetime, *, cgroups=Path("/sys/fs/cgroup/system.slice")) -> dict:
+    scope = root / "artifacts/operations/architecture-migration-20261212/one-cut"
+    issued = scope / "single-ops-1333/last-issued.json"
+    if not issued.exists():
+        return {}
+    state = "review"
+    try:
+        receipt = scope / "single-last-1333/verified.json"
+        if receipt.exists():
+            ack = _automation_read(receipt, 8192)
+            if (ack["day"] == "2026-12-21" and ack["market"] == "tw_day_trade_100m"
+                    and ack["ledger"] is False and ack["execution"] is False and ack["published"] is False
+                    and ack["opening_sha256"] == "e826765dc9f0ecd97382fe3e1810806b019a12eaf59651d35105d63d0424dbce"):
+                return {}
+        else:
+            with (cgroups / "stockagent-last-pin-1824.service/cgroup.events").open("rb") as f:
+                flags = f.read(256).splitlines()
+            if b"populated 1" in flags and b"frozen 1" not in flags:
+                state = "running"
+                log = scope / "single-ops-1824/pin-open.log"
+                if log.resolve(strict=True) != log:
+                    raise ValueError("redirected log")
+                with os.fdopen(os.open(log, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as f:
+                    st = os.fstat(f.fileno())
+                    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022:
+                        raise ValueError("unknown owner")
+                    first = f.read(512).splitlines()
+                    if b"waiting_on_existing_operator" in first and b"received_operator" not in first:
+                        state = "queued"
+    except _ACTIVITY_ERRORS:
+        state = "review"
+    return {"state": state, "observed": now.isoformat()}
+
+
+def _paper_missing_summary(root: Path, now: datetime, *, cgroups=Path("/sys/fs/cgroup/system.slice")) -> dict:
+    """Read the 13 bounded completion receipts, never per-stock data or account balances."""
+    jobs = [["100m-20261130",15],["factorized_scale_separated_cash-20261201",1],["factorized_scale_separated_cash-20261209",3],["multi_basis-20261130",15],["multi_basis_22-20261130",15],["unit_mgda-20261201",1],["unit_mgda-20261209",3],["unit_mgda_2m_20261103-20261110",1],["unit_mgda_2m_20261103-20261125",1],["unit_mgda_2m_20261103-20261201",14],["unit_mgda_projection_l1-20261125",1],["unit_mgda_projection_l1-20261201",14],["v8_annual_log_cash-20261130",15]]
+    scope = root / "artifacts/operations/architecture-migration-20261212/one-cut"
+    completed = 0
+    try:
+        for job, count in jobs:
+            f = scope / "single-ledger-1333/batch-output" / job / "verified.json"
+            if not f.exists():
+                continue
+            row = _automation_read(f, 65536)
+            pins = row["pins"]
+            market = "tw_day_trade_" + job.rsplit("-", 1)[0]
+            if (row["batch_sha256"] != "04a13537a18d12fc3fdd07285098920933b598d8c46f9df736f0a11b08066079"
+                    or row["ledger_written"] is not False or row["published"] is not False
+                    or row["market"] != market or not isinstance(pins, list) or len(pins) != count
+                    or len({i["day"] for i in pins if i["market"] == market}) != count):
+                raise ValueError("unknown backfill receipt")
+            completed += count
+        if completed == 99:
+            return {}
+        try:
+            with (cgroups / "stockagent-feature-paper-1333.service/cgroup.events").open("rb") as stream:
+                active = b"populated 1" in stream.read(256).splitlines()
+        except OSError:
+            active = False
+        state = "review"
+        if active:
+            state = "running"
+            # The offline owner writes fixed event labels to a private local log.
+            # Only report a wait with an unmatched queue event. Never publish log contents.
+            path = scope / "single-ops-1333/feature.log"
+            if path.resolve(strict=True) != path:
+                raise ValueError("redirected queue log")
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as f:
+                st = os.fstat(f.fileno())
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022:
+                    raise ValueError("invalid owner")
+                f.seek(max(0, st.st_size - 4096))
+                events = f.read(4096).splitlines()
+            if events and events[-1] == b"queued_for_source":
+                state = "source"
+        return {"state": state, "done": completed, "observed": now.isoformat()}
+    except _ACTIVITY_ERRORS:
+        return {"state": "unconfirmed"}
+
+
+def _inference_summary(root: Path, now: datetime) -> dict:
+    """One bounded local heartbeat. Do not read a model, financial ledger or trace."""
+    try:
+        # The artifacts entry is a legacy symlink. Read the fixed native owner path.
+        v = _automation_read(root / "service_data/discord_bot/service_status.json", 512 * 1024)
+        stamp = _automation_time(v["updated_at"], now)
+        if (v["service"] != "stockagent-discord-bot" or v["simulation_only"] is not True
+                or v["production_order_possible"] is not False):
+            raise ValueError("unexpected owner")
+        warm = v["startup_inference_warmup"]
+        if (now - stamp).total_seconds() > 90:
+            return {"state": "stale", "observed": stamp.isoformat()}
+        if not v["run_id"] or warm["run_id"] != v["run_id"]:
+            raise ValueError("mixed run")
+        scheduled = v.get("scheduled_day_trade_markets")
+        if (warm.get("status") == "pending" and warm.get("reason") == "no_warmup_receipt_from_current_process"
+                and warm.get("model_cache_resident_ready") is False and warm.get("markets") == []
+                and isinstance(scheduled, list) and 0 < len(scheduled) <= 512
+                and isinstance(v.get("cuda_allocator"), dict) and v["cuda_allocator"].get("model_cache_entries") == 0):
+            return {"state": "idle", "observed": stamp.isoformat(), "total": len(scheduled), "warmed": 0,
+                    "prior": 0, "writer": 0}
+        count = _automation_count(warm["ready_count"])
+        total = _automation_count(warm["market_count"])
+        waits = v["opening_input_dispatch"]["revision_waits"]
+        if (not 0 <= count <= total or not total or not isinstance(waits, dict)
+                or len(waits) > total or any(w not in ("prior_execution_head", "source_writer")
+                                              for w in waits.values())):
+            raise ValueError("unexpected progress")
+        if warm["status"] == "ready" and count == total:
+            state = "ready"
+        elif warm["status"] in ("pending", "running", "warming") and not warm.get("error"):
+            state = "warming"
+        else:
+            state = "review"
+        result = {"state": state, "observed": stamp.isoformat(), "warmed": count, "total": total,
+                  "prior": sum(w == "prior_execution_head" for w in waits.values()),
+                  "writer": sum(w == "source_writer" for w in waits.values())}
+        # PyTorch is already sampled by the model owner. Never start CUDA to monitor it.
+        allocator = v.get("cuda_allocator")
+        if isinstance(allocator, dict) and allocator.get("status") == "available":
+            used = allocator.get("allocated_bytes")
+            reserved = allocator.get("reserved_bytes")
+            if type(used) is int and type(reserved) is int and 0 <= used <= reserved < 2**53:
+                result["gpu"] = {"allocated": used, "reserved": reserved}
+        return result
+    except _ACTIVITY_ERRORS:
+        return {"state": "unconfirmed"}
+
+
 def _automation_schedule(*, now, base=_AUTOMATION_ROOT, units=None, cold_path=None):
     """One batch on the existing refresh timer. Neither the HTTP server nor browser polls units."""
     from stockagent.live.data_monitor_dashboard import _systemd_property_sets, _systemd_time, _systemd_monotonic_time
 
     pairs = {"git": "stockagent-daily-git", "drive": "stockagent-drive-daily-index",
-             "observer": "stockagent-migration-progress"}
+             "observer": "stockagent-migration-progress",
+             "reference_index": "stockagent-reference-index-143",
+             "us_history": "stockagent-shioaji-us-history"}
     storage = "stockagent-storage-lifecycle.service"
     if units is None:
         names = [name + suffix for name in pairs.values() for suffix in (".service", ".timer")]
@@ -407,6 +1503,69 @@ def _automation_schedule(*, now, base=_AUTOMATION_ROOT, units=None, cold_path=No
             if future:
                 job["next"] = min(future).isoformat()
         result[key] = job
+    if base == _AUTOMATION_ROOT:
+        result["evidence_checks"] = _evidence_schedule(now)
+        result["activity"] = activity = {}
+        try:
+            route = _activity_route()
+            if route:
+                activity["forex"] = route
+        except _ACTIVITY_ERRORS:
+            activity["forex"] = "unconfirmed"
+        try:
+            route17, producer = _join_activity(now)
+        except _ACTIVITY_ERRORS:
+            route17 = producer = {"stage": "unconfirmed"}
+        if producer:
+            activity["finlab_source"] = producer
+        try:
+            delta = _pair_deltas(now)
+            if delta:
+                if delta["verified"] == 606:
+                    prior = _activity_proof("single-ops-1141/pair-backup.json", "56108aa4807cb52f79dc14280a92da82ef2d5a0c590cf0e3e9a77174937e1a67")
+                    items = prior["items"]
+                    if (prior["verified"] != 3 or prior["readback"] is not False
+                            or set(items) != {"744", "594", "control"} or not all(x["verified"] is True for x in items.values())
+                            or items["744"]["bytes"] + items["594"]["bytes"] != delta["stored"]):
+                        raise ValueError("changed provider receipts")
+                    delta["provider"] = 3
+                    reader = _activity_proof("single-cut-1320/live.json", "9c43b8c75bf3e8d8578cb218635ac034c5a4ae3f39073cd79ff8a27057f6cc9e")
+                    if (reader["installed"] is not True or reader["changed"] != 842 or reader["after"] != 39
+                            or reader["exact"] != 3 or reader["smoke"]["checked"] != 17 or reader["old_payloads"]):
+                        raise ValueError("mismatched generation")
+                    delta.update(bound=reader["changed"], retained=reader["after"],
+                                 observed=_automation_time(reader["at"], now).isoformat())
+                    if activity.get("forex") == "journal":
+                        delta["wait"] = "forex"
+                    delta["handover"] = route17
+                    try:
+                        stop = _automation_read(_ACTIVITY_ROUTE.with_name("route17-1320") / "closed.json", 8192)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        base17 = _ACTIVITY_ROUTE.with_name("route17-1320")
+                        index = _activity_proof("index.json", stop["index"], root=base17)
+                        offer = _activity_proof("offer.json", stop["ticket"], root=base17)
+                        if (stop["paired"] != 2 or stop["objects"] != 2 or stop["open_intents"]
+                                or stop["allocated"] != 7092801536 or stop["release"] is not True
+                                or stop["source_originals"] != 0 or stop["originals"] != 0
+                                or stop["reader"] != reader["reader"] or offer["reader"] != stop["reader"]
+                                or offer["expected"] != 2 or index["active"] is not True
+                                or index["retained"] != 39 or index["current_old_edges"]):
+                            raise ValueError("unexpected pair")
+                        for name in ("native", "000-intent"):
+                            rec = _activity_proof(name + ".json", stop["native" if name == "native" else "intent"],
+                                                  root=_ACTIVITY_ROUTE.with_name("route17-1320"))
+                            if rec["ticket"] != stop["ticket"]:
+                                raise ValueError("unlinked pair")
+                            if name == "native" and (rec["count"] != 2 or rec["release"] != stop["allocated"]
+                                                     or rec["batch"] != [stop["intent"]]):
+                                raise ValueError("unverified allocation")
+                        delta = None
+                if delta:
+                    activity["partial_archives"] = delta
+        except _ACTIVITY_ERRORS:
+            activity["partial_archives"] = {"unconfirmed": True}
     if cold_path is None and base == _AUTOMATION_ROOT:
         cold_path = _COLD_RECEIPT
     if cold_path is not None:
@@ -417,7 +1576,7 @@ def _automation_schedule(*, now, base=_AUTOMATION_ROOT, units=None, cold_path=No
         except (OSError, ValueError, TypeError, KeyError, ArithmeticError, RecursionError, AttributeError):
             result["cold_verify"] = {"unavailable": True}
     for key, read in (("git", _automation_git), ("drive", _automation_drive),
-                      ("taifex", lambda directory, stamp: _automation_ticks(directory, units.get(storage, {}), stamp))):
+                      ("taifex", lambda directory, stamp: _automation_ticks(directory, units.get(storage, {}), stamp, activity=result.get("activity")))):
         try:
             facts = read(base, now)
             if facts is not None:
@@ -544,6 +1703,12 @@ def _work_handoff(row, item, now):
                     row["backup_state"] = state if (now - stamp).total_seconds() <= backup_limit else "stale"
                 except (ValueError, TypeError, OverflowError, OSError):
                     row["backup_state"] = "stale"
+    if key in ("tw", "finmind"):
+        if (not row["stale"] and row["unit"] == "datasets" and row["state"] == "waiting"
+                and row.get("reason") == "schedule" and item.get("automation") == "armed"
+                and row.get("current") == 0 and row.get("total") == 1):
+            row["automation"] = "armed"
+        return
     if key not in _HANDOFF_UNITS:
         return
     review = key in _REVIEW_JOBS
@@ -1094,6 +2259,43 @@ def publish_feature_inventory_snapshot(
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+def _retained_complement_ack(ack, inventory):
+    """Coalesce only source journal GC. The current inventory is already durable.
+
+    Source ACKs commit on a different connection and invalidate the complement
+    owner's exact row-delta status even if no task changed. Drain on a quiet
+    snapshot or at one configured dispatch cycle of *unacknowledged* events.
+    A busy, failed or lost ACK never advances the source consumer watermark.
+    """
+    if ack['owner'] != 'complement':
+        return None
+    try:
+        events = inventory['collection']['finmind_events']['complement']
+        if events['state'] != 'incremental':
+            return None
+        pending = events['tasks']['ack_pending_events']
+        delta = events['tasks']['journal_rows']
+        cutoff = ack['source']['cutoff']
+        if (type(cutoff) is not int or type(pending) is not int or type(delta) is not int
+                or not 0 <= pending <= cutoff or not 0 <= delta <= cutoff):
+            return None
+        if pending == 0:
+            return {'state': 'acknowledged', 'cutoff': cutoff, 'pruned_events': 0,
+                    'request_skipped': True}
+        if not delta:
+            return None
+        config = json.loads((REPO_ROOT / 'configs/finmind_json_pipeline.json').read_bytes())
+        batch = config['max_requests_per_cycle']
+        if (config['schema_version'] != 1 or config['enabled'] is not True
+                or type(batch) is not int or pending >= batch):
+            return None
+        return {'state': 'retained', 'reason': 'complement_batch_until_quiet_or_cycle',
+                'pending_events': pending, 'flush_at_events': batch,
+                'acknowledged_cutoff': cutoff - pending, 'snapshot_cutoff': cutoff}
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+
+
 def _catalog_snapshot(public_status_output, *, name, builder, observed, audit_seconds, timing_sink=None, **kwargs):
     cache_path = public_status_output.with_name(name + "_inventory_cache.json")
     cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1127,6 +2329,10 @@ def _catalog_snapshot(public_status_output, *, name, builder, observed, audit_se
                     endpoint=os.environ.get('STOCKAGENT_MONITOR_SOURCE_EVENTS_SOCKET')
                     results={}
                     for ack in queue_acks:
+                        retained = _retained_complement_ack(ack, inventory)
+                        if retained is not None:
+                            results[ack['owner']] = retained
+                            continue
                         try:
                             results[ack['owner']]=SourceFrame.request(REPO_ROOT,endpoint,{'op':'finmind_ack',**ack})['ack']
                         except (OSError,ValueError,KeyError) as error:results[ack['owner']]={'state':'retained','reason':str(error)}
@@ -1456,6 +2662,12 @@ def main() -> int:
         public_status["summary"]["current_work"] = _current_work(REPO_ROOT, now=datetime.now(UTC))
         try:
             public_status["summary"]["automation_schedule"] = _automation_schedule(now=datetime.now(UTC))
+            public_status["summary"]["automation_schedule"]["continuous"] = _continuous_acquisition(REPO_ROOT, datetime.now(UTC))
+            public_status["summary"]["automation_schedule"]["paper_replay"] = _paper_replay_summary(REPO_ROOT, datetime.now(UTC))
+            public_status["summary"]["automation_schedule"]["paper_last"] = _paper_last_summary(REPO_ROOT, datetime.now(UTC))
+            public_status["summary"]["automation_schedule"]["paper_inputs"] = _paper_missing_summary(REPO_ROOT, datetime.now(UTC))
+            public_status["summary"]["automation_schedule"]["inference"] = _inference_summary(
+                REPO_ROOT, datetime.now(UTC))
         except Exception:
             # Public monitoring must keep the other independent observations usable.
             public_status["summary"]["automation_schedule"] = {"version": 1, "unavailable": True}

@@ -652,8 +652,8 @@ _EVENT_CATALOG_CONTRACT = b"verified-paper-event-session-spans-v1"
 _RAW_STATUS_CATALOG_CONTRACT = b"verified-paper-raw-status-session-spans-v1"
 _EVENT_CATALOG_LIMIT = 8 << 20
 _DURABLE_SESSION_POLICIES = {"orders.jsonl":False,"fills.jsonl":False,"marks.jsonl":True,
-                             "benchmark_marks.jsonl":True,"events.jsonl":True}
-_RAW_STATUS_JOURNALS = frozenset(("marks.jsonl", "benchmark_marks.jsonl", "events.jsonl"))
+                             "benchmark_marks.jsonl":True,"events.jsonl":True,"latency.jsonl":True}
+_RAW_STATUS_JOURNALS = frozenset(("marks.jsonl", "benchmark_marks.jsonl", "events.jsonl", "latency.jsonl"))
 
 
 def _event_catalog_path(source):
@@ -1001,6 +1001,9 @@ class _PositionHistoryIndex:
     sources: tuple[Path, ...]
     entries: tuple[_PositionHistoryEntry, ...]
     per_source_entries: tuple[tuple[_PositionHistoryEntry, ...], ...]
+    # Only newly decoded inputs. The count owner persists its own generation-
+    # bound cache. Locators deliberately omit some rows and deduplicate others.
+    raw_counts: tuple[tuple[tuple[str, int, int, int, int, int], int], ...] = ()
 
 
 _POSITION_HISTORY_INDEX_CACHE: dict[Path | tuple[Path, str], _PositionHistoryIndex] = {}
@@ -2385,11 +2388,17 @@ def _ledger_session_index(
             # already accepted by the persisted index. If the old head is not
             # an ancestor, fall back to the full reconstruction below.
             parent = cached if can_extend else None
-            with open_paper_journal_from_parent(
-                source, parent_head=parent.journal_head if parent else None,
-                parent_size=parent.observed_size if parent else 0,
-                minimum_offset=max(scanned_offset - 1, 0),
-            ) as handle:
+            # A raw index (including a remount) has no immutable parent.
+            # Open the full canonical stream from byte zero for its SHA proof.
+            if parent is not None and parent.journal_head is None:
+                reader = open_paper_journal(source, "rb")
+            else:
+                reader = open_paper_journal_from_parent(
+                    source, parent_head=parent.journal_head if parent else None,
+                    parent_size=parent.observed_size if parent else 0,
+                    minimum_offset=max(scanned_offset - 1, 0),
+                )
+            with reader as handle:
                 if metadata_signature(os.fstat(handle.fileno())) != metadata_signature(stat):
                     continue
                 snapshot = snapshot_of(handle)
@@ -4620,7 +4629,7 @@ def _line_count_source_identity(path: Path) -> tuple[tuple[int, ...], str | None
     return generation, head_for_source_generation(path, generation)
 
 
-def _line_count(path: Path) -> int:
+def _line_count(path: Path, *, exact_cache_only: bool = False) -> int | None:
     if not path.is_file():
         if _managed_journal(path):
             with open_paper_journal(path):
@@ -4686,6 +4695,10 @@ def _line_count(path: Path) -> int:
                 with _LINE_COUNT_LOCK:
                     _LINE_COUNT_CACHE[key] = cached
                 return cached.count
+        if exact_cache_only:
+            # The date index can cover every byte without recording a global
+            # LF count. An uncached count must not put a full scan on HTTP.
+            return None
         parent = cached if (cached is not None and cached.generation[:2] == generation[:2]
                             and cached.generation[2] <= generation[2]) else None
         parent_size = parent.generation[2] if parent else 0
@@ -4753,6 +4766,19 @@ def _line_count(path: Path) -> int:
                 except OSError:
                     pass
         return count
+
+
+def _summary_line_count(path: Path) -> int | None:
+    """Avoid waiting on another request's long scan or starting one for an optional total."""
+    if not path.is_file() or path.stat().st_size <= _SIGNAL_LINE_COUNT_SYNC_MAX_BYTES:
+        return _line_count(path)
+    lock = _shared_query_lock(("ledger_line_count", path.resolve()))
+    if not lock.acquire(blocking=False):
+        return None
+    try:
+        return _line_count(path, exact_cache_only=True)
+    finally:
+        lock.release()
 
 
 def _signal_page_record_count(path: Path) -> int | None:
@@ -9142,7 +9168,17 @@ def _safe_position(position: Mapping[str, Any]) -> dict[str, Any]:
     return row
 
 
-def _historical_positions(root: Path, session_date: str, *, markets: frozenset[str] | None = None) -> list[dict[str, Any]]:
+def _summary_position(position: Mapping[str, Any]) -> dict[str, Any]:
+    """Only fields used by snapshot counts, identity deduplication and settlement warnings."""
+    if "nontrade_settlement" in position or "broker_first_execution" in position:
+        return _safe_position(position)
+    return {key: position[key] for key in (
+        "position_id", "market", "session_date", "signed_shares", "requested_shares", "filled_shares",
+    ) if key in position}
+
+
+def _historical_positions(root: Path, session_date: str, *, markets: frozenset[str] | None = None,
+                          summary_only: bool = False) -> list[dict[str, Any]]:
     """Load deterministic per-mode position snapshots for one prior session."""
 
     rows: list[dict[str, Any]] = []
@@ -9165,6 +9201,9 @@ def _historical_positions(root: Path, session_date: str, *, markets: frozenset[s
                 continue
             for position in payload.get("positions") or ():
                 if isinstance(position, Mapping):
+                    if summary_only:
+                        rows.append(_summary_position(position))
+                        continue
                     rows.append(
                         _safe_position(
                             dict(position) | {"inventory_session_date": session_date}
@@ -9323,6 +9362,7 @@ def _position_history_index(root: Path, *, market: str = "", session_date: str =
         sources = tuple(item[0] for item in inventory)
         per_source_entries = []
         deduplicated: dict[str, _PositionHistoryEntry] = {}
+        raw_counts = []
         for source_index, path in enumerate(sources):
             old = reusable_by_path.get(signature[source_index][0])
             if old is not None and old[0] == signature[source_index]:
@@ -9346,6 +9386,9 @@ def _position_history_index(root: Path, *, market: str = "", session_date: str =
             else:
                 session_date = path.parent.name
                 payload = _object(path, use_cache=False)
+                if metadata_signature(path.stat()) != signature[source_index][1:]:
+                    raise DashboardSnapshotChanged("position archive changed during indexing")
+                raw_counts.append((signature[source_index], len(payload.get("positions") or ())))
                 group_rows: list[_PositionHistoryEntry] = []
                 if str(payload.get("session_date") or "") == session_date:
                     for row_index, position in enumerate(payload.get("positions") or ()):
@@ -9377,6 +9420,7 @@ def _position_history_index(root: Path, *, market: str = "", session_date: str =
             sources,
             tuple(deduplicated.values()),
             tuple(per_source_entries),
+            tuple(raw_counts),
         )
         _POSITION_HISTORY_INDEX_CACHE[cache_key] = result
 
@@ -9463,6 +9507,8 @@ def _historical_position_count(root: Path) -> int:
 
     history_root = Path(root) / "position_history"
     paths = sorted(history_root.glob("*/*.json"))
+    index = _POSITION_HISTORY_INDEX_CACHE.get(Path(root).resolve())
+    measured = dict(index.raw_counts) if index is not None else {}
     cache_root = str(os.environ.get(_LEDGER_SESSION_INDEX_CACHE_ENV) or "").strip()
     cache_path: Path | None = None
     retained: Mapping[str, Any] = {}
@@ -9497,14 +9543,19 @@ def _historical_position_count(root: Path) -> int:
                 and int(cached.get("size") or -1) == stat.st_size
                 and int(cached.get("modified_ns") or -1) == stat.st_mtime_ns
                 and int(cached.get("changed_ns") or -1) == stat.st_ctime_ns
-                and int(cached.get("count") or -1) >= 0
+                and type(cached.get("count")) is int and cached["count"] >= 0
             )
         except (TypeError, ValueError):
             cached_matches = False
         if cached_matches and isinstance(cached, Mapping):
             count = int(cached["count"])
         else:
-            count = len((_object(path).get("positions") or ()))
+            # Never count overnight archives or unique IDs in place of raw day rows.
+            source = (str(Path("position_history") / relative), *metadata_signature(stat))
+            if source in measured:
+                count = measured[source]
+            else:
+                count = len((_object(path).get("positions") or ()))
             changed = True
         entries[relative] = {
             "device": stat.st_dev,
@@ -9609,17 +9660,22 @@ def _opening_latency_diagnostics(root, day, markets, opening_rows):
     return summary
 
 
-def dashboard_opening_diagnostics(state_dir: Path, day: str, markets: list[str], *, publish_catalog=False):
+def dashboard_opening_diagnostics(state_dir: Path, day: str, markets: list[str], *,
+                                  publish_catalog=False, dated_slot=False, lookup_only=False):
     """Observe exact diagnostic sources independently of the financial commit.
 
-    Retain one bounded latest-session summary; the physical journal and its
-    complete 10,000/2,000-line admission rules remain the fallback authority.
+    The maintenance owner also covers dates of retained accounts. The source
+    generation, day and complete roster must match even on a dated cache hit.
     """
     root = Path(state_dir).resolve()
     files = (root / "opening_signal_latency.jsonl", root / "latency.jsonl")
     contract = "dashboard_opening_diagnostics_v1"
     slot = _opening_tail_projection_path(files[0], 10_000, contract=contract)
     owner_slot = _event_catalog_path(root / "orders.jsonl").with_name("opening-diagnostics.v1")
+    if dated_slot:
+        if datetime_date.fromisoformat(day).isoformat() != day:
+            raise ValueError("expected an ISO session date")
+        owner_slot = owner_slot.with_name(f"opening-diagnostics-{day}.v1")
     if owner_slot.parent.is_symlink():
         if publish_catalog:
             raise ValueError("invalid diagnostic catalog parent")
@@ -9653,6 +9709,8 @@ def dashboard_opening_diagnostics(state_dir: Path, day: str, markets: list[str],
                     return day, roster, summary
             except (OSError, KeyError, TypeError, ValueError, RecursionError):
                 pass
+        if lookup_only:
+            return None
         if publish_catalog:
             # The producer is certifying a single observed window, NOT claiming
             # append ancestry. Read its physical last 10,000 lines from source;
@@ -9682,6 +9740,67 @@ def dashboard_opening_diagnostics(state_dir: Path, day: str, markets: list[str],
                 if publish_catalog:
                     raise
         return day, roster, summary
+
+
+def dated_opening_diagnostics(root: Path, day: str, markets):
+    """Pre-commit lookup only. A miss keeps the normal physical window fallback."""
+    if not (isinstance(day, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", day)
+            and isinstance(markets, list) and markets and all(type(m) is str for m in markets)):
+        return None
+    for dated in (True, False):
+        value = dashboard_opening_diagnostics(root, day, markets, dated_slot=dated, lookup_only=True)
+        if value is not None:
+            return value
+    return None
+
+
+def _inventory_reconciliation(mark, ledger, *, session, signal, revision):
+    """Describe both clocks without substituting later state into the historical mark."""
+    if (not isinstance(mark, Mapping) or not isinstance(ledger, Mapping)
+            or not signal or ledger.get("signal_id") != signal
+            or mark.get("session_date") != session or ledger.get("session_date") != session
+            or type(revision) is not int or revision < 1):
+        return None
+    minute, observed = mark.get("minute"), ledger.get("last_mark_at")
+    recorded, opened = mark.get("open_position_count"), ledger.get("open_position_count")
+    if (not _is_taipei_session_date(minute, session) or recorded == opened
+            or any(type(n) is not int or n < 0 for n in (recorded, opened))):
+        return None
+    try:
+        cut, current = _timestamp(minute), _timestamp(observed)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    positions = ledger.get("positions")
+    if current < cut or not isinstance(positions, Mapping):
+        return None
+    held = same_time = 0
+    for position in positions.values():
+        if not isinstance(position, Mapping) or type(position.get("signed_shares")) is not int:
+            return None
+        if position["signed_shares"]:
+            held += 1
+            continue
+        receipt = position.get("terminal_close_receipt")
+        if (position.get("exit_reason") != "13_30_unlimited_close_paper_settlement"
+                or not isinstance(receipt, Mapping) or receipt.get("broker_fill") is not False
+                or position.get("exit_exchange_at") or position.get("exchange_match_at")
+                or position.get("broker_fill")):
+            continue
+        try:
+            if _timestamp(position.get("exit_at")) == cut:
+                same_time += 1
+        except (TypeError, ValueError, OverflowError):
+            continue
+    if held != opened:
+        return None
+    return {
+        "contract": "paper_mark_and_current_inventory_v1",
+        "session_date": session, "mark_at": cut.astimezone(TAIPEI).isoformat(),
+        "mark_count": recorded, "mark_stale": bool(mark.get("valuation_stale") or mark.get("stale_position_count")),
+        "ledger_mark_at": current.astimezone(TAIPEI).isoformat(), "ledger_count": held,
+        "ledger_revision": revision, "same_time_paper_exits": same_time,
+        "count_difference_matches": bool(same_time and recorded - held == same_time),
+    }
 
 
 def build_dashboard_snapshot(
@@ -9714,6 +9833,11 @@ def build_dashboard_snapshot(
     # financial state is being assembled. The tail's generation-verified
     # cache never treats inode/size growth alone as proof of append ancestry.
     opening_attempt_rows = _opening_attempt_rows
+    if session_date and _opening_diagnostics is None and opening_attempt_rows is None:
+        receipt = load_service_sync(root)
+        if receipt:
+            _opening_diagnostics = dated_opening_diagnostics(
+                root, session_date, receipt.get("enabled_markets"))
     if _opening_diagnostics is None and opening_attempt_rows is None:
         opening_attempt_rows = dashboard_opening_attempt_rows(root)
     # Interactive views must not stamp a committed revision onto a mixture of
@@ -9871,6 +9995,7 @@ def build_dashboard_snapshot(
     configured_markets = state.get("enabled_markets")
     has_enabled_market_contract = isinstance(configured_markets, list)
     enabled_markets = {str(market) for market in (configured_markets or ())}
+    project_position = _safe_position if include_position_rows else _summary_position
     for market, raw_mode in (state.get("modes") or {}).items():
         if has_enabled_market_contract and str(market) not in enabled_markets:
             continue
@@ -9879,7 +10004,7 @@ def build_dashboard_snapshot(
             mode.get("initial_capital_twd"), mode.get("total_equity_twd")
         )
         mode_positions = [
-            _safe_position(item)
+            project_position(item)
             for item in (mode.get("positions") or {}).values()
             if isinstance(item, Mapping)
         ]
@@ -10346,7 +10471,7 @@ def build_dashboard_snapshot(
             if market:
                 events_by_market.setdefault(market, []).append(event)
         selected_positions_by_market: dict[str, int] = {}
-        archived_positions = _historical_positions(root, selected_session_date)
+        archived_positions = _historical_positions(root, selected_session_date, summary_only=not include_position_rows)
         current_state_positions = [
             position
             for position in positions
@@ -10397,6 +10522,19 @@ def build_dashboard_snapshot(
             last_mark = latest_marks.get(market)
             mode["session_date"] = selected_session_date
             mode["signal_id"] = (signal_event or {}).get("signal_id")
+            # A stored mode can still describe an earlier manual close. Expose
+            # it only for its own date, preserving a source-bound mark receipt.
+            settlement = (last_mark or {}).get("manual_close_settlement") or mode.get("manual_close_settlement")
+            if (not isinstance(settlement, Mapping) or settlement.get("session_date") != selected_session_date
+                    or settlement.get("broker_fill") is not False):
+                settlement = None
+            mode["manual_close_settlement"] = settlement
+            if not current_view and commit_identity is not None:
+                reconciliation = _inventory_reconciliation(
+                    last_mark, state["modes"].get(market), session=selected_session_date,
+                    signal=mode["signal_id"], revision=state_revision)
+                if reconciliation is not None:
+                    mode["inventory_reconciliation"] = reconciliation
             mode["signal_at"] = (signal_event or {}).get("recorded_at")
             mode["source_signal_at"] = (signal_event or {}).get("source_signal_at")
             mode["entry_completed_at"] = (
@@ -10668,13 +10806,14 @@ def build_dashboard_snapshot(
     ]
     modes.sort(key=lambda row: str(row.get("market")))
     benchmarks.sort(key=lambda row: str(row.get("benchmark_id")))
-    positions.sort(
-        key=lambda row: (
-            str(row.get("market")),
-            0 if int(row.get("signed_shares") or 0) else 1,
-            str(row.get("symbol")),
+    if include_position_rows:
+        positions.sort(
+            key=lambda row: (
+                str(row.get("market")),
+                0 if int(row.get("signed_shares") or 0) else 1,
+                str(row.get("symbol")),
+            )
         )
-    )
     # The default dashboard is an operational view.  Before today's first
     # signal the latest ledger session is still yesterday, but today's preopen
     # receipts must remain visible.  Only an explicitly selected historical
@@ -10784,8 +10923,9 @@ def build_dashboard_snapshot(
         modes=modes,
         marks=marks,
     )
+    counter = _line_count if include_position_rows or include_order_fill_rows else _summary_line_count
     count_or_pending = (
-        (lambda filename: _line_count(root / filename))
+        (lambda filename: counter(root / filename))
         if include_ledger_session_dates
         else (lambda _filename: None)
     )
@@ -10869,7 +11009,7 @@ def build_dashboard_snapshot(
         "benchmark_marks": benchmark_marks,
         "events": events,
         "record_counts": record_counts,
-        "record_counts_ready": bool(include_ledger_session_dates),
+        "record_counts_ready": bool(include_ledger_session_dates and all(v is not None for v in record_counts.values())),
         "payload_window": {
             "positions": len(positions) if include_position_rows else 0,
             "signals": len(signals),

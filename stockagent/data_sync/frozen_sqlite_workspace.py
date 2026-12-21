@@ -411,13 +411,15 @@ def _recover_historical_database(stage, frozen, proof, *, guard, progress, unpub
 
 
 def retire_loose_cold_copy(stage, frozen, *, apply, restore_waiver=None, test_registry=None, progress=None,
-                           recover_missing=False, preserve_unpublished=False):
-    """Called only under the original preparation operation owner."""
+                           recover_missing=False, preserve_unpublished=False, commit_turn=None):
+    """Use the original EX owner or a scoped grant for a durable D child."""
     from concurrent.futures import ThreadPoolExecutor
     from stockagent.data_sync.immutable_cache_files import payload_info, stable_payload_hash
     from stockagent.data_sync.materialized_cache import process_references_many
 
     _registry(stage, test_registry)
+    if commit_turn is not None and (recover_missing or preserve_unpublished):
+        raise SnapshotError('uncommitted recovery requires the exclusive operation')
     if type(apply) is not bool:
         raise SnapshotError("frozen SQLite retirement requires an explicit apply mode")
     if restore_waiver is not None and not _SHA.fullmatch(restore_waiver):
@@ -526,29 +528,42 @@ def retire_loose_cold_copy(stage, frozen, *, apply, restore_waiver=None, test_re
     # A concurrent installer may take the short lock while the reads run.
     # Keep this verified batch and wait for its commit turn without initiating
     # another D read or holding the global lock during verification.
-    with packed._try_publication_lock(
-            D_HISTORY / ".local-state/locks/publish-retention-global.lock", shared=True, blocking=True):
-        pin = _cold_pin(fixed.manifest_sha256)
-        pin.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if pin.parent.resolve(strict=True) != pin.parent:
-            raise SnapshotError("frozen SQLite pin scope is redirected")
-        current = packed.resolve_packed_snapshot_id(D_HISTORY, dataset, snapshot_id)
-        if current.manifest_sha256 != fixed.manifest_sha256:
-            raise SnapshotError("frozen SQLite D identity changed during verification")
-        _require_cold_database(D_HISTORY, current, proof)
-        if not os.path.lexists(pin):
-            packed.write_packed_pin(pin, current, exclusive=True)
-        pinned = packed.resolve_packed_pin(D_HISTORY, pin, expected_dataset=dataset)
-        if pinned.manifest_sha256 != fixed.manifest_sha256:
-            raise SnapshotError("frozen SQLite D reader pin differs")
-        atomic_write_json(pointer_path, saved, durable=True)
-    # The D binding is durable and recoverable before the E name can vanish.
-    # The caller continues to hold the original operation owner.
-    source_guard()
-    if refs():
-        raise SnapshotError("frozen SQLite preparation gained a reader")
-    database.unlink()
-    _fsync_directory(stage)
+    with ExitStack() as cut:
+        with packed._try_publication_lock(
+                D_HISTORY / ".local-state/locks/publish-retention-global.lock", shared=True, blocking=True):
+            pin = _cold_pin(fixed.manifest_sha256)
+            current = packed.resolve_packed_snapshot_id(D_HISTORY, dataset, snapshot_id)
+            if current.manifest_sha256 != fixed.manifest_sha256:
+                raise SnapshotError("frozen SQLite D identity changed during verification")
+            _require_cold_database(D_HISTORY, current, proof)
+            # All blocking lock acquisitions and the hash precede the short
+            # operation cut. It spans both the pin and the final E unlink.
+            fence = None
+            if commit_turn is not None:
+                _, fence = cut.enter_context(commit_turn())
+                source_guard()
+                if os.path.lexists(pointer_path) and _read_control(pointer_path) != saved:
+                    raise SnapshotError('frozen SQLite reader changed during handoff')
+                fence()
+            pin.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if pin.parent.resolve(strict=True) != pin.parent:
+                raise SnapshotError("frozen SQLite pin scope is redirected")
+            if not os.path.lexists(pin):
+                packed.write_packed_pin(pin, current, exclusive=True)
+            pinned = packed.resolve_packed_pin(D_HISTORY, pin, expected_dataset=dataset)
+            if pinned.manifest_sha256 != fixed.manifest_sha256:
+                raise SnapshotError("frozen SQLite D reader pin differs")
+            if fence:
+                fence()
+            atomic_write_json(pointer_path, saved, durable=True)
+        # The D binding is durable and recoverable before the E name can vanish.
+        source_guard()
+        if refs():
+            raise SnapshotError("frozen SQLite preparation gained a reader")
+        if fence:
+            fence()
+        database.unlink()
+        _fsync_directory(stage)
     return {**result, "state": "retired", "D_readback": restore_waiver is None,
             **({'migration_restore_waiver': restore_waiver} if restore_waiver else {}),
             "reclaimed_allocated_bytes": before["allocated"]}

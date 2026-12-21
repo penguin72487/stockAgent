@@ -20,14 +20,7 @@ def test_dashboard_does_not_import_or_start_acquisition_workers(tmp_path, monkey
     assert result["production_control_possible"] is False
 
 
-@pytest.mark.parametrize("session,clock,expected", [
-    (True, "00:07:29", "00:07:29"), (True, "00:07:30", "01:10:00"),
-    (True, "01:09:59", "01:10:00"), (True, "01:10:00", "01:10:00"),
-    (False, "00:30:00", "00:30:00"),
-])
-def test_shared_opening_runway_preserves_original_boundaries(tmp_path, monkeypatch, session, clock, expected):
-    from scripts import check_outside_tw_opening_resource_window as opening
-    monkeypatch.setattr(opening, "evaluate", lambda *_args, **_kwargs: {"stock_session":session})
-    shift = opening_workload_policy(tmp_path)
+@pytest.mark.parametrize("clock", ["00:07:29","00:07:30","00:30:00","01:09:59","01:10:00"])
+def test_account_schedule_has_no_artificial_opening_delay(tmp_path, clock):
     instant = datetime.fromisoformat("2026-11-13T"+clock+"+00:00")
-    assert shift(instant) == datetime.fromisoformat("2026-11-13T"+expected+"+00:00")
+    assert opening_workload_policy(tmp_path)(instant) == instant

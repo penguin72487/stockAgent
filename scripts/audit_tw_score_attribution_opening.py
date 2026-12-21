@@ -34,7 +34,7 @@ BASE_AUDIT = NATIVE.parent / "opening_audits"
 CONTRACT = "tw_score_attribution_live_session_acceptance_v1"
 SUFFIX_LIMIT = 512 * 1024**2
 LINE_LIMIT = 64 * 1024**2
-PUBLIC = "https://penguin72487.dpdns.org"
+PUBLIC = "https://penguin72487.com"
 ID = re.compile(r"[a-zA-Z0-9_.:+-]{1,256}\Z")
 LEGACY_INITIAL_ID = re.compile(r"[a-zA-Z0-9_.-]+-\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}-\d{6}-[a-f0-9]{6}\Z")
 

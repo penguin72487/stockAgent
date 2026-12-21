@@ -233,9 +233,9 @@ def test_scheduled_late_start_persists_missed_evidence_without_launching_browser
     assert summary["status"] == "missed_opening_observation_window"
     from pathlib import Path
     sidecar = json.loads(Path(summary["launcher_receipt"]).read_bytes())
-    assert sidecar["url"] == "https://penguin72487.dpdns.org/tw-day-trade/"
+    assert sidecar["url"] == "https://penguin72487.com/tw-day-trade/"
     browser_source = Path("scripts/benchmark_dashboard_browser.mjs").read_text()
-    assert '|| "https://penguin72487.dpdns.org/tw-day-trade/"' in browser_source
+    assert '|| "https://penguin72487.com/tw-day-trade/"' in browser_source
     assert sidecar["status"] == "missed_opening_observation_window"
     assert sidecar["scheduled_observation"]["native_opening_success_claim"] is False
     assert sidecar["broker_orders"] is False and sidecar["ledger_writes"] is False

@@ -349,7 +349,10 @@ class NewsHTTP:
         self._check_robots_origin_cooldown(provider, url)
         self._check_pacing(provider, shared=shared_pacing)
 
-    def capacity_snapshot(self):
+    def heartbeat_capacity_snapshot(self):
+        return self.capacity_snapshot(pack_history=True)
+
+    def capacity_snapshot(self, *, pack_history=False):
         # Usual snapshots do no disk I/O. An overflow is reconciled only after
         # a real recovery, in one background reader without publisher calls.
         self._schedule_robots_recheck_refresh()
@@ -372,7 +375,8 @@ class NewsHTTP:
                     or provider in self.robots_recheck_unpersisted_overflow)
         return {"providers": controls, "request_pacing_wait_contract_version": 1,
                 "finite_robots_redirect_contract_version": 1,
-                "calibration": self.capacity_controller.snapshot(for_status=True) if self.capacity_controller else None}
+                "calibration": self.capacity_controller.snapshot(for_status=True, pack_history=pack_history)
+                               if self.capacity_controller else None}
 
     def _session(self):
         if not hasattr(self.local, "session"):

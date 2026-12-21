@@ -16,6 +16,36 @@ from stockagent.live import training_result_mirror
 STAMP = "2026-11-24T02:00:00+00:00"
 
 
+def test_composition_can_run_while_prior_queue_stays_held(tmp_path):
+    from pathlib import Path
+    priority = tmp_path / monitor.COMPOSE_PRIORITY
+    priority.parent.mkdir(parents=True)
+    priority.write_bytes((Path(__file__).parents[1]/"configs/research/tw_rsi_composition_20261221.json").read_bytes())
+    assert hashlib.sha256(priority.read_bytes()).hexdigest() == monitor.COMPOSE_DIGEST
+    target = tmp_path / monitor.COMPOSE_STUDY / "queue-progress.json"
+    target.parent.mkdir(parents=True)
+    order = [["earlier","unused"]]*200 + [[k,"state_control"] for k in monitor.CONTROL_ORDER] + [
+        [k,"prior_risk"] for k in monitor.RISK_ORDER]
+    old = {"state":"paused","jobs":{k:{"state":"complete"} for k in monitor.CONTROL_ORDER}}
+    old["jobs"].update({k:{"state":"queued"} for k in monitor.RISK_ORDER})
+    spec = json.loads(priority.read_bytes())
+    cases = spec["order"]
+    jobs = {k:dict(position=i, state="queued",fold=spec["fold"][k.split("/")[0]])
+            for k,i in zip(cases,spec["generations"],strict=True)}
+    jobs[cases[0]]["state"]="trainer_running"
+    q=dict(request_sha256=monitor.COMPOSE_DIGEST,case_order=cases,state="trainer_running",current=cases[0],jobs=jobs)
+    target.write_text(json.dumps(q))
+    new, index = monitor._decision_rate_queue(tmp_path,old,order,compose=True)
+    assert new["current"]==cases[0] and len(index)==212 and index[:209]==order
+    assert all(new["jobs"][k]["state"]=="queued" for k in monitor.RISK_ORDER)
+    for k in cases:
+        path=monitor.scheduled_artifact_root(k,"rsi_composition",new)
+        assert detail.experiment_folds(monitor.live_key_for_path(path.relative_to("artifacts")))==(jobs[k]["fold"],)
+    jobs[cases[2]]["state"]="complete"
+    target.write_text(json.dumps(q))
+    assert monitor._decision_rate_queue(tmp_path,old,order,compose=True)==(old,order)
+
+
 def test_decision_rate_is_after_adaptive_without_losing_previous_cash(tmp_path, monkeypatch):
     req = tmp_path / monitor.RATE_PRIORITY
     req.parent.mkdir(parents=True)

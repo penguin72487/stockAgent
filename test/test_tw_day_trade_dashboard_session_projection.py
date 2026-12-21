@@ -1184,6 +1184,47 @@ def test_historical_view_keeps_only_matching_committed_completion(
         assert mode["account_performance"]["capital_sizing_basis"] == "session_start_account_nav"
 
 
+def test_inventory_mismatch_explains_only_confirmed_paper_exits_at_exact_clock():
+    from copy import deepcopy
+    stamp=f"{DAY}T13:30:00+08:00"
+    mark={"session_date":DAY,"minute":stamp,"open_position_count":2,"valuation_stale":True}
+    ledger={"session_date":DAY,"signal_id":"a","open_position_count":1,
+            "last_mark_at":"2026-12-18T23:59:00+08:00",
+            "positions":{"1":{"signed_shares":1000},"2":{
+                "signed_shares":0,"exit_reason":"13_30_unlimited_close_paper_settlement",
+                "terminal_close_receipt":{"broker_fill":False},"exit_at":stamp}}}
+    old = deepcopy(ledger)
+    show=dashboard._inventory_reconciliation
+    params=dict(session=DAY,signal="a",revision=301)
+    item=show(mark, ledger, **params)
+    assert item["same_time_paper_exits"]==1 and item["count_difference_matches"] and item["mark_stale"]
+    assert item["ledger_count"]==1 and item["mark_count"]==2 and ledger==old
+    assert show(mark,dict(ledger,signal_id="b"),**params) is None
+    assert show(mark,dict(ledger,open_position_count=0),**params) is None
+    assert show(mark,dict(ledger,last_mark_at=DAY+"T12:00:00+08:00"),**params) is None
+    assert show(mark,dict(ledger,last_mark_at=DAY+"T13:30:00"),**params) is None
+    assert show(dict(mark,session_date="2026-12-18"),ledger,**params) is None
+    assert show(mark,dict(ledger,session_date="2026-12-18"),**params) is None
+    assert show(mark,ledger,**dict(params,revision=None)) is None
+    for changes in [{"exit_at":DAY+"T13:30:00.000001+08:00"},
+                    {"terminal_close_receipt":{"broker_fill":True}},{"exit_exchange_at":stamp},
+                    {"terminal_close_receipt":None},{"exit_reason":"not_explained"}]:
+        ledger=deepcopy(old)
+        ledger["positions"]["2"].update(changes)
+        note=show(mark,ledger,**params)
+        assert note["same_time_paper_exits"]==0 and not note["count_difference_matches"]
+
+
+def test_historical_session_cannot_borrow_manual_receipt_from_other_day(fragmented_accounts):
+    root,now,active=fragmented_accounts
+    state=json.loads((root/"state.json").read_bytes())
+    state["modes"][active[0]]["manual_close_settlement"]={"session_date":"2026-09-23","settled_count":2,"broker_fill":False}
+    (root/"state.json").write_text(json.dumps(state))
+    view=dashboard.build_dashboard_snapshot(state_dir=root,now=now,session_date=DAY)
+    mode=next(m for m in view["modes"] if m["market"]==active[0])
+    assert mode["manual_close_settlement"] is None
+
+
 def test_historical_costs_come_from_the_selected_mark(fragmented_accounts):
     root, now, active = fragmented_accounts
     path = root / "marks.jsonl"

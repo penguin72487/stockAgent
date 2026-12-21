@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 import polars as pl
 
 from downloader.artifact_io import atomic_write_json, atomic_write_parquet
+from stockagent.data.shioaji_capture_parts import CaptureDayIndex
 from stockagent.data.taifex_sessions import taifex_trading_date
 from stockagent.live.shioaji_traffic_ledger import StreamingLedgerRecorder
 
@@ -365,7 +366,11 @@ class PartWriter:
         capture_id: str | None = None,
         flush_rows: int,
         flush_seconds: float,
+        capture_batch=None,
+        capture_day_index: CaptureDayIndex | None = None,
     ) -> None:
+        self.capture_day_index = capture_day_index
+        self.capture_batch = capture_batch
         self.root = root
         self.kind = kind
         self.schema = schema
@@ -414,7 +419,8 @@ class PartWriter:
                 f"part={self.part_sequence:06d}-{stamp}.parquet"
             )
             path = partition / filename
-            atomic_write_parquet(
+            publish = self.capture_batch.write if self.capture_batch is not None else atomic_write_parquet
+            publish(
                 path,
                 pl.from_dicts(rows, schema=self.schema, strict=False),
                 compression="zstd",
@@ -424,6 +430,8 @@ class PartWriter:
             self.total_rows += len(rows)
             self.total_parts += 1
             self.total_bytes += int(path.stat().st_size)
+            if self.capture_day_index is not None:
+                self.capture_day_index.add(self.kind, trade_date, hour, filename)
         self.last_flush = time.monotonic()
 
 
@@ -465,7 +473,16 @@ class EventSink:
         self.live_books_path = (
             output_dir / "runtime" / f"worker_{worker_index:02d}.json"
         )
+        from stockagent.data_sync.source_seals import capture_batch
+        self._batch = capture_batch(output_dir, capture_id)
+        self.indexed_parts = 0
+        self.capture_day_index = (
+            CaptureDayIndex(accepted_trade_date.isoformat())
+            if self._batch is not None and accepted_trade_date is not None else None
+        )
         options = {
+            "capture_day_index": self.capture_day_index,
+            "capture_batch": self._batch,
             "worker_index": worker_index,
             "capture_id": capture_id,
             "flush_rows": flush_rows,
@@ -613,6 +630,10 @@ class EventSink:
         self.tick_writer.maybe_flush(force=True)
         self.book_writer.maybe_flush(force=True)
         self.snapshot_writer.maybe_flush(force=True)
+        if (self._batch is not None and not self.fatal_event.is_set()
+                and not self.stats.dropped_events and self._batch.commit()):
+            self.indexed_parts = sum(writer.total_parts for writer in (
+                self.tick_writer, self.book_writer, self.snapshot_writer))
 
 
 def _atomic_json(path: Path, payload: dict[str, Any]) -> None:

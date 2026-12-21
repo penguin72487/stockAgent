@@ -18,6 +18,7 @@ from stockagent.live.training_monitor import (
     RATE_STUDY, RATE_CASH, RATE_DIGEST, ENVELOPE_STUDY, ENVELOPE_DIGEST, ENVELOPE_ORDER,
     JEPA_STUDY, JEPA_DIGEST, JEPA_ORDER,
     CONTROL_STUDY, CONTROL_DIGEST, CONTROL_ORDER,
+    COMPOSE_STUDY, COMPOSE_DIGEST, COMPOSE_ORDER,
     SNAPSHOT_PATH, WALK_FORWARD_APPEND_FOLDS, WALK_FORWARD_APPEND_LABELS, _document, _file_token, _mapping,
     _number, _read_file, _read_json, _timestamp, _valid_fold_list,
     dataset_version, read_epoch_curve, scheduled_artifact_root, snapshot_freshness, training_experiment_key,
@@ -151,7 +152,8 @@ class ContinuousTxComparison:
     def compare(self, run_root, clock, marker, selected, *, include_days=False):
         read_return_rows, report, summarize, load_plan = self._reporting()
         if (run_root == self.repo / ADAPTIVE_STUDY / "cash0900/adaptive"
-                or any(run_root == self.repo / (CONTROL_STUDY if k in CONTROL_ORDER else
+                or any(run_root == self.repo / (COMPOSE_STUDY if k in COMPOSE_ORDER else
+                                                CONTROL_STUDY if k in CONTROL_ORDER else
                                                 JEPA_STUDY if k in JEPA_ORDER else
                                                 ENVELOPE_STUDY if k in ENVELOPE_ORDER else RATE_STUDY) / k
                        for k in RATE_CASH)):
@@ -203,7 +205,8 @@ class ContinuousTxComparison:
         raw = _read_file(root / "fold_10/test_backtest.npz", limit=32 * 1024**2)
         digest = ADAPTIVE_CASH_PACKET_SHA
         for folder, owner in ((RATE_STUDY,RATE_DIGEST),(ENVELOPE_STUDY,ENVELOPE_DIGEST),
-                              (JEPA_STUDY,JEPA_DIGEST),(CONTROL_STUDY,CONTROL_DIGEST)):
+                              (JEPA_STUDY,JEPA_DIGEST),(CONTROL_STUDY,CONTROL_DIGEST),
+                              (COMPOSE_STUDY,COMPOSE_DIGEST)):
             if not root.is_relative_to(self.repo / folder):
                 continue
             proof = _read_json(root / "rate-proof.json")

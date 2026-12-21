@@ -84,7 +84,7 @@ pin. The existing nightly acceptance also checks the public ref. A manual
 independent check is `run_fintech_python scripts/record_public_dashboard_version.py`;
 `--record` explicitly permits advancing the local verification history.
 
-On Penguin, `stockagent-daily-git.timer` runs at 23:30 Asia/Taipei. Its
+On Penguin, `stockagent-daily-git.timer` runs at 22:30 Asia/Taipei. Its
 `--organize --apply` command groups eligible unstaged edits and new sources by
 topic on `twRule`. It also adds literal root-relative ignore rules for identified
 local outputs and removes their Git tracking while preserving their local bytes.

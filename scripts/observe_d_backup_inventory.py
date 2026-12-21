@@ -12,6 +12,7 @@ import hashlib
 import re
 import sqlite3
 import sys
+import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -84,6 +85,88 @@ def attach_complete_budget(output, prior):
         write_private(output, prior)
 
 
+def _exclusive_publications():
+    """An active writer is only a reason to defer. No admission or release follows."""
+    owners = set()
+    with Path('/proc/locks').open() as locks:
+        for line in locks:
+            fields = line.split()
+            # DrvFS maps the publication owner's flock into a POSIX lock.
+            # Never count blocked waiters, shared readers, or partial ranges.
+            if (len(fields) != 8 or fields[1] not in ('FLOCK','POSIX')
+                    or fields[2:4] != ['ADVISORY','WRITE'] or fields[6:] != ['0','EOF']):
+                continue
+            major, minor, inode = fields[5].split(':')
+            owners.add((os.makedev(int(major, 16), int(minor, 16)), int(inode)))
+    return owners
+
+
+def _same_partial_wait(prior, cold, *, now, validator, publications, guard):
+    """Retry just the missing lock set before repeating a whole D census.
+
+    Missing, changing, malformed or partly unlocked rows always fall back to
+    normal collection. A wait neither renews the partial census nor advances
+    any presence or recovery proof. Keep the original full-census deadline.
+    """
+    from stockagent.data_sync import d_pack_layout_inventory as layout
+    from stockagent.data_sync.desync_snapshots import validate_slug
+    import stat
+    missing = prior.get('incomplete_datasets')
+    rows = prior.get('dataset_inventory')
+    count = prior.get('dataset_count')
+    # Empty namespaces count as admitted datasets without a manifest row.
+    if (type(missing) is not int or missing <= 0 or not isinstance(rows, list)
+            or type(count) is not int or not missing <= len(rows) <= count <= layout.MAX_DATASETS
+            or publications is None or prior.get('source_publication_identity') != publications
+            or prior.get('classifier_identity_sha256') != validator):
+        return False
+    clean = layout.public_status(prior, now=now)
+    if not clean or not 300 <= now - datetime.fromisoformat(clean['observed_at_utc']).timestamp() < 6*3600:
+        return False
+    targets = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            return False
+        if row.get('current_layout') != 'unobserved':
+            continue
+        name, authority = row.get('dataset'), row.get('authority')
+        if (row.get('remaining_reason') != 'observation_busy' or authority not in ('public','private')
+                or not isinstance(name, str) or not re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}', name)
+                or validate_slug(name, 'inventory dataset') != name):
+            return False
+        root = cold if authority == 'public' else cold/'.local-state/private-history'
+        targets.add(root/'.local-state/locks'/f'publish-{name}.lock')
+    if len(targets) != missing:
+        return False
+    def identity(path):
+        try:
+            value = path.lstat()
+            if not stat.S_ISREG(value.st_mode) or value.st_nlink != 1 or path.resolve(strict=True) != path:
+                return None
+            return value.st_dev, value.st_ino
+        except (OSError, ValueError, RuntimeError):
+            return None
+
+    before = {}
+    for index, path in enumerate(targets):
+        if index % 16 == 0:
+            guard()
+        before[path] = identity(path)
+    if None in before.values() or len(set(before.values())) != missing:
+        return False
+    try:
+        if not set(before.values()).issubset(_exclusive_publications()):
+            return False
+    except (OSError, ValueError, RuntimeError, OverflowError, IndexError):
+        return False
+    for index, (path, expected) in enumerate(before.items()):
+        if index % 16 == 0:
+            guard()
+        if identity(path) != expected:
+            return False
+    return True
+
+
 def observe_layout(output, *, cold=Path('/srv/stockagent-packed'),
                    workspace=Path('/srv/stockagent-workspace'), force=False,
                    now=None, guard=lambda:None, authority_wait_seconds=60):
@@ -126,27 +209,52 @@ def observe_layout(output, *, cold=Path('/srv/stockagent-packed'),
         phase='metadata'
         last_counts={}
         turn_root=workspace/'migration/source-local-exact-repack'
+        progress_lock = threading.Lock()
+        retirement_wait = threading.Lock()
+        retirement_deadline = None
         def admission_guard():
+            nonlocal retirement_deadline
             if turn_root.is_dir():
                 # Stop new dataset readers at the fair-turn boundary. An
                 # already-admitted finite read must release its owners before
                 # waiting; progress never throws away completed observations.
                 from stockagent.data_sync import retirement_turn
-                with retirement_turn.turn(turn_root,retirement=False):
-                    pass
+                try:
+                    with retirement_turn.turn(turn_root,retirement=False):
+                        return
+                except packed_snapshots.PackedPublicationBusy:
+                    if force or authority_wait_seconds != 60 or not last_counts.get('completed_items'):
+                        raise
+                # Already classified namespaces are expensive to start over.
+                # Share one bounded retirement wait across the observer, while
+                # holding neither the D global lock nor a dataset lock. Each
+                # reader must still obtain its own normal admission afterwards.
+                with retirement_wait:
+                    guard()
+                    if retirement_deadline is None:
+                        retirement_deadline = time.monotonic() + retirement_turn.WRITER_WAIT_SECONDS
+                    with retirement_turn.wait_for_writer(turn_root,
+                            waiting=lambda: progress({'waiting_owner': True, 'retirement': True}),
+                            timeout_seconds=max(0, retirement_deadline - time.monotonic())):
+                        pass
         def progress(row,*,force=False):
-            nonlocal last,last_counts
             if phase!='completed':
                 guard()
+            with progress_lock:
+                publish(row, force)
+        def publish(row, force):
+            nonlocal last,last_counts
+            if not row.get('retirement'):
+                last_counts={'completed_items':row.get('datasets_completed',row.get('objects_completed')),
+                    'total_items':row.get('datasets_total',row.get('objects_total')),
+                    'metadata_cache_hits':row.get('metadata_cache_hits',last_counts.get('metadata_cache_hits'))}
             current=time.monotonic()
             if not force and current-last<5:
                 return
             last=current
-            last_counts={'completed_items':row.get('datasets_completed',row.get('objects_completed')),
-                'total_items':row.get('datasets_total',row.get('objects_total')),
-                'metadata_cache_hits':row.get('metadata_cache_hits',last_counts.get('metadata_cache_hits'))}
             write_private(progress_path,{'contract':layout.CONTRACT+'.progress',
                 'state':'waiting_owner' if row.get('waiting_owner') else phase,
+                **({'waiting_on':'retirement_turn'} if row.get('retirement') else {}),
                 'phase':phase,'started_at_utc':started,'observed_at_utc':utc(),**last_counts})
         try:
             guard();workspace_volume.check()
@@ -158,6 +266,10 @@ def observe_layout(output, *, cold=Path('/srv/stockagent-packed'),
             except (OSError, ValueError):
                 prior = {}
             attach_complete_budget(output, prior)
+            if not force and _same_partial_wait(prior, cold, now=now, validator=classifier_identity,
+                                                publications=publications, guard=guard):
+                progress({'waiting_owner': True}, force=True)
+                return 'waiting_owner'
             projection_path = output.with_name('cached_archive_footprint.json')
             previous_model = layout.public_status(prior, now=now)
             needs_model = previous_model and (not previous_model['encoded_footprint'] or previous_model['stale'])

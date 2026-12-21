@@ -32,8 +32,15 @@ def test_a_scheduled_upstream_check_is_separate_from_a_migration_finish_estimate
     assert overdue['state']=='stale' and overdue['completion_at_utc'] is None
 
 
-@pytest.mark.parametrize('scheduler', [None, 'stockagent-shioaji-us-history.timer'])
-def test_missing_us_source_shows_the_broker_error_and_native_retry_time(tmp_path, scheduler):
+@pytest.mark.parametrize(('scheduler','validation','expected_reason'), [
+    (None, 'production_marketdata_login_BadRequestError', 'source_legacy_validation_unconfirmed'),
+    ('stockagent-shioaji-us-history.timer', 'production_marketdata_login_BadRequestError',
+     'source_legacy_validation_unconfirmed'),
+    ('stockagent-shioaji-us-history.timer', 'production_route_not_authorized',
+     'source_production_route_not_authorized'),
+])
+def test_missing_us_source_shows_only_validated_reason_and_native_retry_time(
+        tmp_path, scheduler, validation, expected_reason):
     root = tmp_path / 'migration'
     operation = root / 'operations' / ('a' * 16)
     name = 'us-shioaji-history'
@@ -44,10 +51,14 @@ def test_missing_us_source_shows_the_broker_error_and_native_retry_time(tmp_path
     next_retry = ops.iso(NOW + 3600)
     save(tmp_path / 'artifacts/data_repair/shioaji_us_history/scheduler.json', {
         'source': 'shioaji_us_equity_all_sessions_v1', 'scheduler': scheduler, 'state': 'deferred',
-        'reason': 'production_marketdata_login_BadRequestError', 'observed_at_utc': ops.iso(NOW - 10),
+        'reason': validation, 'observed_at_utc': ops.iso(NOW - 10),
+        'provenance': {'stage':'route_admission','environment':None,'simulation':None,
+                       'login_attempted':False,'query_attempted':False},
+        'provider_calls': 0, 'market_data_response_verified': False,
         'next_check_at_utc': next_retry})
     row, = [row for row in ops.migration_tasks(root, repo=tmp_path, now=NOW) if row.get('subject') == name]
-    assert row['reason'] == 'source_broker_login_deferred' and row['next_attempt_at_utc'] == next_retry
+    assert row['reason'] == expected_reason and row['next_attempt_at_utc'] == next_retry
+    assert ops.estimate(row, {}, now=NOW)[0]['completion_at_utc'] is None
 
 
 def test_busy_us_history_slot_shows_proven_owner_check_and_never_predicts_completion(tmp_path):

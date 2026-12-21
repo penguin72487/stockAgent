@@ -4,17 +4,149 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, time, timedelta
 import fcntl
 import json
 import os
 from pathlib import Path
+import resource
+import stat
 import subprocess
 import sys
+from threading import Lock
 from time import perf_counter
 from zoneinfo import ZoneInfo
 
 from stockagent.live.score_attribution_store import attribution_root, captured_revisions, read_object, write_private_json
+
+
+_INPUT_SLOT = Lock()
+
+
+def _host_room(proc=Path("/proc"), cgroups=Path("/sys/fs/cgroup")):
+    """Minimum visible host, cgroup-v2 and process headroom. No swap credit."""
+    def number(number):
+        if not number.isascii() or not number.isdecimal():
+            raise ValueError("malformed memory counter")
+        return int(number)
+    def counters(path):
+        return {row[0][:-1]: number(row[1]) * 1024 for line in path.read_text().splitlines()
+                if len(row := line.split()) == 3 and row[-1] == "kB" and row[0].endswith(":")}
+    memory = counters(proc / "meminfo")
+    room = memory["MemAvailable"]
+    overcommit = (proc / "sys/vm/overcommit_memory").read_text().strip()
+    if overcommit not in ("0", "1", "2"):
+        raise ValueError("unknown commit policy")
+    if overcommit == "2":
+        room = min(room, memory["CommitLimit"] - memory["Committed_AS"])
+    member, = (line[3:] for line in (proc/"self/cgroup").read_text().splitlines() if line.startswith("0::"))
+    if not member.startswith("/") or ".." in Path(member).parts:
+        raise ValueError("invalid cgroup")
+    group = cgroups / member.lstrip("/")
+    while group != cgroups:
+        ceilings = [(group/k).read_text().strip() for k in ("memory.high","memory.max")]
+        finite = [number(v) for v in ceilings if v != "max"]
+        if finite:
+            room = min(room, min(finite) - number((group/"memory.current").read_text().strip()))
+        group = group.parent
+    for which, field in ((resource.RLIMIT_AS,"VmSize"),(resource.RLIMIT_DATA,"VmData")):
+        soft, _ = resource.getrlimit(which)
+        if soft != resource.RLIM_INFINITY:
+            room = min(room, soft - counters(proc/"self/status")[field])
+    return max(0,room)
+
+
+class _InputReservations:
+    """Exclusive per-packet accounting under the service's existing flock.
+
+    No second scheduler, durable allocation file, swap allowance or synthetic
+    success. The grant is local to this role. Unrelated processes can consume
+    memory concurrently, so shrink it again after the model is resident.
+    """
+    def __init__(self, root, lease):
+        self.root, self.lease, self.pid = root, lease, os.getpid()
+        self.ceiling = 0
+        self.grants = self.releases = 0
+        self.denials = {}
+        self.last_bytes = 0
+
+    def _owns_worker(self):
+        if self.pid != os.getpid() or self.lease.closed:
+            return False
+        fd = self.lease.fileno()
+        held = os.fstat(fd)
+        name = (self.root / ".worker.lock").lstat()
+        if not (stat.S_ISREG(name.st_mode) and held.st_nlink == 1 and os.path.samestat(held,name)):
+            return False
+        # Reading fdinfo does not acquire, replace or upgrade a lease.
+        for row in Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines():
+            fields = row.split()
+            if (fields[:1] == ["lock:"] and fields[2:6] == ["FLOCK","ADVISORY","WRITE",str(self.pid)]
+                    and fields[-2:] == ["0","EOF"]):
+                return True
+        return False
+
+    def _refuse(self, reason):
+        self.denials[reason] = self.denials.get(reason,0)+1
+        return None
+
+    def _available(self):
+        try:
+            if not self._owns_worker():
+                return self._refuse("worker_lease")
+            room = _host_room()
+        except (OSError, ValueError, KeyError):
+            return self._refuse("measurement")
+        # Retain the source cache policy's proportional share for model,
+        # adjoints, native allocators and other work, with no fixed GiB cap.
+        return room - (room+3)//4 or self._refuse("memory")
+
+    def remaining(self):
+        from stockagent.live.score_attribution_worker import StudyDeferred
+        room = self._available()
+        if not self.ceiling or not room:
+            raise StudyDeferred("pending", component="prepared_memory")
+        self.ceiling = self.last_bytes = min(self.ceiling, room)
+        return self.ceiling
+
+    @contextmanager
+    def __call__(self, directory, observed, reference):
+        from stockagent.live.score_delta_inputs import InputAllowanceExceeded
+        from stockagent.live.score_attribution_worker import StudyDeferred
+        if not _INPUT_SLOT.acquire(blocking=False):
+            yield self._refuse("busy")
+            return
+        try:
+            if (directory.resolve(strict=True) != directory or directory.parents[2] != self.root / "revisions"
+                    or read_object(directory/"capture.json",8192)["receipt_id"] != observed):
+                yield self._refuse("selection")
+                return
+            fixed = read_object(directory/"reference.json",8192)
+            if ((fixed["input_receipt"],fixed["receipt_id"]) != (observed,reference)
+                    or fixed.get("source_kind") is not None):
+                yield self._refuse("reference")
+                return
+            granted = self._available()
+            if granted is None:
+                yield None
+                return
+            self.grants += 1
+            self.ceiling = self.last_bytes = granted
+            try:
+                yield granted
+            except InputAllowanceExceeded as ex:
+                self._refuse("input_arrays")
+                raise StudyDeferred("pending",component="prepared_memory") from ex
+            finally:
+                self.ceiling = 0
+                self.releases += 1
+        finally:
+            _INPUT_SLOT.release()
+
+    def summary(self):
+        return dict(granted=self.grants, released=self.releases, active=bool(self.ceiling),
+                    denied=dict(self.denials), last_input_ceiling_bytes=self.last_bytes)
 
 
 def _scheduled_lane(now):
@@ -87,7 +219,8 @@ def main() -> int:
             and not next((root/"close_latest").glob("*.json"),None)):
         print('{"status":"no_captured_inputs"}', flush=True)
         return 0
-    if os.getenv("STOCKAGENT_SCORE_REQUIRE_FROZEN") == "1":
+    frozen = os.getenv("STOCKAGENT_SCORE_REQUIRE_FROZEN") == "1"
+    if frozen:
         receipt = os.getenv("STOCKAGENT_SERVICE_CODE_RELEASE")
         if not receipt:
             print('{"status":"missing_pinned_producer_release"}', flush=True)
@@ -131,7 +264,7 @@ def main() -> int:
             print(json.dumps({"status":"no_captured_inputs","retired_close_versions":retired,"compacted_versions":compacted,
                               "recovered_capture_headers":recovered_headers,"retirement_errors":retirement_errors}), flush=True)
             return int(bool(retirement_errors))
-        if os.getenv("STOCKAGENT_SCORE_REQUIRE_FROZEN") == "1" and not _cuda_preflight(
+        if frozen and not _cuda_preflight(
                 repo,root,now=datetime.now(ZoneInfo("Asia/Taipei")),receipt=receipt):
             print('{"status":"cuda_preflight_not_admitted"}', flush=True)
             return 1
@@ -139,6 +272,7 @@ def main() -> int:
             verify_close_head_scores, verify_recent_opening_scores, verify_reference_scores)
         from stockagent.live.score_input_backfill import verify_reconstructions
 
+        reserve_inputs = _InputReservations(root, lease) if frozen else None
         deadline = started + args.work_seconds
         now_taipei = lambda: datetime.now(ZoneInfo("Asia/Taipei"))
         result = {"status": "time_budget", "errors": 0}
@@ -170,7 +304,7 @@ def main() -> int:
                 if perf_counter() < deadline:
                     result = run_available_packets(root, batch=args.packet_size, headers=headers,
                         seconds=max(0., deadline - perf_counter()), prefer_close=lane in {"rank_close", "close_exact"},
-                        prefer_opening=lane == "rank_retained")
+                        prefer_opening=lane == "rank_retained", reserve_inputs=reserve_inputs)
         # Source verification always goes first. When it ended in seconds with
         # no remaining work, don't waste another cold GPU window or deduct time
         # from the separately guaranteed general-rank rotation. Do not start a
@@ -181,9 +315,11 @@ def main() -> int:
                 and deadline - perf_counter() >= 90 and outside_priority_window(now_taipei())
                 and interrupted_current_opening_rank(root, headers)):
             spare = run_available_packets(root, batch=args.packet_size, headers=headers, seconds=max(0., deadline - perf_counter()),
-                                          prefer_opening=True, spare_current=True)
+                                          prefer_opening=True, spare_current=True, reserve_inputs=reserve_inputs)
             result["spare_current_rank"] = spare
             result["errors"] += spare["errors"]
+        if reserve_inputs is not None:
+            result["prepared_input_memory"] = reserve_inputs.summary()
         result.update(retired_close_versions=retired, compacted_versions=compacted,
                       recovered_capture_headers=recovered_headers, retirement_errors=retirement_errors,
                       opening_score_proofs=open_proofs,close_score_proofs=close_proofs,

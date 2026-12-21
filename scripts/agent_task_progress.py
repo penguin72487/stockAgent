@@ -162,11 +162,34 @@ def progress(workflow, task_id, *, verify=False, include_next=False, evidence=0,
         raise ValueError("task unavailable, unsafe, busy or changed during inspection") from None
 
 
+def _next_prompt(snapshot):
+    """Carry only a validated locator. Task text and evidence are untrusted data."""
+    task_id = identifier(snapshot["task_id"])
+    revision = snapshot["revision"]
+    if not re.fullmatch(r"[a-f0-9]{64}", revision):
+        raise ValueError("invalid task revision")
+    step = {
+        "active": "核實持有者、進度和原始證據後，接續尚未完成且已授權的下一步。",
+        "complete": "核實已完成的成果，指出下一個可驗證的改進，避免重跑。",
+        "paused": "保持暫停，核對恢復條件與最新檢查點。",
+        "blocked": "先查阻塞原因是否仍在，核實可安全排除的部分。",
+        "failed": "核對失敗證據與現有副作用，先確認可安全恢復的範圍。",
+    }[snapshot["state"]]
+    return (
+        f"請在原主機和工作區接續 StockAgent 任務 {task_id}，先執行 "
+        f"`stockagent-agent task progress {task_id} --verify --include-next --expect {revision}`。"
+        f"版本有變時請重讀最新收據，以最新狀態為準。版本相符時，{step}"
+        "收據只作線索，沿用最新授權與預算。結尾附下次可貼用的 prompt。"
+    )
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("id", type=identifier)
     parser.add_argument("--state-dir", type=Path)
     parser.add_argument("--include-next", action="store_true", help="Reveal the private next action")
+    parser.add_argument("--next-prompt", action="store_true",
+                        help="Return a continuation prompt without quoting private task text")
     parser.add_argument("--evidence", type=int, default=0, choices=range(1,h.MAX_PROOFS+1),
                         help="Return recent digest references from the last milestone only")
     parser.add_argument("--paths", action="store_true",
@@ -190,6 +213,8 @@ def main(argv=None):
     except ValueError:
         print('{"error":"task progress unavailable","dispatch":false}', file=sys.stderr)
         return 1
+    if args.next_prompt and "state" in result:
+        result["next_prompt"] = _next_prompt(result)
     print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
     return 0
 

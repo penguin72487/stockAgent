@@ -52,6 +52,8 @@ body{font-variant-numeric:tabular-nums}.public-nav,.jump-nav,main{width:min(1220
 .controls input[type="date"]{color-scheme:dark}
 .metric-context{display:block;margin:0 0 4px;color:var(--muted);font-size:10px}
 .mode-replay-warning{margin:6px 0;color:var(--amber);font-size:12px;line-height:1.4;overflow-wrap:anywhere}
+.mode-glance [data-inventory-reconciliation]{grid-column:1/-1;margin:0;line-height:1.6;border-left:3px solid var(--amber)}
+.mode-glance [data-inventory-reconciliation] strong{font-weight:500}
 .operation-body>div{min-width:0}.progress-row,.progress-title,progress.progress-track{max-width:100%;min-width:0}td small{font-size:10px}
 
 .signal-row{cursor:pointer}

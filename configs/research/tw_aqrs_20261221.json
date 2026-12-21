@@ -1,0 +1,58 @@
+{
+  "version": "tw_aqrs_20261221_v1",
+  "authority": "bounded retrospective research only",
+  "source": "data_tw_adaptive_market_structure_20261214_v1",
+  "manifest": "b04f095c7a181653b4e5bf5005fc37083a660b3bcf7bcce3ab91edd19c913162",
+  "slices": {
+    "0845": "2e75fa8a45345c4c6e6d2d194018c5337bf94899feb0b2532c36edcd638f856a",
+    "0900": "5efd31f6dba5f33181f8b144c456cd1e6b4d711f08cae5dc62f1a68bca84d5c3"
+  },
+  "capital_twd": 10000000,
+  "margin_l1": 0.2,
+  "actors": [
+    "fixed",
+    "random",
+    "adaptive"
+  ],
+  "pilot": 8,
+  "promote_families": 2,
+  "review_families": 1,
+  "seed": 620121,
+  "periods": {
+    "pilot": [
+      "2024-01-02",
+      "2024-03-29",
+      56
+    ],
+    "development": [
+      "2024-01-02",
+      "2024-12-31",
+      242
+    ],
+    "review": [
+      "2025-01-02",
+      "2025-12-31",
+      243
+    ]
+  },
+  "validation_start": "2024-04-01",
+  "forbidden_from": "2026-01-01",
+  "selection": "worst clock mean daily net log bp; validate only on April-December, prefer direction-only within tolerance, include flat; review top trading finalist and its paired measurement without refitting",
+  "tolerance_bp": 1,
+  "max_drawdown": 0.15,
+  "block": 20,
+  "draws": 20000,
+  "family_alpha": 0.05,
+  "potential_comparisons": 48,
+  "budget": {
+    "paired_trials": 42,
+    "interruption_reserve": 1,
+    "seconds_per_pair": 90,
+    "threads": 1,
+    "gpu_hours": 0,
+    "llm_calls": 0,
+    "live_orders": 0,
+    "remote_dispatch": 0
+  },
+  "output": "artifacts/markets/tw_aqrs_decision_20261221_v1"
+}

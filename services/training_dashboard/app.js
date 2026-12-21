@@ -76,6 +76,7 @@
     ["market_jepa", "JEPA 市場狀態預測 · 期貨第 14 折與現股當沖第 10 折"],
     ["state_control", "市場狀態與持倉控制 · 期貨第 14 折與現股當沖第 10 折"],
     ["prior_risk", "風險預算與多空方向 · 期貨第 14 折"],
+    ["rsi_composition", "自組策略 · 現股當沖第 10 折與期貨第 14 折"],
   ];
   const workUnits = {window: "樣本", batch: "批", session: "交易時段", day: "日", row: "筆", epoch: "回合"};
   const markets = {
@@ -314,7 +315,7 @@
     } else setText("queue-counts", "");
     const queueStage = view?.queue_stage;
     const speed = view?.issuer_path_speed;
-    const activeFit = rows.find((row) => (row.full_test_pending || ["adaptive", "decision_rate", "decision_envelope", "market_jepa", "state_control", "prior_risk"].includes(row.study)) && row.state === "running");
+    const activeFit = rows.find((row) => (row.full_test_pending || ["adaptive", "decision_rate", "decision_envelope", "market_jepa", "state_control", "prior_risk", "rsi_composition"].includes(row.study)) && row.state === "running");
     if (activeFit) {
       setText("queue-stage", `第 ${number(activeFit.position)} 組 · ${activeFit.clock} ${activeFit.name} · ${progressText(activeFit)}`);
     } else if (speed && !speed.selected) {

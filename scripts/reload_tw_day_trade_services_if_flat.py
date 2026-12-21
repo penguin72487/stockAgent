@@ -1041,6 +1041,171 @@ def _record_incomplete_pin(receipt):
                 unit_rollback_verified=None, service_restore_verified=False))
 
 
+_SIGNAL = "signals.jsonl"
+_SIGNAL_PROOF = "immutable_signal_prefix_generation_v1"
+
+
+def _signal_fence(all_journals):
+    """Extract the journal and its enrolled immutable head, never a global timestamp."""
+    head = "journal_heads/" + _SIGNAL
+    return {"files": {_SIGNAL: all_journals["files"][_SIGNAL]},
+            "immutable_layout": {k: all_journals["immutable_layout"][k]
+                                 for k in (head + ".json", head + ".enrolled")}}
+
+
+def _checked_signal_receipt(path, expected, fence):
+    """The operator must supply a separately pinned, already accepted controller receipt."""
+    import hashlib
+    import os
+    import stat
+    from stockagent.live.paper_mode_snapshot import _generation
+    if (not isinstance(expected, str) or len(expected) != 64
+            or any(c not in "0123456789abcdef" for c in expected)):
+        raise ValueError("signal receipt requires its independent SHA256")
+    path = Path(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    try:
+        entry = os.fstat(fd)
+        if not stat.S_ISREG(entry.st_mode) or not 0 < entry.st_size <= 16 * 1024**2:
+            raise ValueError("invalid signal proof file")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            raw = stream.read(entry.st_size + 1)
+        if (len(raw) != entry.st_size or hashlib.sha256(raw).hexdigest() != expected
+                or _generation(entry) != _generation(os.fstat(fd))
+                or _generation(entry) != _generation(path.lstat())):
+            raise ValueError("signal proof file changed")
+    finally:
+        os.close(fd)
+    old = json.loads(raw)
+    if (old.get("status") != "accepted_preserved_inventory"
+            or old.get("inventory_restored_exactly") is not True
+            or old.get("complete_mode_values_verified") is not True
+            or old.get("engine_ack", {}).get("matched") is not True
+            or _signal_fence(old["original_journal_generations"]) != fence):
+        raise ValueError("not an accepted prior receipt for this signal generation")
+    original = old["ledger_inputs"][_SIGNAL]
+    verified = old["ledger_prefixes"][_SIGNAL]
+    size = fence["files"][_SIGNAL][2]
+    digest = original["sha256"]
+    if (not isinstance(digest, str) or len(digest) != 64
+            or any(c not in "0123456789abcdef" for c in digest)
+            or original["size_bytes"] != size or verified["sha256"] != digest
+            or verified["verified_prefix_bytes"] != size or verified["current_size_bytes"] != size):
+        raise ValueError("inconsistent original and verified signal prefix")
+    witness = old.get("verified_signal_objects")
+    if "verified_signal_objects" in old and not isinstance(witness, dict):
+        raise ValueError("invalid signal object witness")
+    return digest, witness
+
+
+def _signal_object_stamp(snapshot, *, verify_encoded=False):
+    """Ordered identity over ALL CAS nodes and chunks, not just the mutable head.
+
+    A legacy receipt did not capture object generations. Its one-time bridge
+    must prove each encoded object's SHA against the accepted immutable lineage.
+    No reconstitution of SHA256(raw) from chunk hashes is attempted.
+    """
+    import hashlib
+    import os
+    import stat
+    from stockagent.live.paper_journal import _objects
+    from stockagent.live.paper_mode_snapshot import _generation, _read_object
+    digest = hashlib.sha256()
+    encoded = 0
+    with _objects(snapshot.path.parent) as directory:
+        info = os.fstat(directory)
+        identity = (info.st_dev, info.st_ino)
+        digest.update(repr(identity).encode("ascii"))
+
+        def member(sha, suffix, size=None):
+            name = sha + suffix
+            item = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if not stat.S_ISREG(item.st_mode) or (size is not None and item.st_size != size):
+                raise ValueError("invalid immutable signal object")
+            digest.update(name.encode("ascii"))
+            digest.update(repr(_generation(item)).encode("ascii"))
+
+        for sha in snapshot.ancestors:
+            member(sha, ".json")
+        for chunk in snapshot.chunks:
+            member(chunk["sha256"], ".zst", chunk["size_bytes"])
+            if verify_encoded:
+                ref = {k: chunk[k] for k in ("sha256", "size_bytes")}
+                _read_object(directory, ref, cache=False, suffix=".zst")
+                encoded += ref["size_bytes"]
+        with _objects(snapshot.path.parent) as again:
+            end = os.fstat(again)
+            if identity != (end.st_dev, end.st_ino):
+                raise OSError("signal object store was replaced")
+    return {"contract": _SIGNAL_PROOF, "object_generations_sha256": digest.hexdigest(),
+            "epoch": snapshot.epoch, "head_sha256": snapshot.head["sha256"],
+            "size_bytes": snapshot.size, "sealed_prefix_bytes": snapshot.sealed_prefix_bytes,
+            "node_count": len(snapshot.ancestors), "chunk_count": len(snapshot.chunks)}, encoded
+
+
+class _SignalPrefix:
+    """Prepare outside the outage. Recheck generations inside the unchanged startup hold."""
+    def __init__(self, root, anchor=None, anchor_sha256=None):
+        from stockagent.live.paper_journal import JournalSnapshot
+        from scripts.audit_tw_day_trade_restart import prefix_sha256
+        self.root = root
+        self.path = root / _SIGNAL
+        self.fence = _signal_fence(journal_generation_fence(root, (_SIGNAL,)))
+        digest, prior = (None, None) if anchor is None else _checked_signal_receipt(
+            anchor, anchor_sha256, self.fence)
+        self.snapshot = JournalSnapshot(self.path)
+        if (self.snapshot.covered_start != 0 or
+                list(self.snapshot.generation) != self.fence["files"][_SIGNAL]):
+            raise OSError("signal snapshot has incomplete byte coverage")
+        self.witness, _ = _signal_object_stamp(self.snapshot)
+        if prior is not None and self.witness != prior:
+            raise OSError("prior verified immutable signal object generations changed")
+        # Re-validate the content-bound metadata after the first stat walk.
+        # A replacement between initial lineage decoding and the walk cannot
+        # become an unverified baseline. No data chunks are decoded here.
+        confirmed = JournalSnapshot(self.path)
+        if (confirmed.pointer != self.snapshot.pointer or confirmed.chunks != self.snapshot.chunks
+                or confirmed.ancestors != self.snapshot.ancestors):
+            raise OSError("signal lineage changed during capture")
+        self.encoded_bytes = 0
+        if anchor is None:
+            self.method = "cold_full_before_stop"
+            digest = prefix_sha256(self.path, self.snapshot.size)
+        elif prior is None:
+            self.method = "accepted_raw_and_verified_encoded_before_stop"
+            observed, self.encoded_bytes = _signal_object_stamp(self.snapshot, verify_encoded=True)
+            if observed != self.witness:
+                raise OSError("signal generation changed while checking legacy encoded payloads")
+        else:
+            self.method = "accepted_raw_and_unchanged_object_generations"
+        self.digest = digest
+        self.verify()
+
+    def verify(self):
+        verify_journal_generation_fence(self.root, self.fence)
+        if _signal_object_stamp(self.snapshot)[0] != self.witness:
+            raise OSError("verified immutable signal objects changed")
+        verify_journal_generation_fence(self.root, self.fence)
+        return {"verified_prefix_bytes": self.snapshot.size, "sha256": self.digest,
+                "current_size_bytes": self.snapshot.size, "verification": _SIGNAL_PROOF,
+                "redecoded_after_start": False}
+
+
+def _preflight_signal_prefix(root, args):
+    from stockagent.live.paper_journal import managed
+    anchor = getattr(args, "verified_signal_receipt", None)
+    pin = getattr(args, "verified_signal_receipt_sha256", None)
+    if (anchor is None) != (pin is None):
+        raise ValueError("both signal receipt and independent SHA256 are required")
+    if not managed(root / _SIGNAL):
+        if anchor is not None:
+            raise ValueError("cannot reuse signal prefix proof for an unmanaged ledger")
+        return None
+    if anchor is not None and Path(anchor).resolve() == Path(args.output).resolve():
+        raise ValueError("previous signal proof must be retained separately")
+    return _SignalPrefix(root, anchor, pin)
+
+
 def recover_preserving_engine(args, receipt):
     """Explicit off-session failure recovery, not strategy/replay promotion.
 
@@ -1106,6 +1271,14 @@ def recover_preserving_engine(args, receipt):
                 fence=journal_generation_fence(root, FILENAMES))
         if not args.apply:
             return
+        # A regular preserving reload requires an exact prefix. Keep the
+        # separate six-journal daily approval and its independent re-read intact.
+        signal_prefix = None if approved else _preflight_signal_prefix(root, args)
+        if signal_prefix is not None:
+            receipt.update(verified_signal_objects=signal_prefix.witness,
+                           signal_prefix_method=signal_prefix.method,
+                           signal_anchor_sha256=getattr(args, "verified_signal_receipt_sha256", None),
+                           signal_encoded_bytes_read_before_stop=signal_prefix.encoded_bytes)
         # Wait for a NEW genuinely fresh boundary after the read-only probe;
         # a stalled original owner is not made fresh by changing its TTL.
         if not stopped_source:
@@ -1127,6 +1300,10 @@ def recover_preserving_engine(args, receipt):
                     or before != {name: owner(name) for name in protected}
                     or {m: original["modes"][m].get("initial_capital_twd") for m in plan["signal_ids"]} != capitals):
                 raise RuntimeError("qualified owners, signals or mode configuration changed before stop")
+            if signal_prefix is not None:
+                if _signal_fence(fence) != signal_prefix.fence:
+                    raise OSError("signal generation changed before stopping the paper engine")
+                signal_prefix.verify()
             # A complete standalone checkpoint is small; do not duplicate the
             # ~130 GiB append-only signals journal to preserve a recovery point.
             export = args.output.with_suffix(".original-state.json")
@@ -1172,7 +1349,11 @@ def recover_preserving_engine(args, receipt):
             raise ValueError("candidate failed the independent complete-mode restore audit")
         inputs = {name: {"size_bytes": (root / name).stat().st_size} for name in FILENAMES}
         for name, row in inputs.items():
-            if prepared_inputs is None:
+            if name == _SIGNAL and signal_prefix is not None:
+                if row["size_bytes"] != signal_prefix.snapshot.size:
+                    raise OSError("signal prefix size changed while stopping the owner")
+                row["sha256"] = signal_prefix.digest
+            elif prepared_inputs is None:
                 row["sha256"] = prefix_sha256(root / name, row["size_bytes"])
             else:
                 # All logical bytes were read before stopping the old owner.
@@ -1217,7 +1398,13 @@ def recover_preserving_engine(args, receipt):
             time.sleep(.25)
         # Still under the qualified startup hold: no loop, model, quote,
         # rebalance, order or fill can run before ALL independent proofs finish.
-        receipt["ledger_prefixes"] = verify_prefix(root, {"inputs": inputs})
+        remaining = {k: v for k, v in inputs.items() if k != _SIGNAL or signal_prefix is None}
+        prefixes = verify_prefix(root, {"inputs": remaining})
+        if signal_prefix is not None:
+            prefixes[_SIGNAL] = signal_prefix.verify()
+        if prefixes.keys() != inputs.keys():
+            raise RuntimeError("incomplete journal proof")
+        receipt["ledger_prefixes"] = prefixes
         verify_journal_generation_fence(root, fence)
         if (mode_values(read_object(STATE_PATH)) != mode_values(original)
                 or before != {name: owner(name) for name in protected}
@@ -1262,6 +1449,10 @@ def main() -> int:
                         help="Explicit operator-authorized ENGINE-only recovery; retains all flat, order, journal, model and ACK gates")
     parser.add_argument("--preserve-open-inventory", action="store_true",
                         help="Explicit authorized OFF-SESSION engine failure recovery; preserves all open paper positions and orders")
+    parser.add_argument("--verified-signal-receipt", type=Path,
+                        help="Accepted preserving receipt for the exact unchanged managed signal generation")
+    parser.add_argument("--verified-signal-receipt-sha256",
+                        help="Independently pinned digest of that accepted receipt")
     parser.add_argument("--stopped-source-reconciliation", type=Path,
                         help="Preserving recovery only: exact authorized retained-row recognition receipt for a stopped owner")
     parser.add_argument("--code-admission-only", action="store_true",
@@ -1294,6 +1485,10 @@ def main() -> int:
     if args.preserve_open_inventory and not (args.engine_only and args.engine_source_release
                                             and not args.active_session_recovery):
         parser.error("--preserve-open-inventory requires only --engine-only --engine-source-release off-session")
+    if args.verified_signal_receipt is not None or args.verified_signal_receipt_sha256 is not None:
+        if (not args.preserve_open_inventory or args.daily_simulation_checkpoint
+                or args.verified_signal_receipt is None or args.verified_signal_receipt_sha256 is None):
+            parser.error("the pinned signal proof requires both inputs and regular preserving recovery")
     if args.stopped_source_reconciliation and not args.preserve_open_inventory:
         parser.error("--stopped-source-reconciliation requires --preserve-open-inventory")
     if args.daily_simulation_checkpoint and (not args.preserve_open_inventory or args.stopped_source_reconciliation):

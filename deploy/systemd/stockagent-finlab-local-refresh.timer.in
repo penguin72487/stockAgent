@@ -1,5 +1,5 @@
 [Unit]
-Description=Refresh licensed FinLab research cache after quota reset and TW opening
+Description=Refresh licensed FinLab research cache using account quotas and source schedules
 
 [Timer]
 # Seed the relative retry after boot or timer activation. A last deactivation
@@ -13,7 +13,7 @@ OnCalendar=*-*-* 09:10:05 Asia/Taipei
 OnCalendar=*-*-* 16:10:00 Asia/Taipei
 # Once a bounded pass exits, retry eligible failures and newly due source
 # checks during the same day. A cheap local ExecCondition skips idle sweeps;
-# the service lock, actual account reset and opening-window gate remain.
+# the service lock, actual account reset and data availability gates remain.
 OnUnitInactiveSec=1min
 AccuracySec=1s
 Persistent=true

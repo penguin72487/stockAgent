@@ -1877,13 +1877,22 @@ def reconcile_parents(queue, child, source, *, _path=None, _current_contract_onl
         reconcile_parents(queue, parent, source, _path=path, _current_contract_only=_current_contract_only)
 
 
-def progress(db, source=None):
-    states = {row[0]: row[1] for row in db.execute('SELECT state,count(*) FROM cnyes_history_scope_heads GROUP BY state')}
-    work = {row[0]: row[1] for row in db.execute('SELECT state,count(*) FROM cnyes_history_retained_work GROUP BY state')}
-    current = None if source is None else {row[0]: row[1] for row in db.execute(
+def progress(db, source=None, *, rows_caches=None):
+    # Cache only raw counts. Marker validation, live retry deadlines, audits
+    # and all derived values below are evaluated on every status publication.
+    def counts(slot, sql, parameters=()):
+        if rows_caches is None:
+            rows = db.execute(sql, parameters) if parameters else db.execute(sql)
+        else:
+            rows = rows_caches[slot].fetch(db, sql, parameters)
+        return {row[0]: row[1] for row in rows}
+
+    states = counts(0, 'SELECT state,count(*) FROM cnyes_history_scope_heads GROUP BY state')
+    work = counts(1, 'SELECT state,count(*) FROM cnyes_history_retained_work GROUP BY state')
+    current = None if source is None else counts(2,
         'SELECT state,count(*) FROM cnyes_history_scope_heads WHERE provider=? AND evidence_contract_version=? AND source_bulk_fingerprint=? '
         'AND authorization_fingerprint=? GROUP BY state',
-        (source.provider, CONTRACT_VERSION, cnyes_bulk_fingerprint(source), source.authorization_fingerprint))}
+        (source.provider, CONTRACT_VERSION, cnyes_bulk_fingerprint(source), source.authorization_fingerprint))
     legacy_scans = {kind: {'scan_state': 'unknown', 'checkpoint_problem': None}
                     for kind in ('mismatch', 'unavailable', 'empty')}
     if source is not None:

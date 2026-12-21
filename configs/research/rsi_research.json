@@ -1,0 +1,56 @@
+{
+  "version": "stockagent-research-1",
+  "contract": "one prompted turn; offline research only; no orders, leases, autonomous schedule or new hardware",
+  "agent": {
+    "model": "gpt-6.3-astra",
+    "reasoning": "medium",
+    "mutations": 2,
+    "timeout_s": 180
+  },
+  "parent_data": {
+    "directory": "artifacts/markets/tw_aqrs_decision_20261221_v1",
+    "design": "5b977ecf14682de366d98f4679862c72d31e8e42102d09c01365dc417d326c52",
+    "journal": "4d891ce873000ddae768186914e459057cad36046d13654d05910642a82538c8",
+    "days": 242,
+    "exclude_prefix": 56,
+    "propose_days": 96,
+    "year": 2024
+  },
+  "questions": [
+    "spread minus cash",
+    "relative minus raw",
+    "magnitude minus direction"
+  ],
+  "objective": "One signed main effect to replicate or abstain. All alternatives use the same clock, session, original net accounts and complementary factor settings. No new synthetic trading ledger.",
+  "dev": 18,
+  "blind": [
+    "dislocation",
+    "fat_tail"
+  ],
+  "per_blind": 18,
+  "mutation": "Two proposals by Astra with opposite-class mistakes and a deterministic rule search over the same development panel. No blind feedback until proposals sealed.",
+  "admission": {
+    "min_correct_gain": 2,
+    "require_each_regime_nonregression": true,
+    "allow_more_false_claims": false,
+    "compute_min_paired_median": 1.12,
+    "compute_max_rss_ratio": 1.25,
+    "require_bit_exact": true
+  },
+  "profile": {
+    "batch": 12,
+    "pairs": 3,
+    "days_per_window": 24,
+    "child_cpu_s": 10,
+    "child_wall_s": 25,
+    "child_input_mib": 6,
+    "child_output_mib": 8,
+    "child_memory_mib": 1024
+  },
+  "prompt": "Compare the two periods and clocks. Choose the strongest sustainable improvement, or abstain if there is insufficient evidence.",
+  "parameters": {
+    "method": "mean",
+    "floor": 3
+  },
+  "financial_test": "2024 reused historical diagnostics only. First 96 days following Q1 nominate; remaining 90 days assess. Both clocks lower original family-adjusted bound > 1 bp/day required. Never forward evidence."
+}

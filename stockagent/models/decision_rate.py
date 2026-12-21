@@ -40,7 +40,7 @@ PROFILES = {
 
 SPAN = {"span_full": None, "span_256": 256, "span_32": 32, "span_variable": None, "span_open": None}
 SPAN.update({name:None for name in PROFILES if name.startswith("jepa_")})
-CONTROL_MODES = ("state_control", "state_risk", "state_trend", "state_reversal")
+CONTROL_MODES = ("state_control", "state_risk", "state_trend", "state_reversal", "state_compose")
 for _mode in CONTROL_MODES:
     SPAN[_mode] = None
     PROFILES[_mode] = PROFILES["state_control"]

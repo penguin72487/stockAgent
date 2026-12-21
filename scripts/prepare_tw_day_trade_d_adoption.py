@@ -16,10 +16,41 @@ from scripts import verify_tw_day_trade_d_restore as independent
 from stockagent.data_sync.packed_member_stream import read_stable_bytes
 from stockagent.live import paper_journal, paper_recovery
 from stockagent.live.paper_mode_snapshot import MANIFEST_KEY, MAX_SNAPSHOT_BYTES
+from stockagent.live.paper_signal_tiering import _mount_id
 from stockagent.private_json import loads as private_json_loads
 
 
 READINESS_FIELDS = frozenset({"current_eligibility_coverage"})
+
+
+def atomic_candidate_path(live: Path, target: Path, *, repo_root: Path) -> Path:
+    """Use the same operation inode via the ledger mount for link and renameat2.
+
+    A bind mount can have the same st_dev yet fail both syscalls with EXDEV.
+    Receipts and the operator-facing name remain in artifacts/operations.
+    Never redirect to a different working tree or use copy/delete as a swap.
+    """
+    live = paper_recovery._private_root(live)
+    parent = paper_recovery._private_root(target.parent)
+    mount = _mount_id(live)
+    if _mount_id(live.parent) != mount or target.is_symlink() or target.name in {"", ".", ".."}:
+        raise ValueError("invalid live or candidate mount boundary")
+    physical = target
+    if _mount_id(parent) != mount:
+        logical_root = paper_recovery._private_root(repo_root / "artifacts/operations")
+        backing = paper_recovery._private_root(repo_root / "service_data/operations")
+        if not parent.is_relative_to(logical_root) or not logical_root.samefile(backing):
+            raise ValueError("no verified same-mount operations directory")
+        alias = paper_recovery._private_root(backing / parent.relative_to(logical_root))
+        if not alias.samefile(parent) or _mount_id(alias) != mount:
+            raise ValueError("private candidate parent differs across mounts")
+        physical = alias / target.name
+    if target.exists() or physical.exists() or physical.is_symlink():
+        if (not target.is_dir() or not physical.is_dir() or not target.samefile(physical)
+                or physical.resolve(strict=True) != physical or _mount_id(physical) != mount
+                or _mount_id(target) != _mount_id(parent)):
+            raise ValueError("private candidate is redirected or cannot exchange")
+    return physical
 
 # Independent of formal journal and broker ledgers. These producers write to
 # the same directory and can legitimately advance while the D restore runs.
@@ -136,6 +167,7 @@ def load_independent_before_image(restore: Path):
 def prepare(live: Path, current_state, batch_id: str, *, restore: Path, target: Path, progress):
     """Callback for apply_plans; the caller independently proves and retains D."""
     proof, archive, captured, restored_state = load_independent_before_image(restore)
+    physical = atomic_candidate_path(live, target, repo_root=Path(__file__).resolve().parents[1])
     if _mode_evidence(restored_state) != _mode_evidence(current_state):
         raise ValueError("formal mode values have new economic or order data")
     bound = fixed.capture(live)
@@ -146,8 +178,10 @@ def prepare(live: Path, current_state, batch_id: str, *, restore: Path, target: 
     # isolated build only. A separate mandatory permanent-space test precedes
     # the last apply_plans exchange. Never retain over-floor scratch on failure.
     with fixed.c_capacity(target.parent,growth,key=f"compact-D-adoption:{batch_id}"):
-        clone = paper_recovery.clone_candidate(live, target, manifest,
+        clone = paper_recovery.clone_candidate(live, physical, manifest,
             verified_detached_signal=captured["source_pointers"][paper_recovery.SIGNALS],progress=progress)
+        if not physical.samefile(target):
+            raise ValueError("compact candidate mount binding changed")
         rebind = paper_recovery.rebind_fixed_restore(target, archive, captured["source_pointers"])
         broker = independent._sqlite_readback(target, archive)
         # The clone compared these SQLite bytes against the pinned archive.

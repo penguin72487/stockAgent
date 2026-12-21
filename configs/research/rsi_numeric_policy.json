@@ -1,0 +1,94 @@
+{
+  "version": "numeric-discovery-v1",
+  "instance": "64811964",
+  "tape": "tw_aqrs_20261221",
+  "tape_policy": "3e7b5c57e9b95826616c99340c4e7a544a5e4aedf3ceff13bbea251f18fece8e",
+  "clocks": [
+    "0845",
+    "0900"
+  ],
+  "data_root": "data_rsi_policy_20261221_v1",
+  "artifacts": "artifacts/markets/tw_rsi_numeric_20261221_v2",
+  "fit": [
+    "2024-01-02",
+    "2024-06-28",
+    117
+  ],
+  "development": [
+    "2024-01-02",
+    "2024-12-31",
+    242
+  ],
+  "validation_from": "2024-07-01",
+  "review": [
+    "2025-01-02",
+    "2025-12-31",
+    243
+  ],
+  "accounts": "Two separate NTD 10M accounts per policy, continuous fit to validation, reset only at review, original tape actions/margin/costs and calendar-only events. No inputs on or after 2026-01-01.",
+  "search": {
+    "seed": 620121,
+    "rounds": 3,
+    "population": 8,
+    "elites": 3,
+    "workers": 12,
+    "cap": 0.2,
+    "objective": "worst clock daily mean log return after execution costs",
+    "selection": "one best-fit policy per family; prefer higher worst validation bp then lower dimension; deploy none unless independent prospective admission. Historical diagnostic may abstain.",
+    "min_validation_bp": 1,
+    "maximum_drawdown": 0.15
+  },
+  "designs": {
+    "factor": {
+      "block": "linear",
+      "features": [
+        "u",
+        "v",
+        "residual_u",
+        "residual_v"
+      ]
+    },
+    "relative": {
+      "block": "linear",
+      "features": [
+        "gap",
+        "absolute_gap",
+        "joint_tail",
+        "relative_scale"
+      ]
+    },
+    "mlp": {
+      "block": "tanh_layer",
+      "features": [
+        "u",
+        "v",
+        "residual_u",
+        "residual_v"
+      ]
+    },
+    "design0": {
+      "block": "multiplicative_gate",
+      "features": [
+        "pooled",
+        "gap",
+        "absolute_gap",
+        "dispersion"
+      ]
+    },
+    "design1": {
+      "block": "quadratic",
+      "features": [
+        "pooled",
+        "gap",
+        "absolute_gap",
+        "dispersion"
+      ]
+    }
+  },
+  "prohibitions": [
+    "model calls in policy, optimizer, selection or account engine",
+    "paper, broker, or live orders",
+    "using the review for selection",
+    "training on 2026"
+  ]
+}

@@ -1,0 +1,121 @@
+{
+  "version": "rsi-asof-20261221-v1",
+  "target": "64811964",
+  "base": "artifacts/operations/rsi-aqrs-20261221/code",
+  "out": "artifacts/operations/rsi-asof-20261221-v1/run",
+  "previous": "artifacts/operations/rsi-composition-20261221-v2/transfer/report.json",
+  "previous_sha256": "590cd6fbccb6d2d5644b7f214b2d2ece5414dab724ca1180bb7d26c6e801b871",
+  "inputs": {
+    "0845": "5de2a1a37731db5aa8746930341bb767b06179c8ffe835aa6af065621405097f",
+    "0900": "1dda7fe869bddb84f6194f2a07db1ec136b6058d98c50bdc4f2d724bc27dccbe"
+  },
+  "binding": "Engineering only. Count and sum dated mask samples in [start,end) received by cutoff. Denied results are null, eligible empty windows are [0,0]. No prices, held-out PnL, GPU, orders, new hosts or external calls.",
+  "budget": {
+    "max_calls": 66,
+    "max_cpu_s_per_call": 10,
+    "max_wall_s_per_call": 15,
+    "max_memory_mib": 1024,
+    "external_llm_calls": 0,
+    "financial_trials": 0
+  },
+  "policy": {
+    "min_pair_median": 1.12,
+    "min_fraction_faster": 0.75,
+    "max_rss_ratio": 1.25,
+    "max_errors": 0,
+    "planner_penalty_seconds": 0.005
+  },
+  "dev": [
+    [
+      1200,
+      44,
+      90,
+      0
+    ],
+    [
+      24000,
+      440,
+      450,
+      0
+    ],
+    [
+      34000,
+      2000,
+      2400,
+      1
+    ],
+    [
+      22000,
+      1650,
+      128,
+      0
+    ],
+    [
+      26000,
+      900,
+      2700,
+      2
+    ]
+  ],
+  "qualify": [
+    [
+      3000,
+      35,
+      221,
+      0
+    ],
+    [
+      18000,
+      1190,
+      2400,
+      1
+    ],
+    [
+      29000,
+      1380,
+      90,
+      0
+    ],
+    [
+      17000,
+      830,
+      3000,
+      2
+    ]
+  ],
+  "blind": [
+    [
+      2011,
+      "0845"
+    ],
+    [
+      2012,
+      "0900"
+    ],
+    [
+      2013,
+      "0845"
+    ],
+    [
+      2014,
+      "0900"
+    ],
+    [
+      2015,
+      "0900"
+    ],
+    [
+      2016,
+      "0845"
+    ],
+    [
+      2017,
+      "0900"
+    ],
+    [
+      2019,
+      "0845"
+    ]
+  ],
+  "method": "All planners get the same measured development table. One global winner versus an automatically learned one-split policy. No planner sees the sealed answers or evaluation randomness. Qualification and blind must both pass. No production promotion."
+}

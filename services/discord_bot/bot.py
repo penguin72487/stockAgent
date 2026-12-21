@@ -17,7 +17,8 @@ import threading
 import time
 import traceback
 from contextlib import ExitStack, contextmanager
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as wait_futures
+from contextvars import copy_context
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time as datetime_time, timedelta
 from functools import lru_cache
@@ -186,7 +187,20 @@ POSTCLOSE_FAST_CACHE_STATUS_PATH = (
     ROOT / "artifacts" / "discord_bot" / "postclose_fast_cache.json"
 )
 PYTHON_EXECUTABLE_SENTINEL = "{python}"
-_MODEL_INFERENCE_LOCK = ModelInferenceAdmission()
+_REVISION_MODEL_LOCAL = threading.local()
+_REVISION_MODEL_WORKER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="revision-model")
+
+
+class _ModelAdmission(ModelInferenceAdmission):
+    """The revision worker borrows the caller's FIFO ticket. It cannot queue for a second one."""
+
+    def acquire(self, blocking=True, timeout=-1, *, priority=1, owner=None):
+        if blocking and getattr(_REVISION_MODEL_LOCAL, "active", False):
+            raise RuntimeError("nested revision model admission")
+        return super().acquire(blocking, timeout, priority=priority, owner=owner)
+
+
+_MODEL_INFERENCE_LOCK = _ModelAdmission()
 _SIGNAL_MODE_LOCKS: dict[str, threading.Lock] = {}
 _SIGNAL_CPU_PROJECTIONS = ThreadPoolExecutor(max_workers=1, thread_name_prefix="opening-projection")
 _OPENING_SIGNAL_LATENCY_LOCK = threading.Lock()
@@ -3578,6 +3592,7 @@ class StockAgentBot(discord.Client):
         self._opening_revision_jobs: dict[str, asyncio.Task[Any]] = {}
         self._opening_revision_seen: dict[str, tuple] = {}
         self._opening_revision_retry: dict[str, float] = {}
+        self._opening_revision_waits: dict[str, tuple] = {}
         self._futures_preview_next_attempt = 0.0
 
     async def setup_hook(self) -> None:
@@ -6676,6 +6691,9 @@ def _write_discord_service_status() -> dict[str, Any]:
         # heartbeat. A read-only observer compares it to its current code.
         "live_implementation_admission": dict(_LIVE_IMPLEMENTATION_ADMISSION),
         "opening_input_dispatch": {
+            "revision_waits": {
+                market: wait[1] for market, wait in bot._opening_revision_waits.copy().items()
+            },
             "policy": "session_fenced_single_flight_bounded_poll_v1",
             "scheduler_interval_seconds": 0.1,
             "input_poll_timeout_seconds": 0.05,
@@ -13595,7 +13613,83 @@ async def opening_source_repair() -> None:
             _log_exception("opening_source_repair:receipt", exc)
 
 
-def _refresh_opening_revision_sync(cfg: LiveMarketConfig) -> LiveSignalResult | None:
+@dataclass(frozen=True)
+class _OpeningParentWait:
+    path: Path
+    generation: tuple
+
+
+def _opening_parent_generation(path):
+    try:
+        s = path.stat()
+        return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
+    except OSError:
+        return None
+
+
+def _stale_opening_parent(cfg, session, committed):
+    """Only defer a confirmed prior-session execution head. Never admit a signal."""
+    if (not isinstance(committed, dict) or not isinstance(committed.get("session_date"), str)
+            or not committed["session_date"] or not getattr(cfg, "day_trade_simulation_enabled", False)
+            or committed["session_date"] >= session or getattr(cfg, "model_auto_deploy", False)):
+        return None
+    root = _resolve_repo_path(getattr(cfg, "live_output_dir", None))
+    if root is None:
+        return None
+    head = root / "latest_signal.json"
+    before = _opening_parent_generation(head)
+    if before is None or before[2] > 65536:
+        return None
+    try:
+        pointer = json.loads(head.read_bytes())
+        if (not isinstance(pointer, dict) or pointer.get("schema_version") != 2
+                or pointer.get("market") != cfg.market or not pointer.get("signal_id")
+                or pointer.get("signal_id") != committed.get("signal_id")):
+            return None
+        stamp = datetime.fromisoformat(pointer["artifact_published_at"])
+        if (stamp.utcoffset() is None
+                or stamp.astimezone(ZoneInfo("Asia/Taipei")).date().isoformat() != committed["session_date"]):
+            return None
+        if _opening_parent_generation(head) == before:
+            return _OpeningParentWait(head, before)
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        pass
+    return None
+
+
+def _revision_projection(kwargs, timing):
+    """Only the admitted revision moves to a stable thread. Never queue prefetch or publication."""
+    if getattr(_REVISION_MODEL_LOCAL, "active", False):
+        raise RuntimeError("nested revision model dispatch")
+    if not _MODEL_INFERENCE_LOCK.locked():
+        raise RuntimeError("revision model dispatch outside admission")
+    context = copy_context()
+    requested = time.perf_counter()
+
+    def forward():
+        _REVISION_MODEL_LOCAL.active = True
+        try:
+            timing["revision_model_dispatch_ms"] = round((time.perf_counter() - requested) * 1000, 3)
+            timing["revision_model_tid"] = threading.get_native_id()
+            started_cpu = time.thread_time()
+            projection = generate_live_signal(**kwargs, _defer_cpu_projection=True)
+            timing["revision_model_thread_cpu_ms"] = round((time.thread_time() - started_cpu) * 1000, 3)
+            return projection
+        finally:
+            del _REVISION_MODEL_LOCAL.active
+
+    future = _REVISION_MODEL_WORKER.submit(context.run, forward)
+    try:
+        return future.result()
+    except BaseException:
+        # An interrupted waiter cannot return the FIFO ticket while its model
+        # is still running. Never retry a failed or interrupted forward.
+        if not future.done():
+            wait_futures([future])
+        raise
+
+
+def _refresh_opening_revision_sync(cfg: LiveMarketConfig) -> LiveSignalResult | _OpeningParentWait | None:
     """Latest facts, one model owner, canonical immutable execution pointer.
 
     The source observer keeps running while this computes. No network polling
@@ -13607,6 +13701,8 @@ def _refresh_opening_revision_sync(cfg: LiveMarketConfig) -> LiveSignalResult | 
     from stockagent.live.opening_signal_revision import opening_input_fingerprint
     from stockagent.live.signal_artifacts import OpeningSignalParentChanged
 
+    if getattr(_REVISION_MODEL_LOCAL, "active", False):
+        raise RuntimeError("nested revision model refresh")
     worker_started = time.perf_counter()
     if cfg.day_trade_signal_update_policy != SIGNAL_UPDATE_PROGRESSIVE:
         return None
@@ -13619,6 +13715,9 @@ def _refresh_opening_revision_sync(cfg: LiveMarketConfig) -> LiveSignalResult | 
             and (committed.get("simulation_replay") or committed.get("ledger_state_divergence")
                  or str(committed.get("engine_status") or "").startswith("critical"))):
         return None
+    stale = _stale_opening_parent(cfg, now.date().isoformat(), committed)
+    if stale is not None:
+        return stale
     kwargs = cfg.signal_kwargs(price_source="tw_mis", asof_date=now.isoformat(timespec="microseconds"),
         ensure_previous_signal=False, write=True, publish_latest=True, defer_rich_artifacts=True)
     # CPU-only preparation/source reads stay outside the serialized model lock.
@@ -13650,7 +13749,7 @@ def _refresh_opening_revision_sync(cfg: LiveMarketConfig) -> LiveSignalResult | 
             return None
         kwargs.update(asof_date=observed.isoformat(timespec="microseconds"),
             _prefetched_quote=prefetched, _previous_opening_signal=previous)
-        projection = generate_live_signal(**kwargs, _defer_cpu_projection=True)
+        projection = _revision_projection(kwargs, admission_timing)
         gpu_released = time.perf_counter()
     # Carry the accepted source generation to the publication boundary via
     # LiveSignalProjection, but no longer make other modes wait for formatting,
@@ -13706,11 +13805,25 @@ def _drain_opening_revision_jobs(now: datetime) -> None:
             continue
         try:
             result = job.result()
+        except TWPublicSourceUpdatePending as exc:
+            # Remember only the contended source, never a result. All modes
+            # share one cheap lock observation per wake; the real source lease
+            # and current parent are still revalidated by the original worker.
+            seen = bot._opening_revision_seen.pop(market, None)
+            if seen is not None:
+                bot._opening_revision_waits[market] = (seen[:2], "source_writer", exc.lock_path, None)
+                print(f"[revision] market={market} status=waiting_source reason=writer", flush=True)
+            continue
         except Exception as exc:
             bot._opening_revision_seen.pop(market, None)
             bot._opening_revision_retry[market] = time.monotonic() + 1.
             _log_exception(f"opening_signal_revision:{market}", exc)
         else:
+            if isinstance(result, _OpeningParentWait):
+                seen = bot._opening_revision_seen.pop(market, None)
+                if seen is not None:
+                    bot._opening_revision_waits[market] = (seen[:2], "prior_execution_head", result.path, result.generation)
+                continue
             if result is not None:
                 cfg = _resolve_market(market)
                 session = str(result.summary.get("asof_date") or now.date().isoformat())[:10]
@@ -13756,13 +13869,38 @@ async def progressive_opening_signal() -> None:
     now = datetime.now(ZoneInfo("Asia/Taipei"))
     _drain_opening_revision_jobs(now)
     if not "09:00" <= now.strftime("%H:%M") < "13:20":
+        bot._opening_revision_waits.clear()
         return
     if _opening_revision_initial_work_pending():
         return
-    configs = [cfg for market in _scheduled_markets() if
-        (cfg := _resolve_market(market)).day_trade_simulation_enabled
-        and cfg.day_trade_signal_update_policy == SIGNAL_UPDATE_PROGRESSIVE
-        and _scheduled_market_session_day(cfg, now)[0]]
+    # No calendar, receipt decoding or queueing on behalf of a worker that
+    # cannot run. Never mark a skipped generation seen. On an unlock, changed
+    # pointer, new configuration or uncertain observation, retry natively.
+    configs = []
+    observed_writers = {}
+    session = now.date().isoformat()
+    for market in _scheduled_markets():
+        if (market in bot._opening_revision_jobs
+                or time.monotonic() < bot._opening_revision_retry.get(market, 0.)):
+            continue
+        cfg = _resolve_market(market)
+        if (not cfg.day_trade_simulation_enabled
+                or cfg.day_trade_signal_update_policy != SIGNAL_UPDATE_PROGRESSIVE):
+            continue
+        wait = bot._opening_revision_waits.get(market)
+        if wait is not None:
+            key, reason, path, generation = wait
+            if key == (session, repr(cfg)):
+                if reason == "source_writer":
+                    if path not in observed_writers:
+                        observed_writers[path] = _opening_writer_active(path)
+                    if observed_writers[path] is True:
+                        continue
+                elif _opening_parent_generation(path) == generation:
+                    continue
+            bot._opening_revision_waits.pop(market, None)
+        if _scheduled_market_session_day(cfg, now)[0]:
+            configs.append(cfg)
     if not configs:
         return
     try:

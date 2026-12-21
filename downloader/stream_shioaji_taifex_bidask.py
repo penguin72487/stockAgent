@@ -708,6 +708,24 @@ def _build_strategy_engine(
     )
 
 
+def _capture_part_counts(sink: EventSink) -> dict[str, int]:
+    """Report the drained worker once. Receipt coverage cannot authorize reuse."""
+    return {
+        "tick_parts": sink.tick_writer.total_parts,
+        "book_parts": sink.book_writer.total_parts,
+        "book_1s_parts": sink.snapshot_writer.total_parts,
+        "producer_seal_indexed_parts": sink.indexed_parts,
+    }
+
+
+def _capture_day_receipt(sink: EventSink, status: str) -> dict[str, Any]:
+    if (status != "complete" or sink.capture_day_index is None
+            or sink.fatal_event.is_set() or sink.stats.dropped_events):
+        return {}
+    receipt = sink.capture_day_index.receipt(sink.indexed_parts)
+    return {"capture_day_index_v1": receipt} if receipt is not None else {}
+
+
 def main() -> int:
     args = parse_args()
     if args.workers < 1 or not 0 <= args.worker_index < args.workers:
@@ -1176,9 +1194,8 @@ def main() -> int:
             "tick_rows_written": sink.tick_writer.total_rows,
             "book_rows_written": sink.book_writer.total_rows,
             "book_1s_rows_written": sink.snapshot_writer.total_rows,
-            "tick_parts": sink.tick_writer.total_parts,
-            "book_parts": sink.book_writer.total_parts,
-            "book_1s_parts": sink.snapshot_writer.total_parts,
+            **_capture_part_counts(sink),
+            **_capture_day_receipt(sink, status),
             "started_at_utc": started_at.replace(microsecond=0).isoformat(),
             "finished_at_utc": finished_at.replace(microsecond=0).isoformat(),
             "strategy_simulation": {

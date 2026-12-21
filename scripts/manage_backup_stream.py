@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import stat
@@ -20,14 +21,70 @@ from stockagent.data_sync.desync_snapshots import SnapshotError  # noqa: E402
 class _NotificationStream(BackupStream):
     """Only used by the existing timer's CLI. Its base method owns both lock spans."""
 
+    @staticmethod
+    def _generation(s):
+        return (s.st_dev, s.st_ino, s.st_mode, s.st_uid, s.st_gid, s.st_nlink,
+                s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+
+    def notify_transport(self, *, wait_for_owner=False, idle_preflight=False):
+        # One invocation only. No persistent marker can hide a later pending batch.
+        self._notify_turn = {} if wait_for_owner is True and idle_preflight is True else None
+        try:
+            return super().notify_transport(wait_for_owner=wait_for_owner, idle_preflight=idle_preflight)
+        finally:
+            self._notify_turn = None
+
+    def scan_transport(self, ledger, *, queue_busy_scanner=False):
+        result = super().scan_transport(ledger, queue_busy_scanner=queue_busy_scanner)
+        turn = getattr(self, "_notify_turn", None)
+        if (turn and turn.get("ledger") is ledger and isinstance(result, dict)
+                and result.get("state") == "scan_request_acknowledged"
+                and result.get("tools_scan_requested") is True
+                and result.get("pending_batch_scans") == 0
+                and result.get("batch_scan_receipts") == []):
+            turn["tools_only"] = result
+        elif turn is not None:
+            self._notify_turn = None
+        return result
+
+    def load_ledger(self):
+        # The owner has reacquired owner.lock. Always read the current generation.
+        # Only a byte-identical snapshot and an empty receipt set can avoid a
+        # second JSON parse. All changed generations use the original full rebase.
+        turn = getattr(self, "_notify_turn", None)
+        if turn and "tools_only" in turn:
+            path = self.ledger_path
+            try:
+                if self._generation(path.lstat()) == turn["generation"]:
+                    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_NOATIME
+                    with os.fdopen(os.open(path, flags), "rb") as stream:
+                        def same():
+                            return (turn["generation"] == self._generation(os.fstat(stream.fileno()))
+                                    == self._generation(path.lstat()))
+                        if (same() and hashlib.file_digest(stream, "sha256").digest() == turn["digest"]
+                                and same()):
+                            turn["rebased"] = True
+                            return turn["ledger"]
+            except FileNotFoundError:
+                pass
+            self._notify_turn = None
+        return super().load_ledger()
+
     def _save_ledger(self, ledger: dict) -> None:
         from downloader.artifact_io import iter_compact_json_bytes
 
         path = self.ledger_path
+        turn = getattr(self, "_notify_turn", None)
+        reused = turn is not None and turn.get("rebased") is True
         try:
             initial = path.lstat()
         except FileNotFoundError:
+            if reused:
+                raise SnapshotError("backup ledger disappeared after notification rebase")
             return super()._save_ledger(ledger)
+        if reused and (turn["ledger"] is not ledger or turn["generation"] != self._generation(initial)
+                       or turn["tools_only"].get("batch_scan_receipts") != []):
+            raise SnapshotError("backup ledger or acknowledgements changed after notification rebase")
 
         # Reuse is limited to an owner-private, ordinary single-link file.
         # All other shapes get exactly the normal publication path.
@@ -35,9 +92,8 @@ class _NotificationStream(BackupStream):
                 and initial.st_uid == os.geteuid() and initial.st_nlink == 1):
             return super()._save_ledger(ledger)
 
-        def identity(s):
-            return (s.st_dev, s.st_ino, s.st_mode, s.st_uid, s.st_gid, s.st_nlink,
-                    s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+        identity = self._generation
+        digest = hashlib.sha256() if turn is not None and not reused else None
 
         def stable(stream):
             if not identity(initial) == identity(os.fstat(stream.fileno())) == identity(path.lstat()):
@@ -50,12 +106,20 @@ class _NotificationStream(BackupStream):
                     part = view[start:start + (1 << 20)]
                     if stream.read(len(part)) != part:
                         return False
-            return stream.read(2) == b"\n"
+                    if digest is not None:
+                        digest.update(part)
+            if stream.read(2) != b"\n":
+                return False
+            if digest is not None:
+                digest.update(b"\n")
+            return True
 
         flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_NOATIME
         with os.fdopen(os.open(path, flags), "rb") as stream:
             stable(stream)
-            same = equal(stream)
+            # With no proofs to record, the base record_transport_scan is a
+            # no-op. Retain its validation and the file + directory fsyncs.
+            same = reused or equal(stream)
             stable(stream)
             if same:
                 # A prior replace could have succeeded before its directory sync.
@@ -66,6 +130,8 @@ class _NotificationStream(BackupStream):
                 finally:
                     os.close(directory)
                 stable(stream)
+                if digest is not None:
+                    turn.update(ledger=ledger, digest=digest.digest(), generation=identity(initial))
                 return
         super()._save_ledger(ledger)
 

@@ -188,7 +188,7 @@ def test_current_hour_reserve_skips_closed_stock_release_but_not_issuer_event(
     assert sponsor._fixed_incremental_demand(tmp_path, now + timedelta(hours=1) - timedelta(minutes=15)) == 2
 
 
-def test_background_opening_gate_uses_session_evidence_not_just_weekday() -> None:
+def test_background_work_is_continuous_across_session_types() -> None:
     from downloader.finmind_scheduling import protected_stock_opening
     from stockagent.live.market_status import TwStockDayDecision
 
@@ -198,8 +198,8 @@ def test_background_opening_gate_uses_session_evidence_not_just_weekday() -> Non
     opened = lambda *_a, **_kw: TwStockDayDecision("scheduled_open", "verified special session")
     unknown = lambda *_a, **_kw: TwStockDayDecision("unknown", "missing calendar")
     assert not protected_stock_opening(friday, day_decision=closed)
-    assert protected_stock_opening(saturday, day_decision=opened)
-    assert protected_stock_opening(friday, day_decision=unknown)
+    assert not protected_stock_opening(saturday, day_decision=opened)
+    assert not protected_stock_opening(friday, day_decision=unknown)
     assert not protected_stock_opening(friday + timedelta(hours=2), day_decision=opened)
 
 

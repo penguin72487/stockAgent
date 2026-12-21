@@ -1,5 +1,5 @@
 param(
-    [string]$PublicOrigin = "https://www.penguin72487.dpdns.org",
+    [string]$PublicOrigin = "https://penguin72487.com",
     [string]$TaskName = "StockAgent Public Caddy",
     [string]$ReportRoot = "$env:LOCALAPPDATA\StockAgentPublic\logs",
     [string]$DistroName = "",

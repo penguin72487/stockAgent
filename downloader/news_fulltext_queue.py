@@ -892,6 +892,132 @@ def _is_transient_sqlite_lock(error):
     return str(error).lower() in {'database is locked', 'database table is locked', 'database is busy'}
 
 
+class _ReceiptGenerations:
+    """Private boot-local proof of an exact previously decoded committed pair.
+
+    A candidate has to match BOTH the original regular file generation and the
+    queue's current receipt/path binding. Never infer a commit from the name.
+    Missing cache, non-native roots, or ambiguous bindings use normal recovery.
+    No cache lives in the dataset, is needed for restore, or modifies the DB.
+    """
+    def __init__(self, directory, db, location, observation):
+        self.directory, self.db, self.location = directory, db, location
+        self.observation = observation
+        self.pending = {}
+        self.kept = bytearray()
+        self.clock = time.time_ns()
+        self.context = self._context()
+        self.known = self._load()
+        observation.update(generation_hits=0, generation_sealed=0)
+
+    def _context(self):
+        import sys
+        from stockagent import private_json
+        root = self.directory.parent
+        state = []
+        for path in (root, self.directory, root/'queue.sqlite3'):
+            s = path.lstat()
+            if (s.st_uid != os.geteuid() or s.st_mode & 0o022 or stat.S_ISLNK(s.st_mode)
+                    or path.resolve(strict=True) != path):
+                raise ValueError('untrusted receipt source')
+            state.append((s.st_dev, s.st_ino, s.st_mode))
+        return hashlib.sha256(repr((
+            'committed-json-v1', str(root), state, Path('/proc/sys/kernel/random/boot_id').read_bytes(),
+            sys.implementation.cache_tag, locale.getpreferredencoding(False),
+            ACCEPTANCE_RECEIPT_INPUT_VERSION, ACCEPTANCE_RECEIPT_DECODE_VERSION,
+            hashlib.sha256(Path(private_json.__file__).read_bytes()).digest(),
+            hashlib.sha256(Path(__file__).read_bytes()).digest(),
+        )).encode()).digest()
+
+    def _load(self):
+        try:
+            s = self.location.lstat()
+            if (not stat.S_ISREG(s.st_mode) or s.st_uid != os.geteuid()
+                    or s.st_nlink != 1 or s.st_mode & 0o077 or s.st_size < 64
+                    or s.st_size % 32 or s.st_size > 64 << 20):
+                return set()
+            raw = self.location.read_bytes()
+            if (len(raw) != s.st_size or raw[:32] != self.context
+                    or hashlib.sha256(memoryview(raw)[:-32]).digest() != raw[-32:]):
+                return set()
+            return {raw[n:n+32] for n in range(32, len(raw)-32, 32)}
+        except OSError:
+            return set()
+
+    def _key(self, path, target):
+        try:
+            s = path.lstat()
+            # Conservative age avoids a same-tick rewrite at enrollment.
+            if (not stat.S_ISREG(s.st_mode) or s.st_uid != os.geteuid() or s.st_mode & 0o022
+                    or s.st_nlink != 1 or not 0 < s.st_size <= (1 << 20)
+                    or s.st_ctime_ns >= self.clock - 2_000_000_000):
+                return None
+            return hashlib.sha256(repr((path.name, target, s.st_dev, s.st_ino, s.st_mode,
+                s.st_size, s.st_uid, s.st_gid, s.st_mtime_ns, s.st_ctime_ns)).encode()).digest()
+        except OSError:
+            return None
+
+    def changed(self, paths):
+        paths = iter(paths)
+        while batch := list(islice(paths, RECEIPT_CHUNK)):
+            names = ['receipts/' + p.name for p in batch]
+            current = {}
+            for name, target in self.db.execute(
+                    'SELECT receipt_path,path FROM accepted_batches INDEXED BY accepted_batches_receipt_path '
+                    'WHERE receipt_path IN (' + ','.join('?' for _ in names) + ')', names):
+                current[name] = target if name not in current else None
+            for name, path in zip(names, batch):
+                target = current.get(name)
+                key = self._key(path, target) if type(target) is str and target else None
+                if key is not None and key in self.known:
+                    self.observation['generation_hits'] += 1
+                    self.kept.extend(key)
+                    continue
+                if key is not None:
+                    self.pending[path] = target, key
+                yield path
+
+    def decoded(self, path, target):
+        candidate = self.pending.pop(path, None)
+        if candidate and candidate[0] == target and self._key(path, target) == candidate[1]:
+            self.kept.extend(candidate[1])
+
+    def seal(self):
+        import tempfile
+        if self.pending or self.context != self._context():
+            return
+        count = len(self.kept)//32
+        if not self.observation['receipts_decoded'] and count == len(self.known):
+            self.observation['generation_sealed'] = count
+            return
+        if len(self.kept) + 64 > 64 << 20:
+            return
+        dig = hashlib.sha256(self.context)
+        dig.update(self.kept)
+        with tempfile.NamedTemporaryFile(dir=self.location.parent, prefix='.news-generations-',delete=False) as f:
+            f.write(self.context)
+            f.write(self.kept)
+            f.write(dig.digest())
+        os.replace(f.name, self.location)
+        self.observation['generation_sealed'] = count
+
+
+def _native_receipt_cache(queue, directory, observation):
+    root = Path(__file__).resolve().parents[1] / 'data_news_fulltext'
+    if (getattr(queue, 'lifecycle', None) is None or queue.root != root or os.geteuid() != 0
+            or not getattr(queue, 'owner_lock', None) or queue.owner_lock.closed):
+        return None
+    location = Path('/run/stockagent/news-committed-generations.v1')
+    try:
+        parent = location.parent.lstat()
+        if (location.parent.resolve() != location.parent or not stat.S_ISDIR(parent.st_mode)
+                or parent.st_uid or parent.st_mode & 0o022):
+            return None
+        return _ReceiptGenerations(directory, queue.db, location, observation)
+    except (OSError, ValueError):
+        return None
+
+
 class NewsQueue:
     def __init__(self, root: Path, registry: PolicyRegistry, *, metrics: NewsMetrics | None = None,
                  defer_initial_finite_freeze: bool = False, lifecycle=None):
@@ -1244,6 +1370,9 @@ class NewsQueue:
             initialize_publisher_references(self)
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO queue_settings VALUES ('current_owner_id',?)", (self.owner,))
+        if self.registry.sources.get('cnyes') is not None:
+            from downloader.news_fulltext_cnyes_index import install_owner_status_caches
+            install_owner_status_caches(self)
         if self.lifecycle is not None:
             self.lifecycle.phase('awaiting_first_snapshot')
 
@@ -5607,11 +5736,12 @@ class NewsQueue:
     def recover_acceptance(self, *, receipt_paths=None, read_ahead_workers=None):
         # Only small commit receipts, not a recursive raw-data scan. Replay files
         # written before a crash between durable receipt and SQLite commit.
-        # Read every JSON as before, including already committed receipts. A
+        # Previously decoded, unchanged committed pairs may reuse a generation. A
         # covering indexed seek in bounded chunks replaces one SQL round trip
         # per historical receipt. Never skip orphan digest/row validation or
         # use filename/mtime as proof. Explicit paths serve read-only benchmarks.
         receipt_directory = self.root / 'receipts'
+        self._receipt_generations = None
         if read_ahead_workers is not None and (type(read_ahead_workers) is not int or not 0 <= read_ahead_workers <= 2):
             raise ValueError('bounded_batched_receipt_readers_required')
         observation = {'contract_version': ACCEPTANCE_RECEIPT_IO_CONTRACT_VERSION,
@@ -5671,6 +5801,10 @@ class NewsQueue:
                 try:
                     paths = sorted_acceptance_receipt_paths(self.root, strict_root=True)
                     observation['receipt_directory_state'] = 'scanned'
+                    if read_ahead_workers is None:
+                        self._receipt_generations = _native_receipt_cache(self, receipt_directory, observation)
+                        if self._receipt_generations is not None:
+                            paths = self._receipt_generations.changed(paths)
                 except FileNotFoundError:
                     observation['receipt_directory_state'] = 'absent'
                     # A brand-new or idle legacy queue may have no directory
@@ -5690,11 +5824,17 @@ class NewsQueue:
                     if getattr(self, 'lifecycle', None) is not None:
                         self.lifecycle.phase('acceptance_recovery',
                             receipts_decoded=observation['receipts_decoded'], throttle=True)
+            if self._receipt_generations is not None:
+                try:
+                    self._receipt_generations.seal()
+                except (OSError, ValueError):
+                    observation['generation_cache_write_failed'] = True
             observation['completed'] = True
             if getattr(self, 'lifecycle', None) is not None:
                 self.lifecycle.phase('acceptance_recovery',
                     receipts_decoded=observation['receipts_decoded'])
         finally:
+            self._receipt_generations = None
             self._acceptance_read_probe = None
             observation['process_cpu_seconds'] = time.process_time() - process_cpu_start
 
@@ -5738,7 +5878,7 @@ class NewsQueue:
     def _recover_acceptance_receipt(self, receipt_path, receipt_relative, committed, *, receipt_text=None):
         # I/O may supply a complete bounded original input. JSON decoding,
         # SQLite and all orphan validation always remain on this owner thread.
-        # Decode the entire original input, including committed receipts. Reuse
+        # Decode every cache miss in full, including unmatched committed receipts. Reuse
         # the optional private-cache decoder; its stdlib fallback preserves
         # legacy JSON values/errors. Default-text input semantics, replay order and orphan
         # digest/row/contract verification are unchanged.
@@ -5758,6 +5898,9 @@ class NewsQueue:
                 probe['receipts'] += 1
         receipt = decode_private_json(receipt_text)
         relative = receipt["parquet_path"]
+        generations = getattr(self, '_receipt_generations', None)
+        if generations is not None:
+            generations.decoded(receipt_path, relative)
         if ((receipt_relative, relative) in committed
                 or self.db.execute("SELECT 1 FROM accepted_batches WHERE path=?", (relative,)).fetchone()):
             return
@@ -5927,7 +6070,7 @@ class NewsQueue:
                 accepted_batch_scan_key, progress as cnyes_history_progress,
             )
             source = self.registry.sources.get('cnyes')
-            history = cnyes_history_progress(self.db, source)
+            history = cnyes_history_progress(self.db, source, rows_caches=getattr(self, '_cnyes_history_rows', None))
             history['original_priority_admission'] = getattr(self, '_cnyes_original_priority_view', None)
             from downloader.news_fulltext_cnyes_priority import progress as original_priority_progress
             history['original_priority_audit'] = original_priority_progress(self)

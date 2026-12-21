@@ -16,6 +16,17 @@ from scripts.record_public_dashboard_version import REF, published_manifest
 from stockagent.live.dashboard_access import tw_asset_version
 
 
+# The four scheduled observers share the public ingress, never the owner host.
+PUBLIC_TW_URL = "https://penguin72487.com/tw-day-trade/"
+
+
+def scheduled_opening_url(session_date: str) -> str:
+    # The last old observation was armed on the morning before cutover.
+    if session_date <= "2026-12-21":
+        return "https://penguin72487.dpdns.org/tw-day-trade/"
+    return PUBLIC_TW_URL
+
+
 def accepted_commit(root):
     result = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", REF + "^{commit}"],
                             capture_output=True, check=True, timeout=3)

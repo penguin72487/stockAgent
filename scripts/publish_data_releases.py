@@ -961,6 +961,8 @@ def _publish_entry(
                 'staging_pack_budget': stage_budget} if write_admission is not None else {}),
             **({'local_census_turn': args.local_census_turn}
                if cex_controls is not None and getattr(args, 'local_census_turn', None) is not None else {}),
+            **({'journal_preparation': args.journal_preparation}
+               if cex_controls is None and getattr(args, 'journal_preparation', None) is not None else {}),
             **({'volatile_migration_metadata': True}
                if cex_controls is not None or getattr(args, 'volatile_migration_metadata', False) else {}),
             excluded_subtrees=[

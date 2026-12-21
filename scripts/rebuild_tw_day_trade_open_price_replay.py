@@ -58,6 +58,7 @@ from downloader.download_tw_public_data import (  # noqa: E402
     _validated_taiex_session_dates,
 )
 from stockagent.live.tw_day_trade_simulation import (  # noqa: E402
+    _unbounded_paper_etf,
     ENTRY_FILL_POLICY_0901_MINUTE_PRICE,
     ENTRY_FILL_POLICY_CAUSAL_BOOK,
     ENTRY_FILL_POLICY_CAUSAL_BOOK_ELSE_OPEN_TICK,
@@ -2822,6 +2823,17 @@ def _apply_historical_kbar_brackets(
         side = str(position.get("side") or "")
         take_profit = float(position["take_profit_price"])
         stop = float(position["stop_trigger_price"])
+        if mode.get("paper_day_bracket"):
+            close = float(bar["close"])
+            quote = _bar_quote(position, bar, observed=observed,
+                bid=None, ask=None, full_target=full_target)
+            engine._paper_bracket(position, mode, quote, observed, historical=True,
+                                  allow_take_profit=allow_take_profit)
+            if int(position.get("signed_shares") or 0):
+                valuation_quotes[symbol] = _bar_quote(position, bar, observed=observed,
+                    bid=close if side == "long" else None, ask=close if side == "short" else None,
+                    full_target=full_target)
+            continue
         stop_waiting = str(position.get("stop_order_status") or "").startswith(
             "triggered"
         )
@@ -3039,7 +3051,12 @@ def _eod_kbar_quotes(
             day_array = np.asarray([np.datetime64(observed.date().isoformat(), "D")])
             security_type = position.get("security_type") or classify_tw_stock_or_etf(symbol) or "stock"
             lower, upper = _finite(position.get("lower_limit")), _finite(position.get("upper_limit"))
-            if lower is None or upper is None or not 0 < lower <= close <= upper:
+            if _unbounded_paper_etf(mode, position):
+                if not (0 < float(bar["low"]) <= close <= float(bar["high"])
+                        and math.isfinite(float(bar["high"])) and float(bar["volume_shares"]) > 0):
+                    raise ValueError(f"{symbol}: invalid historical ETF bar")
+                lower, upper = 0.0, math.inf
+            elif lower is None or upper is None or not 0 < lower <= close <= upper:
                 raise ValueError(f"{symbol}: historical passive exit requires exact daily limits")
             if side == "long":
                 bid = close

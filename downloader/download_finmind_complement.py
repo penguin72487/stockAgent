@@ -35,6 +35,9 @@ from downloader.finmind_queue_indexes import (dispatch_indexes, ensure_status_in
                                              ensure_priority_zero_dispatch_index, priority_zero_candidate,
                                              priority_zero_due, background_candidate, deadline_index)
 from downloader.finmind_status_aggregates import StatusConnection, task_status_aggregates
+from downloader.finmind_status_aggregates import (
+    _generation as _status_file_generation, prepare_status_reader, accept_status_reader,
+)
 from stockagent.data_sync.completed_forward_capacity import CapacityDeferred
 from typing import Any, Callable
 
@@ -159,8 +162,11 @@ def _iso(value: datetime) -> str:
 
 def _db(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
+    origin = _status_file_generation(path)
     connection = sqlite3.connect(path, timeout=10, factory=StatusConnection)
     try:
+        if origin is not None and origin == _status_file_generation(path):
+            connection._status_origin = origin
         connection.execute("PRAGMA journal_mode=WAL")
         connection.execute("PRAGMA busy_timeout=10000")
         connection.execute("""
@@ -1410,9 +1416,23 @@ def _working_root(root: Path, task: Task) -> Path:
     if task.dataset != 'USStockPriceMinute':
         return root
     target = root / 'working_incremental_v1'
-    if (target.is_symlink() or target.resolve().parent != root.resolve()
-            or target.exists() and (not target.is_dir() or target.stat().st_dev != root.stat().st_dev)):
-        raise SourceError('incremental_workspace_identity_mismatch', retry_after=0)
+    # Compare the actual directory identities directly for this fixed
+    # one-component child. Re-resolving every ancestor on every request
+    # repeatedly walks the same tree. No identity result survives a call.
+    import stat
+    try:
+        node = target.lstat()
+    except FileNotFoundError:
+        # Bootstrap only. Preserve canonical resolution of an absent target.
+        if (target.is_symlink() or target.resolve().parent != root.resolve()
+                or target.exists() and (not target.is_dir() or target.stat().st_dev != root.stat().st_dev)):
+            raise SourceError('incremental_workspace_identity_mismatch', retry_after=0)
+    else:
+        parent = root.stat()
+        if (not stat.S_ISDIR(node.st_mode) or node.st_dev != parent.st_dev
+                or not os.path.samestat(parent, (target / '..').stat())
+                or not os.path.samestat(node, target.lstat())):
+            raise SourceError('incremental_workspace_identity_mismatch', retry_after=0)
     return target
 
 
@@ -1438,6 +1458,7 @@ class _ClaimedReceipts:
         self.root = root
         self.tasks = tuple(tasks)
         self.lock = threading.Lock()
+        self.ticket = None
         self.generation = None
         self.values = {}
         self.report = report
@@ -1476,22 +1497,68 @@ class _ClaimedReceipts:
         self.values = dict(zip(paths, data, strict=True))
         if self.report:
             self.report(len(paths), 'verified')
+    def _run(self, path, result):
+        """One loader. Complete the shared ticket even on shutdown or a bad pin."""
+        try:
+            from stockagent.data_sync import finmind_history_reader as history
+            self._load(history, path)
+        except BaseException as error:
+            result.set_exception(error)
+        else:
+            result.set_result(None)
+        finally:
+            self.tasks = ()
+
+    def _start(self, path, pool=None):
+        from concurrent.futures import Future
+        with self.lock:
+            if self.ticket is not None:
+                return self.ticket
+            ticket = self.ticket = Future()
+        # Full mount probes, index access and ZIP reads are outside the mutex.
+        if pool is None:
+            self._run(path, ticket)
+        else:
+            def check_submission(done):
+                if done.cancelled() or done.exception() is not None:
+                    if not ticket.done():
+                        ticket.set_exception(OSError('FinMind receipt reader unavailable'))
+
+            try:
+                job = pool.submit(self._run, path, ticket)
+            except RuntimeError:
+                # A failed pool must not leave the original claims waiting.
+                ticket.set_exception(OSError('FinMind receipt reader not dispatched'))
+            else:
+                job.add_done_callback(check_submission)
+        return ticket
+
+    @staticmethod
+    def missing(root, task):
+        try:
+            path = _task_receipt_path(root, task)
+        except (OSError, SourceError):
+            return None  # Authoritative store handles this task's error.
+        return None if os.path.lexists(path) else path
+
+    def prepare(self, task, pool):
+        """Only defer successful fetches missing their own C/E receipt."""
+        if self.ticket is not None and self.ticket.done():
+            return None
+        path = self.missing(self.root, task)
+        return self._start(path, pool) if path is not None else None
 
     def read(self, root, path, *, consume):
         from stockagent.data_sync import finmind_history_reader as history
 
         if root != self.root:
             raise history.SnapshotError('FinMind receipt window owner changed')
+        self._start(path).result()
+        if self.busy:
+            raise history.SnapshotError('FinMind receipt publication owner remained busy')
+        if self.generation is not None and history._signature(history.reader_pin()) != self.generation:
+            raise history.SnapshotError('FinMind receipt window version changed')
         with self.lock:
-            if self.tasks:
-                try:
-                    self._load(history, path)
-                finally:
-                    self.tasks = ()
-            if self.busy:
-                raise history.SnapshotError('FinMind receipt publication owner remained busy')
-            if self.generation is not None and history._signature(history.reader_pin()) != self.generation:
-                raise history.SnapshotError('FinMind receipt window version changed')
             if path in self.values:
                 return self.values.pop(path) if consume else self.values[path]
         value = history.retained_receipt(root, path)
@@ -1655,7 +1722,7 @@ def _store(root: Path, task: Task, rows: list[dict[str, Any]], now: datetime, *,
                 'field_non_null_counts': field_non_null,
                 'all_null_fields': [name for name, count in field_non_null.items() if count == 0]})
             return _publish_receipt(root, task, rows, receipt, now, transport=transport,
-                                    fingerprint_basis='typed_ordered_row_parts_v3')
+                                    fingerprint_basis='typed_ordered_row_parts_v3', receipt_window=receipt_window)
         # The staging name is unacknowledged preparation. durable_replace
         # syncs the final bytes and directory before any receipt is published;
         # syncing this intermediate name as well repeats the same I/O fence.
@@ -1697,8 +1764,9 @@ def _publish_receipt(root: Path, task: Task, rows, receipt: dict, now: datetime,
     previous = _prior_receipt_bytes(root, task, receipt_window=receipt_window, consume=True)
     if previous is not None:
         previous_digest = hashlib.sha256(previous).hexdigest()
-        archived = _working_root(root, task) / "receipt_history" / receipt_path.relative_to(
-            _working_root(root, task) / "receipts").with_suffix('') / f"{previous_digest}.json"
+        working = _working_root(root, task)
+        archived = working / "receipt_history" / receipt_path.relative_to(
+            working / "receipts").with_suffix('') / f"{previous_digest}.json"
         if archived.exists():
             if archived.read_bytes() != previous:
                 raise SourceError("receipt_history_corrupt", retry_after=0)
@@ -2397,9 +2465,14 @@ class _ScheduledStatus:
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='finmind-status')
         self.stop = threading.Event()
         self.pending = None
+        self.snapshot = None
         self.next_snapshot = 0.0
 
-    def _read(self, delegated):
+    def _read(self, delegated, snapshot=None, stamp=None):
+        if snapshot is not None:
+            with closing(snapshot):
+                snapshot.set_progress_handler(self.stop.is_set, 10000)
+                return _status_summary(snapshot, self.root, stamp, delegated)
         path = (self.root / 'queue.sqlite3').resolve()
         with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=.5)) as conn:
             conn.set_progress_handler(self.stop.is_set, 10000)
@@ -2412,13 +2485,25 @@ class _ScheduledStatus:
         if self.pending is not None and self.pending.done():
             try:
                 summary = self.pending.result()
+                accept_status_reader(connection, self.snapshot)
             except (OSError, sqlite3.Error, ValueError, RuntimeError, pa.ArrowException) as error:
                 print(json.dumps({'event': 'finmind_status_snapshot_deferred',
                                   'error_type': type(error).__name__}), flush=True)
             self.pending = None
+            self.snapshot = None
         now = time.monotonic()
         if self.pending is None and now >= self.next_snapshot:
-            self.pending = self.pool.submit(self._read, delegated)
+            stamp = _now()
+            snapshot = prepare_status_reader(connection, self.root / 'queue.sqlite3')
+            try:
+                self.pending = self.pool.submit(self._read, delegated, snapshot, stamp)
+            except BaseException:
+                if snapshot is not None:
+                    snapshot.close()
+                raise
+            if snapshot is not None:
+                self.pending.add_done_callback(lambda future: snapshot.close() if future.cancelled() else None)
+            self.snapshot = snapshot
             self.next_snapshot = now + 120
         next_task = (_next_task(connection, _now(), delegated=delegated)
                      if state == 'batch_complete' else None)

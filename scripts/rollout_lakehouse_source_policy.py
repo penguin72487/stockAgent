@@ -501,6 +501,23 @@ def require_drained_activities(checkpoint, active, *, resume_inactive=False):
 
 
 @contextmanager
+def worker_boundary(locks, deadline, **kwargs):
+    """Drain detached publishers before we reserve admission for a reload.
+
+    Maintenance on unrelated data needs only the existing publication
+    boundary. A service stop must also cover detached preparations.
+    """
+    if not locks or locks[0].name != 'activity-lease.lock':
+        raise ValueError('worker admission requires the canonical activity gate')
+    drain = locks[0].with_name('dataset-preparation.lock')
+    with publication_boundary([drain], deadline, on_wait=kwargs.get('on_wait')) as guard:
+        if not os.path.samestat(os.fstat(guard[drain]), drain.lstat()):
+            raise ValueError('dataset preparation fence changed')
+        with publication_boundary(locks, deadline, **kwargs) as descriptors:
+            yield descriptors
+
+
+@contextmanager
 def publication_boundary(locks, deadline, *, on_wait=None, admitted=None):
     """Acquire the complete boundary without parking unrelated owners.
 
@@ -710,7 +727,7 @@ def main(argv=None):
             if worker_code_identity() != original_code_identity:
                 raise ValueError('worker candidate changed before the authorized restart')
             activity_gate = Path(c['state_root'])/'activity-lease.lock'
-            boundary = publication_boundary([activity_gate], deadline) if args.drain_active_lease else nullcontext()
+            boundary = worker_boundary([activity_gate], deadline) if args.drain_active_lease else nullcontext()
             with boundary:
                 if worker_code_identity()!=original_code_identity or pid(OWNER)!=previous_pid:
                     raise ValueError('storage worker changed while draining its I/O')
@@ -749,7 +766,7 @@ def main(argv=None):
                 return False
             return True
 
-        with publication_boundary(locks, deadline, on_wait=observe_boundary_wait, admitted=admitted) as descriptors:
+        with worker_boundary(locks, deadline, on_wait=observe_boundary_wait, admitted=admitted) as descriptors:
             # Acquire every original boundary before stopping the worker.
             # A busy catalog cannot reserve the other owners while we wait.
             if worker_code_identity()!=original_code_identity:

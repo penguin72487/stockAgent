@@ -63,12 +63,12 @@ def test_known_closed_day_skips_stock_release_not_news():
     assert calls == 20 and done == NOW + timedelta(minutes=72)
 
 
-def test_releases_during_opening_pause_are_not_lost():
+def test_releases_during_opening_are_not_delayed():
     start = datetime(2026, 9, 30, 0, 10, tzinfo=UTC)
     done, pause, calls = finish(100, [event(start + timedelta(minutes=20), 50)], start=start,
                                protected=lambda _: True)
-    assert pause == 3000 and calls == 50
-    assert done == start + timedelta(minutes=140)
+    assert pause == 0 and calls == 50
+    assert done == start + timedelta(minutes=90)
 
 
 def test_zero_work_does_not_wait_for_tomorrow_and_invalid_rate_rejected():
@@ -102,8 +102,8 @@ def test_cached_boundaries_change_at_taipei_midnight_and_session_closure():
     events = [event(start + timedelta(minutes=5 * i), 1, period=0, session=True) for i in range(12)]
     done, pause, calls = finish(100, events, start=start, rate=10, protected=protected)
     # Two closed-day events are skipped; ten Oct 1 events consume capacity.
-    assert calls == 10 and pause == 3000
-    assert done == start + timedelta(hours=11, minutes=50)
+    assert calls == 10 and pause == 0
+    assert done == start + timedelta(hours=11)
     assert len(checks) == len(set(checks)) == 2
 
 

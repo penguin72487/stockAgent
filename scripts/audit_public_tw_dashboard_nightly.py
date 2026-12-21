@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 from downloader.artifact_io import atomic_write_json
 from scripts.watch_tw_public_publication_group import _latest_completed_taiex_session
-from scripts.observe_tw_day_trade_signal_phases import EXPECTED as FORMAL_MARKETS
+from scripts.observe_tw_day_trade_signal_phases import EXPECTED as FORMAL_MARKETS, PUBLIC_URL
 from scripts.tw_day_trade_guardian_evidence import PUBLIC_READBACK_CONTRACT, ROLLOVER_GUARD_START
 from scripts.tw_signal_phase_evidence import native_reference_heads
 
@@ -264,7 +264,7 @@ def main():
         # when today's genuine opening was empty. It is reported separately.
         control=date.fromisoformat(os.environ["STOCKAGENT_TW_UI_POSITIVE_SESSION"]).isoformat()
         command=[sys.executable,"-B",str(ROOT/"scripts/verify_tw_day_trade_dashboard_functions.py"),
-            "--url","https://penguin72487.dpdns.org/tw-day-trade/","--mode-count","8",
+            "--url",PUBLIC_URL,"--mode-count","8",
             "--expect-phase","close","--expect-preview",expected,"--detail-control-date",control,
             "--annual","--verify-assets","--require-complete","--output",str(path)]
         # Keep the flushed per-case evidence if the browser or unit reaches

@@ -67,6 +67,224 @@ class UnsafeSnapshotSymlink(SnapshotError):
         self.target = target
 
 
+# Exact prior release and retirement by the Yahoo owner on 2026-11-26.
+# Later heads fall back to the ordinary complete-workspace contract.
+_FX_OLD = ('yahoo-market-20261120T124723932222807Z-l0-penguin-9f907ee7921a0c3f',
+           '8d3f77e51a927d747bd58c031b1efe63699a78810ecec13fc2d71b466fddd1ab')
+_FX_ROOT = Path('/root/stockAgent/data_yahoo')
+_FX_COLD = Path('/srv/stockagent-packed')
+_FX_CONTROL = _FX_ROOT.parent / 'artifacts/operations/cross_source_download_inventory_2026-11-25'
+_FX_PIN = (Path('/var/lib/stockagent-packed-retention/research-pins/yahoo-fx-baseline-retirement')
+           / (_FX_OLD[1] + '.pin.json'))
+_FX_GRAPH = 'ab1aa19edf9ba46c3d3f45ac0b76a4c6ddd6e93b2b310242125b0e7a45c49c38'
+
+
+# A successful OpenBB writer removes one exhausted task's HTTP resume folder.
+# Reinstating its old response would poison a later request for the same URL.
+# Keep the old snapshot intact. Only the first request of a completed bill
+# is eligible here. Other subrequests and partial folders require their own proof.
+_OPENBB_RESUME_COLD = Path('/srv/stockagent-packed/.local-state/private-history')
+_OPENBB_RESUME_ROOT = Path('/root/stockAgent/data_openBB')
+_OPENBB_REQUEST = re.compile(
+    r'_state/request_checkpoints/congress_gov/([0-9a-f]{64})(?:/([0-9a-f]{64})\.json)?')
+
+
+def _openbb_finished_request(cold, source, dataset, expected, name, kind, *, published_ns=0):
+    """A positive named hint. Only the full inventory can consume this result."""
+    if (dataset != 'local-openbb' or source != _OPENBB_RESUME_ROOT
+            or cold != _OPENBB_RESUME_COLD or not isinstance(expected, tuple)
+            or len(expected) != 2 or not isinstance(expected[0], str)
+            or not expected[0].startswith('local-openbb-') or not isinstance(expected[1], str)
+            or not re.fullmatch('[0-9a-f]{64}', expected[1])):
+        return None
+    match = _OPENBB_REQUEST.fullmatch(name)
+    if not match or kind != ('file' if match[2] else 'directory'):
+        return None
+    import sqlite3
+    from datetime import datetime
+
+    task = match[1]
+    folder = name.rpartition('/')[0] if match[2] else name
+    database = source / '_state/openbb_archive.sqlite3'
+    def stable_db():
+        if (database.resolve(strict=True) != database
+                or not stat.S_ISREG(database.lstat().st_mode)
+                or any(os.path.lexists(str(database) + ext) for ext in ('-wal', '-shm', '-journal'))):
+            return None
+        return _source_stat(database.lstat())
+    try:
+        directory = source / folder
+        if (directory.parent.resolve(strict=True) != directory.parent
+                or os.path.lexists(directory)):
+            return None
+        stamp = stable_db()
+        if not stamp:
+            return None
+        # The PK probe uses no WAL/SHM creation, recovery, or write transaction.
+        with contextlib.closing(sqlite3.connect(database.as_uri() + '?mode=ro&immutable=1',
+                                               uri=True, timeout=0)) as db:
+            db.execute('PRAGMA query_only=ON')
+            db.execute('PRAGMA trusted_schema=OFF')
+            result = db.execute(
+                "SELECT scope_key,kwargs_json,output_path,updated_at FROM tasks WHERE task_id=? "
+                "AND endpoint='uscongress.bill_info' AND selected_provider='congress_gov' "
+                "AND active=1 AND status='success' AND rows=1", (task,)).fetchone()
+        if stamp != stable_db() or not result:
+            return None
+        scope, args, output, updated = result
+        if not re.fullmatch(r'https://api\.congress\.gov/v3/bill/[0-9]+/[a-z]+/[0-9]+\?format=json', scope):
+            return None
+        kwargs = {'bill_url': scope}
+        identity = {'schema': 1, 'endpoint': 'uscongress.bill_info', 'scope': scope, 'kwargs': kwargs}
+        if (json.loads(args) != kwargs or hashlib.sha256(json.dumps(
+                identity, sort_keys=True, separators=(',', ':')).encode()).hexdigest() != task):
+            return None
+        request = hashlib.sha256(scope.encode()).hexdigest()
+        if match[2] and request != match[2]:
+            return None
+        component = re.sub(r'[^A-Za-z0-9._=-]+', '_', scope).strip('._')[:100]
+        rel = f'data/uscongress/bill_info/{task[:2]}/{component}-{task[:16]}.parquet'
+        path = source / rel
+        if output not in (str(path), source.name + '/' + rel):
+            return None
+        with os.fdopen(open_readonly_no_symlinks(path), 'rb') as stream:
+            st = os.fstat(stream.fileno())
+            if not stat.S_ISREG(st.st_mode) or not 0 < st.st_size <= DEFAULT_LOOSE_FILE_THRESHOLD_BYTES:
+                return None
+            raw = stream.read(st.st_size + 1)
+            if len(raw) != st.st_size or _source_stat(st) != _source_stat(path.lstat()):
+                return None
+        from pyarrow.parquet import ParquetFile
+        page = ParquetFile(io.BytesIO(raw))
+        if page.metadata.num_rows != 1:
+            return None
+        row, = page.read(columns=['_scope_key', '_provider', '_openbb_endpoint', '_query_json',
+                                  '_retrieved_at', 'source_url', 'congress', 'type', 'number'],
+                         use_threads=False).to_pylist()
+        url = (f"https://api.congress.gov/v3/bill/{row['congress']}/"
+               f"{str(row['type']).lower()}/{row['number']}?format=json")
+        captured = datetime.fromisoformat(row['_retrieved_at'])
+        completed = datetime.fromisoformat(updated)
+        if (not (url == scope == row['_scope_key'] == row['source_url'])
+                or row['_openbb_endpoint'] != identity['endpoint'] or row['_provider'] != 'congress_gov'
+                or json.loads(row['_query_json']) != kwargs or not captured.tzinfo or not completed.tzinfo
+                or captured > completed or captured.timestamp() <= published_ns / 1e9):
+            return None
+        return {'first': folder + '/' + request + '.json', 'path': rel,
+                'sha256': hashlib.sha256(raw).hexdigest(), 'source_stat': _source_stat(st)}
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, OverflowError, ImportError):
+        return None
+
+
+def _guard_openbb_requests(source, requests, entries=None):
+    """The result must be a real member of this exact census and packed generations."""
+    for folder, proof in requests.items():
+        path = source / proof['path']
+        if ('prior_sha256' not in proof or os.path.lexists(source / folder)
+                or path.resolve(strict=True) != path or _source_stat(path.lstat()) != proof['source_stat']):
+            raise SnapshotError('OpenBB completed request result changed')
+        if entries is not None:
+            row = entries.lookup(proof['path'])
+            if (row is None or row.kind != 'file' or row.read_path is not None or row.virtual_base_member
+                    or row.source_stat != proof['source_stat'] or row.sha256 != proof['sha256'] or not row.storage):
+                raise SnapshotError('OpenBB completed request lacks an exact packed result')
+
+
+def _fx_control(path, digest):
+    from stockagent.data_sync.partitioned_publication_heads import _read
+    body, _ = _read(path, require_readonly=False, maximum=2**21)
+    if hashlib.sha256(body).hexdigest() != digest:
+        raise SnapshotError('Yahoo FX retirement control changed')
+    return body
+
+
+def _fx_pin_guard():
+    _fx_control(_FX_PIN, '2004a846b8c465f61fc176a16cc58725eb73efe2be6646e0949dd64048c0c980')
+
+
+def _fx_retirement(cold, source, dataset, expected):
+    if (dataset != 'yahoo-market' or expected != _FX_OLD or source != _FX_ROOT or cold != _FX_COLD):
+        return {}
+    try:
+        _fx_pin_guard()
+        _fx_control(_FX_CONTROL / 'fx-baseline-retirement.json',
+                    '38001cda3399a2ec16776748e16a0b71580ff3cbbb783b60e8d82b4104775275')
+        _fx_control(_FX_CONTROL / 'fx-post-retirement-readback.json',
+                    '3fcafce7ecf0dc1dfee338e8f23ad34cb125daab36b55fd027834268c957a9c0')
+        return json.loads(_fx_control(_FX_CONTROL / 'fx-baseline-retirement-plan.json',
+                          '9ce6d06e6f1f09316ec5b5d0f5bc04aaf831615e1d14ab67e9b583ae229ca50c'))['old_files']
+    except (OSError, SnapshotError):
+        return {}
+
+
+def _fx_omission(old, retired):
+    row = retired.get(old['path'])
+    return (row is not None and old.get('kind') == 'file' and old.get('sha256') == row['sha256']
+            and old.get('size') == row['stat']['size'])
+
+
+def _fx_verify_inventory(source, retired, entries):
+    """Bind both the original incremental generations and today's selected generations."""
+    from stockagent.data_sync.partitioned_publication_heads import _read, _verify_generation
+
+    fixed = set()
+    try:
+        for name, old in retired.items():
+            table = PurePosixPath(name).name
+            baseline = Path(old['generation']).relative_to(source).as_posix()
+            fixed.add(baseline)
+            fixed.update(Path(p).relative_to(source).as_posix() for p, _ in old['members'])
+            logical = name + '.source.json'
+            pointer = entries.lookup(logical)
+            raw, _ = _read(source / logical, require_readonly=False, maximum=16384)
+            record = json.loads(raw)
+            previous = record['preserved_legacy']
+            target = record['source_path']
+            if (pointer is None or pointer.kind != 'file' or not pointer.storage
+                    or pointer.sha256 != hashlib.sha256(raw).hexdigest() or pointer.size != len(raw)
+                    or record['contract'] != 'provider_working_parquet_reference_v1'
+                    or record['logical_name'] != table or previous['path'] != table
+                    or previous['sha256'] != old['sha256'] or previous['bytes'] != old['stat']['size']
+                    or not re.fullmatch(r'_working_incremental_v1/[a-f0-9]{24}/' + re.escape(table)
+                                        + r'\.manifest\.json\.parts/generation_[a-f0-9]{64}\.json', target)):
+                raise SnapshotError('Yahoo FX working reference differs from the sealed inventory')
+            archive = 'forex/' + target
+            if archive == baseline:
+                if (record['rows'] != old['rows'] or record['source_sha256'] != entries.lookup(archive).sha256
+                        or record['source_identity'] != dict(provider='yahoo', contract='local_working_migration_v1',
+                                                             migration_original_sha256=old['sha256'])):
+                    raise SnapshotError('Yahoo FX original generation differs from its reference')
+                continue
+            # A native writer may advance a working pointer. Keep the older
+            # migration generation, then verify the newer closure independently.
+            body, _ = _read(source / archive)
+            value = json.loads(body)
+            identity = dict(contract='provider_native_working_table_v1', root='data_yahoo', logical_name=table)
+            head = archive.split('.parts/')[0]
+            sha = hashlib.sha256(body).hexdigest()
+            canonical = hashlib.sha256(json.dumps({k: v for k, v in value.items() if k != 'manifest_sha256'},
+                sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
+            if (record['source_identity'] != identity or value['source_identity'] != identity
+                    or value['contract'] != 'ordered_row_parts_parquet_v1' or not value['members']
+                    or sha != record['source_sha256'] or record['rows'] != value['rows']
+                    or sum(member['rows'] for member in value['members']) != value['rows']
+                    or value['manifest_sha256'] != canonical or not archive.endswith('generation_' + canonical + '.json')
+                    or any(not re.fullmatch(re.escape(table) + r'\.manifest\.json\.parts/p_[0-9a-f]{64}_[0-9a-f]{32}\.parquet',
+                                            proof['path']) for proof in value['members'])):
+                raise SnapshotError('Yahoo FX successor generation is not bound to the native producer')
+            _verify_generation(value, head, archive, sha, len(body), entries)
+        proof = hashlib.sha256()
+        for name in sorted(fixed):
+            item = entries.lookup(name)
+            if (item is None or item.kind != 'file' or not item.storage or item.mode & 0o222):
+                raise SnapshotError('Yahoo FX migration member is absent or mutable')
+            proof.update(json.dumps([name, item.size, item.sha256], separators=(',', ':')).encode() + b'\n')
+        if proof.hexdigest() != _FX_GRAPH:
+            raise SnapshotError('Yahoo FX migration member graph changed')
+    except (OSError, AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise SnapshotError('Yahoo FX retirement no longer has a complete inventory') from exc
+
+
 class IncompleteIncrementalWorkspace(SnapshotError):
     """A few exact missing names are retry hints, not publication proof."""
 
@@ -1973,7 +2191,11 @@ def _hash_source_entry(source: Path, entry: _SourceEntry, *, native_d_io: bool =
     else:
         value = hashlib.sha256()
         with _open_source_entry(source, entry) as stream:
-            while block := stream.read(8 * 1024 * 1024):
+            # Most routed FinLab originals are only a few KiB. A buffered
+            # read reserves the requested length even when it returns less.
+            # Read to EOF and keep the usual descriptor + pathname fences.
+            window = max(8192, min(entry.size + 1, 8 * 1024 * 1024))
+            while block := stream.read(window):
                 value.update(block)
         digest = value.hexdigest()
     return digest
@@ -2028,11 +2250,14 @@ class _AdaptiveHashReader:
     def __init__(self, pool):
         self.pool = pool
         self.parallel_batches = 0
+        self.overlapped_members = self.serial_members = 0
 
     def map(self, read, members):
         if self.parallel_batches and len(members) > 1:
             self.parallel_batches -= 1
+            self.overlapped_members += len(members)
             return self.pool.map(read, members)
+        self.serial_members += len(members)
         started, cpu = time.monotonic(), time.thread_time()
         results = list(map(read, members))
         wait = time.monotonic() - started - (time.thread_time() - cpu)
@@ -2043,10 +2268,254 @@ class _AdaptiveHashReader:
         return results
 
 
+def _finlab_epoch(source):
+    """A local optimization only. Reboots and source remounts require cold matching."""
+    root = source.lstat()
+    if (not stat.S_ISDIR(root.st_mode) or source.resolve(strict=True) != source or
+            root.st_uid != os.geteuid() or root.st_mode & 0o022):
+        raise ValueError('FinLab generation root is redirected or shared')
+    boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    if not re.fullmatch('[0-9a-f-]{36}', boot):
+        raise ValueError('FinLab boot id')
+    value = ['finlab.generation.v1', boot, str(source), root.st_dev, root.st_ino]
+    return hashlib.sha256(json.dumps(value, separators=(',', ':')).encode()).digest(), root.st_dev
+
+
+def _finlab_token(entry, digest, root_device):
+    if entry.mode & 0o222:
+        return None
+    return _local_generation_token(entry, digest, root_device)
+
+
+def _openbb_token(entry, digest, root_device):
+    # Apply the fully routed OpenBB cache's generation check to exactly
+    # these two data trees. Never treat a mutable control as a data file.
+    if entry.mode & 0o222:
+        name = entry.path
+        if (entry.mode not in (0o600, 0o644) or entry.kind != 'file'
+                or not name.startswith(('data/', '_quarantine/')) or not name.endswith('.parquet')
+                or '\\' in name or '\x00' in name or any(s in ('', '.', '..') for s in name.split('/'))):
+            return None
+    return _local_generation_token(entry, digest, root_device)
+
+
+def _local_generation_token(entry, digest, root_device):
+    """An exact proof needs both a stable local generation and the pinned prior byte SHA."""
+    if (entry.atomic_json_control or entry.partitioned_head
+            or entry.read_path is not None or entry.virtual_base_member or not entry.source_stat
+            or entry.source_stat[0] != root_device or entry.source_stat[2] != entry.size
+            or not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest)):
+        return None
+    import struct
+    signature = struct.pack('<QQQqqH', *entry.source_stat, entry.mode)
+    return hashlib.sha256(signature + bytes.fromhex(digest) + entry.path.encode("utf-8", errors="surrogatepass")).digest()
+
+
+def _finlab_frame(epoch, next_tokens):
+    value = epoch + bytes(next_tokens)
+    return value + hashlib.sha256(value).digest()
+
+
+def _finlab_unframe(epoch, data):
+    if (len(data) < 96 or len(data) % 32 or data[:32] != epoch or
+            hashlib.sha256(memoryview(data)[:-32]).digest() != data[-32:]):
+        raise ValueError('FinLab generation data changed')
+    return frozenset(data[i:i + 32] for i in range(32, len(data) - 32, 32))
+
+
+class _FinLabGenerationHints:
+    """One replacement file under the FinLab tmpfs owner, no history and no storage authority."""
+    def __init__(self, source, checkpoint):
+        self.source = source
+        self.checkpoint = checkpoint
+        self.index = checkpoint.root / 'generation-hints-v1.bin'
+        self.epoch, self.device = _finlab_epoch(source)
+        self.pending = bytearray()
+        self.last_frame = None
+        self.tokens = frozenset()
+        self.reused = self.reused_bytes = 0
+        try:
+            info = checkpoint._metadata(self.index)
+            if info.st_size * 6 > volatile_growth_bytes() or stat.S_IMODE(info.st_mode) != 0o600:
+                return
+            with os.fdopen(os.open(self.index, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK), 'rb') as handle:
+                if not os.path.samestat(info, os.fstat(handle.fileno())):
+                    return
+                value = handle.read(info.st_size + 1)
+                if len(value) != info.st_size or _source_stat(self.index.lstat()) != _source_stat(info):
+                    return
+            self.tokens = _finlab_unframe(self.epoch, value)
+            self.last_frame = value[-32:]
+        except (OSError, ValueError, SnapshotError, MemoryError):
+            pass
+
+    def match(self, entry, prior):
+        return self._match_token(entry, prior, _finlab_token)
+
+    def _match_token(self, entry, prior, token):
+        if not self.tokens or prior is None or prior.get('size') != entry.size:
+            return False
+        digest = prior.get('sha256')
+        if token(entry, digest, self.device) not in self.tokens:
+            return False
+        # Check the live inode at use. The ordinary end-of-cohort fence still runs.
+        try:
+            info = (self.source / entry.path).lstat()
+        except OSError:
+            return False
+        if (not stat.S_ISREG(info.st_mode) or _source_stat(info) != entry.source_stat
+                or stat.S_IMODE(info.st_mode) != entry.mode or info.st_uid != os.geteuid()
+                or info.st_nlink != 1):
+            return False
+        entry.sha256 = digest
+        self.reused += 1
+        self.reused_bytes += entry.size
+        return True
+
+    def checked_rows(self, entries):
+        for entry in entries:
+            yield entry
+            if entry.kind == 'file':
+                self.observe(entry)
+
+    def observe(self, entry):
+        if self.pending is None:
+            return
+        try:
+            token = _finlab_token(entry, entry.sha256, self.device)
+            if token is not None:
+                if len(self.pending) % (512 * 1024) == 0 and volatile_growth_bytes() < 512 * 1024:
+                    self.pending = None
+                    return
+                self.pending.extend(token)
+        except (ValueError, OSError, MemoryError):
+            self.pending = None
+
+    def finish(self):
+        self.tokens = frozenset()
+        if not self.pending:
+            return
+        try:
+            size = len(self.pending) + 64
+            if _finlab_epoch(self.source)[0] != self.epoch or 3 * size > volatile_growth_bytes():
+                return
+            if os.path.lexists(self.index):
+                self.checkpoint._metadata(self.index)
+            frame = _finlab_frame(self.epoch, self.pending)
+            if frame[-32:] != self.last_frame:
+                with self.checkpoint.admit(self.checkpoint.root, size):
+                    atomic_write_bytes(self.index, frame, mode=0o600, durable=False)
+        except (ValueError, OSError, SnapshotError, MemoryError):
+            pass
+        finally:
+            self.pending = None
+
+
+def _openbb_route_root():
+    return Path('/dev/shm') / f'stockagent-openbb-source-census-{os.geteuid()}'
+
+
+class _OpenBBRouteBlocks:
+    """Bounded, restartable hash hints. Never a census, a donor or a publication.
+
+    The private tmpfs census owner serializes writers. Committed blocks have
+    fixed names (no per-attempt history), and a replacement is atomic. A
+    different ordering can only lower the hit rate. The prior SHA, path and
+    exact live generation are always checked before reusing a digest.
+    """
+    width = 8192
+
+    def __init__(self, source, checkpoint, dataset, base):
+        self.source, self.checkpoint = source, checkpoint
+        if (dataset != 'local-openbb' or source != _OPENBB_RESUME_ROOT
+                or not checkpoint.volatile_scope
+                or checkpoint.root != _openbb_route_root()
+                or not isinstance(base, tuple) or len(base) != 2
+                or not isinstance(base[0], str) or not base[0].startswith('local-openbb-')
+                or not isinstance(base[1], str) or not re.fullmatch('[0-9a-f]{64}', base[1])):
+            raise ValueError('not a pinned OpenBB checkpoint')
+        self.root_epoch, self.device = _finlab_epoch(source)
+        scope = json.dumps(['openbb.route.v2', dataset, base, checkpoint.volatile_scope,
+                            self.width], separators=(',', ':')).encode()
+        self.epoch = hashlib.sha256(self.root_epoch + scope).digest()
+        self.pending = bytearray()
+        self.tokens = frozenset()
+        self.reused = self.reused_bytes = self.visited = self.completed = 0
+        self.frames = {}
+        self.disabled = False
+
+    def _block(self, index):
+        key = hashlib.sha256(self.epoch + index.to_bytes(8, 'big')).digest()
+        return self.checkpoint.root / f'openbb-route-{index:08x}.bin', key
+
+    def match(self, entry, prior):
+        index, offset = divmod(self.visited, self.width)
+        self.visited += 1
+        if not offset:
+            self.tokens = frozenset()
+            path, key = self._block(index)
+            try:
+                info = self.checkpoint._metadata(path)
+                if (96 <= info.st_size <= self.width * 32 + 64
+                        and stat.S_IMODE(info.st_mode) == 0o600):
+                    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+                    with os.fdopen(os.open(path, flags), 'rb') as handle:
+                        if not os.path.samestat(info, os.fstat(handle.fileno())):
+                            return False
+                        value = handle.read(info.st_size + 1)
+                    if len(value) == info.st_size and _source_stat(path.lstat()) == _source_stat(info):
+                        self.tokens = _finlab_unframe(key, value)
+                        self.frames[index] = value[-32:]
+            except (OSError, ValueError, SnapshotError, MemoryError):
+                pass
+        return _FinLabGenerationHints._match_token(self, entry, prior, _openbb_token)
+
+    def record(self, entry):
+        """Called only after ordinary routing verified or hashed this row."""
+        if self.disabled:
+            return
+        index, offset = divmod(self.completed, self.width)
+        self.completed += 1
+        try:
+            token = _openbb_token(entry, entry.sha256, self.device)
+            if token is not None:
+                self.pending.extend(token)
+            if offset == self.width - 1:
+                self._seal(index)
+        except (OSError, ValueError, SnapshotError, MemoryError):
+            self.disabled = True
+            self.pending.clear()
+
+    def _seal(self, index):
+        if not self.pending:
+            return
+        path, key = self._block(index)
+        frame = _finlab_frame(key, self.pending)
+        self.pending.clear()
+        if self.frames.pop(index, None) == frame[-32:]:
+            return
+        if _finlab_epoch(self.source)[0] != self.root_epoch:
+            raise ValueError('OpenBB root changed')
+        if os.path.lexists(path):
+            self.checkpoint._metadata(path)
+        with self.checkpoint.admit(self.checkpoint.root, len(frame)):
+            atomic_write_bytes(path, frame, mode=0o600, durable=False)
+
+    def finish(self):
+        # Only the normal end of the routing loop may commit the tail.
+        if not self.disabled and self.visited == self.completed and self.pending:
+            try:
+                self._seal(self.completed // self.width)
+            except (OSError, ValueError, SnapshotError, MemoryError):
+                self.disabled = True
+        self.tokens = frozenset()
+
+
 def _publication_file_routes(source, entries, previous_files, *, previous,
                              file_chunk_bytes, file_chunking, loose_file_threshold_bytes,
                              native_d_io, content_reuse_sizes=frozenset(), previous_hint_lookup=None,
-                             retry_hint_lookup=None, source_seals=None, local_hash_pool=None, verified_sha=None):
+                             retry_hint_lookup=None, source_seals=None, local_hash_pool=None, verified_sha=None,
+                             generation_hints=None, finlab_summary=None, openbb_blocks=None):
     """Consume hints once, batching only files which require a complete hash.
 
     First-baseline small files still hash once while packing. Chunked files
@@ -2062,7 +2531,12 @@ def _publication_file_routes(source, entries, previous_files, *, previous,
         else:
             # Wait for the whole bounded batch before accepting its hints.
             # A failed open or changed source still rejects the publication.
+            # Atomic FinLab receipts can be replaced between census and open.
+            # Count their observed sizes once, on the one routing thread.
+            before = sum(e.size for e in members) if finlab_summary is not None else 0
             digests = list(local_hash_pool.map(partial(_hash_source_entry, source), members))
+            if finlab_summary is not None:
+                finlab_summary['logical_bytes'] += sum(e.size for e in members) - before
             for entry, digest in zip(members, digests, strict=True):
                 entry.sha256 = digest
         yield from (row[:4] + (True, row[4]) for row in pending)
@@ -2073,7 +2547,9 @@ def _publication_file_routes(source, entries, previous_files, *, previous,
             continue
         prior = hint(entry.path)
         retry = retry_hint_lookup(entry.path) if retry_hint_lookup is not None else None
-        if ((verified_sha is not None and verified_sha(entry))
+        if ((openbb_blocks is not None and openbb_blocks.match(entry, prior))
+                or (verified_sha is not None and verified_sha(entry))
+                or generation_hints is not None and generation_hints.match(entry, prior)
                 or source_seals is not None and (source_seals.match(entry, prior)
                     or retry is not None and retry is not prior and source_seals.match(entry, retry))):
             # A previous attempt can already own a sealed pack for this same
@@ -2096,7 +2572,15 @@ def _publication_file_routes(source, entries, previous_files, *, previous,
                           and (entry.atomic_json_control or entry.size < loose_file_threshold_bytes))
         route = (entry, prior, new_small_file, one_pass, retry)
         mode = None
-        if not new_small_file and not one_pass and not entry.atomic_json_control:
+        if (finlab_summary is not None and local_hash_pool is not None and not native_d_io
+                and entry.atomic_json_control and not new_small_file and prior is not None
+                and entry.read_path is None and entry.size <= 1024**2
+                and entry.path.startswith(('intraday/receipts/', 'intraday/attempts/',
+                                           'intraday/derived_minute/receipts/'))):
+            # The existing bounded JSON observer still opens, validates and
+            # parses every mutable receipt. No metadata-only acceptance.
+            mode = "local"
+        elif not new_small_file and not one_pass and not entry.atomic_json_control:
             if native_d_io and 0 <= entry.size <= MAX_NATIVE_HASH_MEMBER_BYTES:
                 from stockagent.data_sync.windows_cold_io import windows_path
                 if windows_path(_entry_read_path(source, entry)) is not None:
@@ -2219,6 +2703,64 @@ def _write_inventory(temporary: Path, entries: Iterable[_SourceEntry], *, progre
     if progress is not None:
         progress(completed)
     return observed.digest.hexdigest()
+
+
+class _InventoryReferenceCounts:
+    """Accumulate the final logical tree only, once per codec attempt."""
+
+    __slots__ = ("objects", "rows", "files", "logical", "complete")
+
+    def __init__(self):
+        self.objects: dict[str, dict[str, int]] = {}
+        self.rows = self.files = self.logical = 0
+        self.complete = False
+
+    def _add(self, digest, count):
+        usage = self.objects.get(digest)
+        if usage is None:
+            self.objects[digest] = {"file_count": 1, "logical_bytes": count}
+        else:
+            usage["file_count"] += 1
+            usage["logical_bytes"] += count
+
+    def observe(self, entries):
+        if self.complete or self.rows:
+            raise SnapshotError("inventory reference collector cannot be reused")
+        for entry in entries:
+            self.rows += 1
+            if entry.kind == "file":
+                if not entry.storage or not entry.sha256:
+                    raise SnapshotError(f"file was not assigned to a packed object: {entry.path}")
+                self.files += 1
+                self.logical += entry.size
+                extents = _storage_extents(entry.storage, entry.size)
+                if len(extents) == 1:
+                    self._add(*extents[0])
+                else:
+                    # Repeated chunk digests count once per file, but all bytes
+                    # remain visible to the manifest's positive object edges.
+                    per_file: dict[str, int] = {}
+                    for digest, count in extents:
+                        per_file[digest] = per_file.get(digest, 0) + count
+                    for digest, count in per_file.items():
+                        self._add(digest, count)
+            yield entry
+        self.complete = True
+
+    def require_complete(self, total):
+        if not self.complete or self.rows != total:
+            raise SnapshotError("incomplete inventory reference count")
+
+
+def _write_publication_inventory(temporary, entries, *, collect, **options):
+    # Never carry a partial count from the RAM attempt into a disk retry.
+    # This wraps the immutable codec after retained/virtual base merging.
+    refs = _InventoryReferenceCounts() if collect else None
+    rows = refs.observe(entries) if refs is not None else entries
+    digest = _write_inventory(temporary, rows, **options)
+    if refs is not None:
+        refs.require_complete(len(entries))
+    return digest, refs
 
 
 def _object_relpath(kind: str, digest: str, suffix: str) -> PurePosixPath:
@@ -3175,6 +3717,7 @@ def publish_packed_snapshot(
     staging_admission=None,
     staging_pack_budget=None,
     local_census_turn=None,
+    journal_preparation=None,
     census_checkpoint=None,
     volatile_finmind_metadata: bool = False,
     volatile_bybit_metadata: bool = False,
@@ -3610,11 +4153,18 @@ def publish_packed_snapshot(
     with (contextlib.ExitStack() as catalog_turn, contextlib.ExitStack() as publication_locks,
           contextlib.ExitStack() as retirement_admission):
         waiting = lambda: progress({'stage': 'waiting_D_publication_turn', 'acceptance': False}) if progress else None
+        before_head = None
+        if journal_preparation is not None:
+            if local_census_turn is not None:
+                raise SnapshotError('duplicate catalog preparation owner')
+            # Ordinary whole roots use the same durable journal without
+            # opting into resumable census, alias or generation privileges.
+            before_head = catalog_turn.enter_context(journal_preparation(waiting))
         public_catalog_turn = public_cex_observation and local_census_turn is not None
         if public_catalog_turn:
             # The per-operation journal is still exclusive. Leave the catalog
             # lease available during the source census and publish admission.
-            catalog_turn.enter_context(local_census_turn(waiting))
+            before_head = catalog_turn.enter_context(local_census_turn(waiting))
         census_before_D = private_partitioned_heads or local_census_turn is not None
         if census_before_D:
             # The census reads source data and temporary metadata. Every
@@ -3657,7 +4207,7 @@ def publish_packed_snapshot(
             # the private retention domain. Public D capacity work can proceed
             # while millions of local names are routed. Release the domain
             # locks before reacquiring the catalog turn and checking its identity.
-            catalog_turn.enter_context(local_census_turn(waiting))
+            before_head = catalog_turn.enter_context(local_census_turn(waiting))
         has_previous_head = any((sync_root / "heads" / dataset).glob("*.json"))
         guarded_previous = None
         if expected_incremental_base is not None:
@@ -3774,8 +4324,8 @@ def publish_packed_snapshot(
             # both to its one admitted RAM budget.
             previous_ram -= retained_ram
         retained_stage = _finmind_retained_stage() if retained_ram else None
-        # The validated inventory is path ordered. The dense publisher consumes two
-        # sequential scans. Keep random-access SQLite for cold or sparse lookups.
+        # The dense publisher uses a single ordered routing scan after validation.
+        # Keep random-access SQLite for cold or sparse lookups.
         if dense_prior and previous_ram and retained_stage is not None:
             previous_files = publication_locks.enter_context(_DensePreviousInventory(previous_ram, elastic=True))
         else:
@@ -3792,6 +4342,8 @@ def publish_packed_snapshot(
         previous_objects: dict[str, dict[str, Any]] = {}
         missing_base_objects: list[dict[str, Any]] = []
         previous_cex_staging = 0
+        retired_fx = {}
+        consumed_bills = {}
         if frozen_prefixes:
             from stockagent.data_sync.finmind_history_reader import carries_fixed_history
             if not has_previous_head or not carries_fixed_history(sync_root, guarded_previous, finmind_history_anchor_sha256):
@@ -3826,7 +4378,16 @@ def publish_packed_snapshot(
                 # the routing index. No routing can use it before the final
                 # row, object counts and byte totals have all passed.
                 if split_frozen:
-                    _index_frozen_previous(previous.manifest,previous_rows,previous_files,virtual_base,frozen_prefixes)
+                    # Only the unfrozen partition is required on the live volume.
+                    # Compare while each row is already decoded for validation.
+                    if require_previous_files_present:
+                        with contextlib.closing(entries.ordered_path_kinds()) as live:
+                            prior_missing = _index_frozen_previous(
+                                previous.manifest, previous_rows, previous_files, virtual_base,
+                                frozen_prefixes, live=live)
+                    else:
+                        _index_frozen_previous(previous.manifest, previous_rows, previous_files,
+                                               virtual_base, frozen_prefixes)
                 else:
                     _validate_and_index_inventory(previous.manifest, previous_rows, previous_files)
             else:
@@ -3844,6 +4405,10 @@ def publish_packed_snapshot(
                 # comparison, not a second payload read or restore. Explicit
                 # retained originals are already bound by their own contract.
                 retained_names = set(retained_source_files.names) if retained_source_files is not None else set()
+                if (dataset == 'yahoo-market' and not merge_previous_missing_files and not excluded
+                        and included is None and maximum_file_bytes is None and retained is None
+                        and repack_exact_manifest_sha256 is None and not recover_missing_base_objects):
+                    retired_fx = _fx_retirement(sync_root, source, dataset, expected_incremental_base)
                 # The whole-root daily refresh may combine the immutable old
                 # inventory with new E files, without reading the old payload.
                 # Unsupported contracts still use the strict previous-file
@@ -3861,11 +4426,18 @@ def publish_packed_snapshot(
                     and previous.manifest['source'].get('snapshot_root_name') == source.name)
                 if frozen_prefixes and not allow_union:
                     raise SnapshotError('FinMind historical prefixes do not match the enrolled previous inventory')
-                missing = []
+                missing = prior_missing if split_frozen and require_previous_files_present else []
+                consumed_scope = (dataset == 'local-openbb' and private_observation_cohort
+                    and require_previous_files_present and not merge_previous_missing_files
+                    and not alias_mode and not frozen_prefixes and retained is None and included is None
+                    and maximum_file_bytes is None and repack_exact_manifest_sha256 is None
+                    and not recover_missing_base_objects and expected_incremental_base is not None
+                    and previous.manifest['source'].get('snapshot_root_name') == source.name
+                    and previous.manifest['source'].get('selection', {}).get('private_observation_cohort') is True)
                 base_has_links = bool(previous.manifest['source']['symlinks']) if split_frozen else False
                 # A partial compare may finish before the last live row. Close
                 # its SQLite cursor before the portable inventory sort uses DDL.
-                if require_previous_files_present or not split_frozen:
+                if not split_frozen:
                     with (contextlib.closing(iter(entries)) as current_iter,
                           contextlib.closing(iter(previous_files)) as indexed_previous):
                         comparison = indexed_previous
@@ -3885,6 +4457,23 @@ def publish_packed_snapshot(
                             while current_entry is not None and current_entry.path < old_path:
                                 current_entry = next(current_iter, None)
                             same_path = current_entry is not None and current_entry.path == old_path
+                            if consumed_scope and not same_path:
+                                # Only a fully consumed folder and its single original request.
+                                # An extra child, an unmatched directory or an arbitrary JSON stays blocked.
+                                if old['kind'] == 'directory':
+                                    proof = _openbb_finished_request(sync_root, source, dataset,
+                                        expected_incremental_base, old_path, 'directory',
+                                        published_ns=previous.manifest['hlc']['physical_ns'])
+                                    if proof:
+                                        consumed_bills[old_path] = proof
+                                        continue
+                                elif old['kind'] == 'file':
+                                    proof = consumed_bills.get(old_path.rpartition('/')[0])
+                                    if proof and proof['first'] == old_path and old['size'] > 0:
+                                        proof['prior_sha256'] = old['sha256']
+                                        continue
+                            if retired_fx and not same_path and _fx_omission(old, retired_fx):
+                                continue
                             if same_path and current_entry.kind != old['kind'] and allow_union:
                                 raise SnapshotError('incremental workspace changes a previous path type: ' + old_path)
                             base_has_links = base_has_links or old.get('kind') == 'symlink'
@@ -3899,6 +4488,9 @@ def publish_packed_snapshot(
                                 missing.append((old_path, old['kind']))
                 if len(virtual_base) and (base_has_links or before['symlinks']):
                     raise SnapshotError('incremental base merge with symlinks needs its own restore contract')
+                for folder, proof in consumed_bills.items():
+                    if len(missing) < 3 and ('prior_sha256' not in proof or entries.lookup(proof['path']) is None):
+                        missing.append((folder, 'directory'))
                 if missing:
                     raise IncompleteIncrementalWorkspace(missing)
             if (previous.manifest['source'].get('selection', {}).get('retained_source_contract')
@@ -4078,6 +4670,26 @@ def publish_packed_snapshot(
         loose_work = None
         small_pack_work = None
         source_seals = None
+        generation_hints = None
+        openbb_blocks = None
+        if (dataset == 'local-openbb' and previous is not None and private_observation_cohort
+                and sync_root == _OPENBB_RESUME_COLD and not d_primary_native_blob_reads
+                and repack_exact_manifest_sha256 is None and local_census_turn is not None
+                and census_checkpoint is not None and census_checkpoint.memory_checkpoint is not None
+                and not before.get('routed_source_hashes') and expected_incremental_base):
+            try:
+                openbb_blocks = _OpenBBRouteBlocks(source, census_checkpoint.memory_checkpoint,
+                                                   dataset, expected_incremental_base)
+            except (AttributeError, ValueError, OSError, SnapshotError, MemoryError):
+                pass
+        local_hash_pool = finlab_summary = None
+        if (volatile_scope is not None and source == Path(__file__).resolve().parents[2] / 'data_finlab'
+                and census_checkpoint.root == Path('/dev/shm') / f'stockagent-finlab-source-census-{os.geteuid()}'
+                and sync_root in _NATIVE_IMMUTABLE_ROOTS and previous is not None):
+            try:
+                generation_hints = _FinLabGenerationHints(source, census_checkpoint)
+            except (AttributeError, OSError, ValueError, SnapshotError, MemoryError):
+                pass  # A cache miss always falls back to the native reader.
         source_hash_reused_files = source_hash_reused_bytes = 0
         routed_receipts_reused = 0
         last_progress = 0.0
@@ -4108,8 +4720,17 @@ def publish_packed_snapshot(
                               'producer_seal_reused_bytes': source_seals.reused_bytes}
                              if source_seals is not None else {}),
                           **({'routed_receipts_reused': routed_receipts_reused} if routed_receipts_reused else {}),
-                          **({'source_hash_reused_files': source_hash_reused_files,
-                              'source_hash_reused_bytes': source_hash_reused_bytes}
+                          **({'generation_reused_files': generation_hints.reused,
+                              'generation_reused_bytes': generation_hints.reused_bytes}
+                             if generation_hints is not None else {}),
+                          **({'finlab_loaded_generation_tokens': len(generation_hints.tokens),
+                              'finlab_serial_hash_reads': local_hash_pool.serial_members,
+                              'finlab_overlapped_hash_reads': local_hash_pool.overlapped_members}
+                             if finlab_summary is not None else {}),
+                          **({'source_hash_reused_files': source_hash_reused_files + (generation_hints.reused if generation_hints else 0)
+                                                         + (openbb_blocks.reused if openbb_blocks else 0),
+                              'source_hash_reused_bytes': source_hash_reused_bytes + (generation_hints.reused_bytes if generation_hints else 0)
+                                                         + (openbb_blocks.reused_bytes if openbb_blocks else 0)}
                              if cache_routed_hashes or verified_file_overrides else {}),
                           "new_objects": len(newly_installed_hashes), "acceptance": False})
         def install_pack(temporary, item, *, source_reader=None, volatile_pack=False):
@@ -4143,7 +4764,6 @@ def publish_packed_snapshot(
                 and repack_exact_manifest_sha256 is None and retained is None):
             from stockagent.data_sync.source_seals import open_source_seals
             source_seals = open_source_seals(publication_locks, source)
-        local_hash_pool = None
         if (private_partitioned_heads and dataset == "finmind-free" and previous is not None
                 and repack_exact_manifest_sha256 is None and not d_primary_native_blob_reads):
             # Overlap ext4 reads for already-routed small files. New files
@@ -4155,6 +4775,15 @@ def publish_packed_snapshot(
               and repack_exact_manifest_sha256 is None and not d_primary_native_blob_reads):
             local_hash_pool = _AdaptiveHashReader(publication_locks.enter_context(
                 ThreadPoolExecutor(max_workers=4, thread_name_prefix='openbb-source-hash')))
+        elif (dataset == 'finlab-research' and source.name == 'data_finlab'
+              and generation_hints is not None and private_observation_cohort
+              and entries.large_publication and repack_exact_manifest_sha256 is None
+              and not d_primary_native_blob_reads and retained is None):
+            # Ordered merge and commit stay single-owner. Only unresolved
+            # local reads overlap, and only after real I/O stalls are measured.
+            finlab_summary = before
+            local_hash_pool = _AdaptiveHashReader(publication_locks.enter_context(
+                ThreadPoolExecutor(max_workers=4, thread_name_prefix='finlab-source-hash')))
         retry_installs = set()
         ordered = entries.in_publication_order() if entries.large_publication else entries
         if before.get('resume_legacy_finmind_census'):
@@ -4218,6 +4847,7 @@ def publish_packed_snapshot(
                 previous_hint_lookup=previous_hint_lookup,
                 retry_hint_lookup=retry_hint_lookup,
                 source_seals=source_seals, local_hash_pool=local_hash_pool,
+                generation_hints=generation_hints, finlab_summary=finlab_summary, openbb_blocks=openbb_blocks,
                 verified_sha=verified_sha if resume_hashes or verified_file_overrides else None):
             censused_size = entry.size
             # Paths are unique and each hint is consumed once. Release its old
@@ -4307,11 +4937,15 @@ def publish_packed_snapshot(
                      _source_pack_directory(entry.path) if pack_layout == SOURCE_DIRECTORY_PACK_LAYOUT
                      else entry.path, pack_buckets))
                 if not reused else None))
+            if openbb_blocks is not None:
+                openbb_blocks.record(entry)
             routed_files += 1
             if not new_small_file:
                 completed_files += 1
                 completed_bytes += entry.size
             report("routing_and_hashing")
+        if openbb_blocks is not None:
+            openbb_blocks.finish()
         report("routing_and_hashing", force=True, phase_completed=routed_files, phase_total=before['files'])
         if sparse is not None and (repack_sparse_members_only or changed_file_count
                                    or before['files'] != previous.manifest['source']['files']):
@@ -4624,7 +5258,12 @@ def publish_packed_snapshot(
         observed_heads_digest = hashlib.sha256()
         observed_digest = hashlib.sha256()
         observed_logical_bytes = 0
-        for entry_index, entry in enumerate(entries, 1):
+        # The frozen FinMind union below replaces the intermediate digest.
+        # Keep census integrity, the physical fences and the final digest.
+        joined_fingerprint = (private_atomic_json_controls and frozen_prefixes
+                              and len(virtual_base) and entries.spilled)
+        sealed_rows = entries.checked_census_rows() if joined_fingerprint else entries
+        for entry_index, entry in enumerate(sealed_rows, 1):
             if entry.kind == "file" and (not entry.sha256 or not entry.storage):
                 raise SnapshotError(
                     f"file was not assigned to a packed object: {entry.path}"
@@ -4651,11 +5290,22 @@ def publish_packed_snapshot(
             if entry_index % 1024 == 0:
                 report("verifying_complete_file_storage", phase_completed=entry_index,
                        phase_total=len(entries))
+        if consumed_bills:
+            _guard_openbb_requests(source, consumed_bills, entries)
+            observed = sorted((p['first'], p['prior_sha256'], p['path'], p['sha256'])
+                              for p in consumed_bills.values())
+            metadata = {**(metadata or {}), 'openbb_completed_bill_requests_v1': json.dumps({
+                'previous': previous.manifest_sha256, 'requests': len(observed),
+                'sha256': hashlib.sha256(_canonical_json_bytes(observed)).hexdigest()}, sort_keys=True)}
+        if retired_fx:
+            _fx_verify_inventory(source, retired_fx, entries)
         if recovered_sqlite_sha256 is not None:
             image = entries.lookup('snapshot.sqlite3')
             if image is None or image.sha256 != recovered_sqlite_sha256:
                 raise SnapshotError('recovered SQLite source differs from its original backup receipt')
-        if private_atomic_json_controls:
+        if joined_fingerprint:
+            before['logical_bytes'] = observed_logical_bytes
+        elif private_atomic_json_controls:
             # Retain the ORIGINAL portable scan_tree ABI, including its walk
             # order. A metadata-only ordered pass uses sealed sizes/targets,
             # never a second current-source observation or a weaker fingerprint.
@@ -4663,14 +5313,14 @@ def publish_packed_snapshot(
             portable = hashlib.sha256()
             report("computing_portable_cohort_fingerprint", force=True,
                    phase_completed=0, phase_total=len(entries))
-            for ordinal, entry in enumerate(entries.in_census_order()):
-                if type(entry.census_order) is not int or entry.census_order != ordinal:
+            for ordinal, (seal_order, seal_kind, seal_path, seal_size, seal_target) in enumerate(entries.portable_census_columns()):
+                if type(seal_order) is not int or seal_order != ordinal:
                     raise SnapshotError('observed cohort lost its complete census order')
-                kind = {'file': 'F', 'directory': 'D', 'symlink': 'L'}[entry.kind]
-                extra = entry.target or ''
-                portable.update(kind.encode('ascii') + b'\0' + entry.path.encode('utf-8', errors='surrogateescape') + b'\0')
-                portable.update(str(entry.size if entry.kind == 'file' else 0).encode('ascii')
-                                + b'\0' + extra.encode('utf-8', errors='surrogateescape') + b'\n')
+                seal_tag = {'file': 'F', 'directory': 'D', 'symlink': 'L'}[seal_kind]
+                seal_extra = seal_target or ''
+                portable.update(seal_tag.encode('ascii') + b'\0' + seal_path.encode('utf-8', errors='surrogateescape') + b'\0')
+                portable.update(str(seal_size if seal_kind == 'file' else 0).encode('ascii')
+                                + b'\0' + seal_extra.encode('utf-8', errors='surrogateescape') + b'\n')
                 if (ordinal + 1) % 1024 == 0:
                     report("computing_portable_cohort_fingerprint", phase_completed=ordinal + 1,
                            phase_total=len(entries))
@@ -4700,14 +5350,22 @@ def publish_packed_snapshot(
                    phase_completed=0, phase_total=len(entries))
             def inventory_progress(completed):
                 report("committing_complete_inventory", phase_completed=completed, phase_total=len(entries))
-            def install_inventory(temporary, digest):
+            def install_inventory(temporary, digest, refs):
                 relative = _object_relpath("inventories", digest, ".jsonl.gz")
                 size = temporary.stat().st_size
                 present = _install_immutable_object(sync_root, temporary, sync_root / relative,
                                                     expected_sha256=digest, **install_options)
-                return digest, relative, size, present
+                return digest, relative, size, present, refs
 
             options = {'progress': inventory_progress} if progress is not None else {}
+            # The common unchanged publication exits before building a manifest.
+            # Avoid creating a digest table for it. Metadata-only changes with
+            # unchanged payload totals are counted after the no-op decision.
+            options['collect'] = (
+                previous is None or bool(changed_file_count)
+                or before['files'] != previous.manifest['source']['files']
+                or before['logical_bytes'] != previous.manifest['source']['logical_bytes']
+            )
             if dataset == 'tw-paper-journal-objects' and 'paper_cas_pending_v1' in staging_rules:
                 options['verify_journal_addresses'] = True
             can_stage_in_ram = bool(census_ram or (staging_admission is not None and entries.spilled))
@@ -4721,7 +5379,7 @@ def publish_packed_snapshot(
                     with tempfile.TemporaryDirectory(dir=ram, prefix='stockagent-source-inventory-') as directory:
                         temporary = Path(directory)/'inventory.gz'
                         try:
-                            digest = _write_inventory(temporary, entries, maximum_encoded_bytes=limit, **options)
+                            digest, refs = _write_publication_inventory(temporary, entries, maximum_encoded_bytes=limit, **options)
                         except _InventoryStagingLimit:
                             ram_limit_reached = True
                         except OSError as error:
@@ -4729,7 +5387,7 @@ def publish_packed_snapshot(
                                 raise
                             ram_limit_reached = True
                         else:
-                            return install_inventory(temporary, digest)
+                            return install_inventory(temporary, digest, refs)
                     report("committing_complete_inventory", force=True,
                            phase_completed=0, phase_total=len(entries))
 
@@ -4739,24 +5397,26 @@ def publish_packed_snapshot(
                     space = (staging_admission(staging_root, entries.serialized_rows_bound())
                              if staging_admission is not None else contextlib.nullcontext())
                     with space as batch_E_growth:
-                        digest = _write_inventory(temporary, entries, **options)
+                        digest, refs = _write_publication_inventory(temporary, entries, **options)
                 except CapacityDeferred as error:
                     if can_stage_in_ram and not ram_limit_reached:
                         error.details['workspace_phase'] = 'committing_complete_inventory'
                     raise
-                return install_inventory(temporary, digest)
+                return install_inventory(temporary, digest, refs)
             finally:
                 temporary.unlink(missing_ok=True)
 
         if retained is None and not len(virtual_base):
-            inventory_sha, inventory_relpath, inventory_bytes, inventory_already_present = commit_inventory()
+            inventory_sha, inventory_relpath, inventory_bytes, inventory_already_present, refs = commit_inventory()
 
         if observed_cohort:
             report("verifying_observation_cohort_stability", force=True,
                    phase_completed=0, phase_total=len(entries))
             def cohort_progress(completed):
                 report("verifying_observation_cohort_stability", phase_completed=completed, phase_total=len(entries))
-            _guard_observation_cohort(source, entries, selected_root,
+            # Fold next-run evidence into the final authoritative generation check.
+            physical_rows = generation_hints.checked_rows(entries) if generation_hints is not None else entries
+            _guard_observation_cohort(source, physical_rows, selected_root,
                 **({'close_links': close_links} if close_links else {}),
                 **({'progress': cohort_progress} if progress is not None else {}))
             for name, original in close_links.items():
@@ -4799,7 +5459,7 @@ def publish_packed_snapshot(
         if retained is not None:
             physical_counts = {key: before[key] for key in ('files', 'directories', 'symlinks', 'logical_bytes')}
             _merge_retained_source_files(entries, before, retained)
-            inventory_sha, inventory_relpath, inventory_bytes, inventory_already_present = commit_inventory()
+            inventory_sha, inventory_relpath, inventory_bytes, inventory_already_present, refs = commit_inventory()
             # The merge changes only the logical inventory. Check the original
             # physical cohort again after metadata commit, plus its cold base.
             if observed_cohort:
@@ -4820,7 +5480,7 @@ def publish_packed_snapshot(
             _merge_virtual_base(entries, before, virtual_base)
             if isinstance(virtual_base, _FrozenHistorySpool):
                 virtual_base.close()
-            inventory_sha, inventory_relpath, inventory_bytes, inventory_already_present = commit_inventory()
+            inventory_sha, inventory_relpath, inventory_bytes, inventory_already_present, refs = commit_inventory()
             if observed_cohort:
                 _guard_merged_observation_cohort(source, entries, selected_root, physical_total, report)
             else:
@@ -4884,28 +5544,29 @@ def publish_packed_snapshot(
             # Transport does not read mutable source bytes. A no-op must not
             # retain global publication locks through external scan requests.
             publication_locks.close()
+            if generation_hints is not None:
+                generation_hints.finish()
             _notify_packed_publication(sync_root, dataset, defer_scan=defer_scan, retry_full=True)
             return previous
 
         wall_time_ns, stamp, snapshot_id = _packed_version_identity(sync_root,dataset,publisher_node,inventory_sha,
             max_clock_skew_seconds=max_clock_skew_seconds,require_objects=not recover_missing_base_objects)
-        object_usage: dict[str, dict[str, int]] = {}
+        # Counts are provisional through every source fence and the no-op
+        # decision. Only then may the complete set drive reference publication.
         report("counting_inventory_object_references", force=True,
                phase_completed=0, phase_total=len(entries))
-        for entry_index, entry in enumerate(entries, 1):
-            if entry.kind == "file" and entry.storage:
-                per_file: dict[str, int] = {}
-                for digest, count in _storage_extents(entry.storage, entry.size):
-                    per_file[digest] = per_file.get(digest, 0) + count
-                for digest, count in per_file.items():
-                    usage = object_usage.setdefault(digest, {"file_count": 0, "logical_bytes": 0})
-                    usage["file_count"] += 1
-                    usage["logical_bytes"] += count
-            if entry_index % 1024 == 0:
-                report("counting_inventory_object_references", phase_completed=entry_index,
-                       phase_total=len(entries))
+        if refs is None:
+            refs = _InventoryReferenceCounts()
+            for entry_index, _ in enumerate(refs.observe(entries), 1):
+                if entry_index % 1024 == 0:
+                    report("counting_inventory_object_references", phase_completed=entry_index,
+                           phase_total=len(entries))
+        refs.require_complete(len(entries))
+        if (refs.files, refs.logical) != (before["files"], before["logical_bytes"]):
+            raise SnapshotError("inventory file totals changed before reference commitment")
+        object_usage = refs.objects
         report("counting_inventory_object_references", force=True,
-               phase_completed=len(entries), phase_total=len(entries))
+               phase_completed=refs.rows, phase_total=len(entries))
         unique_objects: dict[str, dict[str, Any]] = {}
         for digest, usage in object_usage.items():
             original = created_objects.get(digest) or previous_objects.get(digest)
@@ -5074,11 +5735,20 @@ def publish_packed_snapshot(
         }
         head_path = sync_root / "heads" / dataset / f"{publisher_node}.json"
         _ensure_shared_packed_directory(sync_root, head_path.parent)
+        # Immutable objects and their manifest may be staged off the
+        # activity gate. Rejoin before archiving. The source and pin
+        # fences must still be checked after archival, just before replace.
+        if before_head is not None:
+            before_head()
         archived_head = _archive_d_primary_head(sync_root, head_path)
         if selected_root is not None and _source_stat(source.lstat())[:2] != selected_root:
             raise SnapshotError("selected snapshot source directory was replaced before commit")
         if source_guard is not None:
             source_guard()
+        if consumed_bills:
+            _guard_openbb_requests(source, consumed_bills)
+        if retired_fx:
+            _fx_pin_guard()
         atomic_write_json(head_path, head)
         published = ResolvedSnapshot(
             manifest=manifest,
@@ -5092,6 +5762,8 @@ def publish_packed_snapshot(
         ) + (() if inventory_already_present else (inventory_relpath.as_posix(),))
         if archived_head is not None:
             scan_paths += (archived_head,)
+    if generation_hints is not None:
+        generation_hints.finish()
     _notify_packed_publication(sync_root, dataset, new_object_paths=scan_paths,
                                new_manifest_paths=(manifest_relpath.as_posix(),), defer_scan=defer_scan)
     return published
@@ -5213,7 +5885,7 @@ def _retained_inventory_entry(row):
 
 
 class _DensePreviousInventory:
-    """Ordered, immutable scratch for the second and third pass of a dense private refresh.
+    """Ordered, immutable scratch for routing after a dense private refresh.
 
     The original full validation and ordering checks run before exposing any hints.
     Charge the frames to the existing previous-inventory allowance. Only one decoded
@@ -5337,12 +6009,17 @@ class _FrozenHistorySpool:
         self._stream.close()
 
 
-def _index_frozen_previous(manifest, rows, current, retained, prefixes):
+def _index_frozen_previous(manifest, rows, current, retained, prefixes, *, live=None):
     """Validate one full ordered stream and record each previous path once."""
     roots = frozenset(prefixes)
     children = tuple(prefix+'/' for prefix in prefixes)
     batch = []
+    missing = []
+    mismatch = None
+    entry = next(live, None) if live is not None else None
+
     def route(row):
+        nonlocal entry, mismatch
         name = row['path']
         if name in roots or name.startswith(children):
             batch.append(_retained_inventory_entry(row))
@@ -5350,9 +6027,22 @@ def _index_frozen_previous(manifest, rows, current, retained, prefixes):
                 retained.extend(batch)
                 batch.clear()
             return False
+        if live is not None:
+            while entry is not None and entry[0] < name:
+                entry = next(live, None)
+            if entry is None or entry[0] != name:
+                if len(missing) < 3:
+                    missing.append((name, row['kind']))
+            elif entry[1] != row['kind'] and mismatch is None:
+                mismatch = name
         return True
-    _validate_and_index_inventory(manifest,rows,current,select=route)
+
+    _validate_and_index_inventory(manifest, rows, current, select=route)
     retained.extend(batch)
+    # A corrupt final row or count must still abort before any routing.
+    if mismatch is not None:
+        raise SnapshotError('incremental workspace changes a previous path type: ' + mismatch)
+    return missing
 
 
 def _validate_and_index_inventory(manifest, values, index, *, select=None):
@@ -6418,7 +7108,7 @@ def _materialize_regular_files(
 
 def _materialize_indexed_files(sync_root, manifest, entries, destination_for, *,
                                 d_primary_native_blob_reads, d_primary_native_pack_reads,
-                                durable, on_copy, durability_queue, consume_file=None):
+                                durable, on_copy, durability_queue, consume_file=None, receipt_directory=None):
     """One byte-copy engine for complete trees and bounded flat staging.
 
     Callers first validate the entire fixed release and prepare their own path
@@ -6498,7 +7188,7 @@ def _materialize_indexed_files(sync_root, manifest, entries, destination_for, *,
         item = objects[object_sha]
         object_path = _read_object_path(sync_root, str(item["relpath"]), "object relpath")
         with _native_pack_source(object_path, item, enabled=d_primary_native_pack_reads) as source, \
-                zipfile.ZipFile(source, mode="r") as archive:
+                (receipt_directory or zipfile.ZipFile)(source, mode="r") as archive:
             if (manifest['archive'].get('new_pack_layout') == SOURCE_DATASET_PACK_LAYOUT
                     and int(item.get('file_count', MAX_PACK_MEMBERS + 1)) <= MAX_PACK_MEMBERS):
                 # Streaming repacks group old reads for HDD efficiency. Their
@@ -7307,6 +7997,9 @@ def _merge_virtual_base(entries, summary, virtual_base):
     entries.extend(virtual_base)
     entries.sort(key=lambda entry: entry.path)
     try:
+        if entries.spilled:
+            summary.update(entries.portable_union_summary())
+            return
         entries.require_directory_parents()
     except ValueError as error:
         raise SnapshotError(str(error)) from error

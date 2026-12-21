@@ -42,7 +42,7 @@ from scripts.download_finlab_history import (  # noqa: E402
 )
 from scripts.download_finlab_intraday import (  # noqa: E402
     _attempt_checked_this_cycle, _checked_this_cycle, _partition_paths, _priority_scope_path,
-    _stored_receipt, fetch_partition,
+    _stored_receipt, fetch_partition, _index_partitions,
     reconcile_stored_tick_unit, fetch_partitions, initialize_intraday_worker,
 )
 from scripts.derive_finlab_minute import derive_partition  # noqa: E402
@@ -66,9 +66,6 @@ from stockagent.data.finlab_quota_policy import (  # noqa: E402
     publication_recheck_delay,
 )
 from stockagent.data.finlab_transport import HTTP_COUNTERS, validate_prefetch_sdk  # noqa: E402
-from scripts.check_outside_tw_opening_resource_window import (  # noqa: E402
-    WINDOW_START, WINDOW_END, evaluate as opening_admission,
-)
 from stockagent.data.partitioned_parquet import source_exists  # noqa: E402
 from stockagent.data import polars_io as source_pl  # noqa: E402
 
@@ -1287,16 +1284,6 @@ def sync_market(root: Path, public_root: Path, *, start: date, end: date,
                     return False
             except (ValueError, TypeError):
                 raise ValueError("invalid FinLab source cooldown receipt") from None
-        # A drain pass can straddle 08:00. Admission only at service startup
-        # cannot protect 08:20 when a long-lived owner is already running.
-        # Leave the full SDK retry/timeout runway; verified holidays keep going.
-        local = boundary.astimezone(TAIPEI)
-        protection_start = (datetime.combine(local.date(), WINDOW_START) - timedelta(minutes=10)).time()
-        if protection_start <= local.time().replace(tzinfo=None) < WINDOW_END:
-            if not opening_admission(boundary, minimum_runway_minutes=10,
-                                     official_calendar_root=public_root)["allowed"]:
-                state = "opening_window_yield"
-                return False
         minute_blocked = False
         if source_kind == "tw_tick" and enforce_minute_priority and boundary >= general_recheck_at:
             admission_clock = time.monotonic()
@@ -1358,7 +1345,7 @@ def sync_market(root: Path, public_root: Path, *, start: date, end: date,
                 and general_admission.get('actionable_pending') == 0):
             # A bounded interactive stock check may run when general work is
             # blocked rather than actionable. Minute priority, scheduled quota
-            # reserve, source cooldown, opening and disk guards still apply.
+            # reserve, source cooldown and disk guards still apply.
             allowed = True
         if not allowed:
             state = "waiting_required_general_data"
@@ -1749,8 +1736,10 @@ def sync_market(root: Path, public_root: Path, *, start: date, end: date,
             quota_window.requested()
             window_requests += 1
             sent_at = time.monotonic()
-            future = pool.apply_async(range_fetch, (root, f"{source_kind}:{symbol}", target_days),
-                                      {"now": datetime.now(UTC)})
+            kwargs = {"now": datetime.now(UTC)}
+            if range_fetch is fetch_partitions:
+                kwargs["_handoff"] = True
+            future = pool.apply_async(range_fetch, (root, f"{source_kind}:{symbol}", target_days), kwargs)
             futures[future] = (symbol, target_days, sent_at)
             inflight_partitions += len(target_days)
             inflight_windows = len(futures)
@@ -1802,6 +1791,9 @@ def sync_market(root: Path, public_root: Path, *, start: date, end: date,
                 if futures and not ready:
                     time.sleep(0.05)
 
+        # Match the existing bounded wave. Workers never contend for the E
+        # capacity lease or open a per-stock SQLite transaction.
+        sealed = []
         for symbol, target_days, result in completed():
             transport = result.get("http", {})
             for field in HTTP_COUNTERS:
@@ -1855,6 +1847,11 @@ def sync_market(root: Path, public_root: Path, *, start: date, end: date,
             # unrequested suffix. Keep the pre-wave frontier until every
             # planned day has a durable outcome; never skip that suffix.
             cohort_remaining -= len(reported)
+            if range_fetch is fetch_partitions:
+                receipts = {(r["parquet_path"], r.get("sha256"), r.get("parquet_size_bytes"))
+                            for item in outcomes if (r := item.get("receipt")) and "parquet_path" in r}
+                sealed.extend(s for s in result.get("_sealed", ())
+                              if (str(s.path.relative_to(root)), s.sha256, s.identity[2]) in receipts)
             inflight_partitions -= len(target_days)
             if len(reported) != len(target_days) and state == "batch_limit":
                 state = "incomplete_window_result"
@@ -1863,6 +1860,8 @@ def sync_market(root: Path, public_root: Path, *, start: date, end: date,
                   f"{sum('receipt' in outcome for outcome in outcomes)}/{len(target_days)} persisted", flush=True)
             checkpoint()
         persist_source_backoff()
+        if sealed:
+            _index_partitions(root, sealed)
         # A near-floor replan leaves state batch_limit so the outer loop can
         # reconcile completed receipts and select bounded single-day work.
         return cohort_remaining == 0 and state not in {
@@ -1927,9 +1926,6 @@ def sync_market(root: Path, public_root: Path, *, start: date, end: date,
             if due:
                 if pending_daytrade_priority(root, now=boundary):
                     state = "priority_handoff"
-                elif not opening_admission(boundary, minimum_runway_minutes=10,
-                                           official_calendar_root=public_root)["allowed"]:
-                    state = "opening_window_yield"
                 elif source_backoff_until and boundary < datetime.fromisoformat(source_backoff_until):
                     state = "source_rate_limited"
                 elif (futures_workspace_only or time.monotonic() - priority_capacity_checked_at >= 60) and (
@@ -2443,7 +2439,7 @@ def main() -> int:
     print(json.dumps({key: value for key, value in summary.items() if key != "symbols"},
                      ensure_ascii=False, sort_keys=True), flush=True)
     if args.priority_only and summary["state"] in {
-            "capacity_deferred", "priority_handoff", "opening_window_yield", "source_rate_limited",
+            "capacity_deferred", "priority_handoff", "source_rate_limited",
             "waiting_required_general_data", "waiting_required_minutes", "priority_catalog_incomplete",
             "priority_catalog_unavailable", "quota_margin_reached", "disk_reserve_reached"}:
         return 75

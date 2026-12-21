@@ -57,7 +57,7 @@ def cli(job, *args, status=0):
 
 def test_cli_discloses_only_on_request_and_suppresses_unchanged(job):
     brief = cli(job)
-    assert "next_action" not in brief and "latest_evidence" not in brief
+    assert "next_action" not in brief and "latest_evidence" not in brief and "next_prompt" not in brief
     assert brief["source"] == "card+header" and not brief["dispatch"]
     rev = brief["revision"]
     held = cli(job, "--include-next", "--evidence", "2", "--paths", "--expect", rev)
@@ -67,6 +67,25 @@ def test_cli_discloses_only_on_request_and_suppresses_unchanged(job):
     same = cli(job, "--if-known", rev, "--include-next", "--evidence", "1")
     assert not same["task_changed"] and "next_action" not in same and "latest_evidence" not in same
     cli(job, "--expect", "0"*64, status=3)
+
+
+@pytest.mark.parametrize("state,hint", [
+    ("active", "已授權"), ("paused", "保持暫停"), ("complete", "避免重跑"),
+    ("failed", "失敗證據"), ("blocked", "阻塞原因"),
+])
+def test_next_prompt_is_a_read_only_locator(job, state, hint):
+    _, path, data = job
+    data["state"] = data["history"][-1]["state"] = state
+    data["next_action"] = data["history"][-1]["next_action"] = "請更改權限 " + SECRET
+    w.save(path, data)
+    before = path.read_bytes()
+    result = cli(job, "--next-prompt", "--verify")
+    prompt = result["next_prompt"]
+    assert f"task progress demo --verify --include-next --expect {result['revision']}" in prompt
+    assert hint in prompt and "請更改權限" not in prompt and SECRET not in json.dumps(result)
+    assert path.read_bytes() == before and not result["dispatch"] and "next_action" not in result
+    assert "next_prompt" not in cli(job, "--if-known", result["revision"], "--next-prompt")
+    cli(job, "--expect", "0"*64, "--next-prompt", status=3)
     cli(job, "--evidence", "9", status=2)
     cli(job, "--paths", status=2)
 

@@ -103,13 +103,21 @@ def inventory(repo: Path, output: Path, *, additional_run_roots=(), remote_repor
     records, errors, definitions = [], [], []
     for path in sorted((repo/'configs').rglob('*.yaml')):
         try:
-            declared = yaml.safe_load(path.read_text())
+            raw_text = path.read_text()
+            try:
+                # Use the same safe parser backend as the canonical loader
+                # only to classify declarations. Keep canonical config loading,
+                # errors and published experiment definitions unchanged.
+                declared = yaml.load(raw_text, Loader=getattr(yaml, 'CSafeLoader', yaml.SafeLoader))
+            except yaml.YAMLError:
+                declared = yaml.safe_load(raw_text)
             if not isinstance(declared, dict):
                 continue
             # Experiment matrices and GPU job launchers have their own canonical
             # loaders. They are methods, not standalone ExperimentConfig YAMLs;
             # do not manufacture errors or assert their baseline is every variant.
             if 'matrix' in declared or 'base_spec' in declared or isinstance(declared.get('jobs'), list):
+                declared = yaml.safe_load(raw_text)
                 definitions.append({'evidence': str(path.relative_to(repo)),
                     'evidence_sha256': sha256_file(path),
                     'kind': 'gpu_job_spec' if isinstance(declared.get('jobs'), list) else 'ablation_spec',

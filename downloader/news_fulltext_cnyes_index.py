@@ -1385,6 +1385,105 @@ class PublicIndexRowsCache:
         return rows
 
 
+# These are the base tables of the status-only aggregate statements.
+# Do not extend this invalidation rule to acquisition, policy, gaps or clocks.
+_STATUS_DEPENDENCIES = {
+    'history_heads': ('cnyes_history_scope_heads',),
+    'history_work': ('cnyes_history_retained_work',),
+    'index': ('cnyes_public_index_heads', 'cnyes_public_index_observations'),
+    'priority': ('cnyes_history_original_priority_pages', 'cnyes_history_page_heads',
+                 'cnyes_history_equal_day_recovery_heads', 'queue_settings',
+                 'cnyes_history_unproven_pages', 'cnyes_history_page_observations',
+                 'cnyes_history_page_ID_references', 'bulk_page_evidence'),
+}
+
+
+class _OwnerStatusRows(PublicIndexRowsCache):
+    """Replace total_changes only for this connection's fixed status query."""
+
+    def __init__(self, owner, scope, versions, schema, triggers):
+        super().__init__()
+        self._owner = owner
+        self._scope = scope
+        self._versions = versions
+        self._schema = schema
+        self._triggers = triggers
+        self._temp_schema = None
+        self._enabled = True
+
+    def _revision(self, db):
+        revision = super()._revision(db)
+        if db is not self._owner or not self._enabled:
+            return revision
+        _, _, main, temp, _ = revision
+        if main != self._schema:
+            self._enabled = False
+            return revision
+        if temp != self._temp_schema:
+            # Dispatch may install independent TEMP triggers later. Reject a
+            # removed/replaced watcher or any shadowing table/view.
+            if (self._triggers != _status_triggers(db) or
+                    any(row[0] in {t.lower() for t in _STATUS_DEPENDENCIES[self._scope]} for row in
+                        db.execute("SELECT lower(name) FROM sqlite_temp_master WHERE type IN ('table','view')"))):
+                self._enabled = False
+                return revision
+            self._temp_schema = temp
+        # A tuple cannot equal the integer total_changes after a fallback.
+        return ((self._scope, self._versions[self._scope]), *revision[1:])
+
+
+def _status_triggers(db):
+    return tuple(tuple(row) for row in db.execute(
+        "SELECT name,sql FROM sqlite_temp_master WHERE type='trigger' "
+        "AND name GLOB 'news_heartbeat_v1_*' ORDER BY name"))
+
+
+def install_owner_status_caches(queue):
+    """Install once before dispatch starts, never from a read-only status call.
+
+    The queue owner can change millions of unrelated dispatch counters. Observe
+    only the input tables of each expensive aggregate. Invalidation is monotonic:
+    an ignored/rolled-back statement can cost one extra read but can never
+    produce a stale hit. No durable schema, counters or queue state are written.
+    """
+    db = queue.db
+    if type(db) is not sqlite3.Connection or db.in_transaction:
+        return
+    versions = {name: 0 for name in _STATUS_DEPENDENCIES}
+
+    def invalidate(scope):
+        versions[scope] += 1
+
+    try:
+        if _status_triggers(db):
+            return
+        db.create_function('news_heartbeat_dirty_v1', 1, invalidate)
+        db.execute('SAVEPOINT news_heartbeat_watch_v1')
+        try:
+            for scope, tables in _STATUS_DEPENDENCIES.items():
+                for table in tables:
+                    for op in ('INSERT', 'UPDATE', 'DELETE'):
+                        name = f'news_heartbeat_v1_{table}_{op}'
+                        db.execute(f'CREATE TEMP TRIGGER {name} BEFORE {op} ON main.{table} '
+                                   f"BEGIN SELECT news_heartbeat_dirty_v1('{scope}'); END")
+            schema = db.execute('PRAGMA main.schema_version').fetchone()[0]
+            triggers = _status_triggers(db)
+        except BaseException:
+            db.execute('ROLLBACK TO news_heartbeat_watch_v1')
+            raise
+        finally:
+            db.execute('RELEASE news_heartbeat_watch_v1')
+    except sqlite3.Error:
+        # Legacy/custom SQLite owners keep the existing full revision check.
+        return
+    queue._cnyes_public_index_rows_cache = _OwnerStatusRows(db, 'index', versions, schema, triggers)
+    queue._cnyes_priority_progress_cache = _OwnerStatusRows(db, 'priority', versions, schema, triggers)
+    # The two head counts share invalidation, but have different SQL and keys.
+    queue._cnyes_history_rows = tuple(
+        _OwnerStatusRows(db, scope, versions, schema, triggers)
+        for scope in ('history_heads', 'history_work', 'history_heads'))
+
+
 def progress(db, source, *, owner_start_epoch=None, now_epoch=None, activity='inactive', rows_cache=None):
     if not source or not getattr(source,'cnyes_index_api',''):
         return {'enabled':False,'article_bodies_accepted_by_index':0}

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import ContextVar
 import fcntl
 import hashlib
 import json
@@ -20,6 +22,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from stockagent.data_sync import semantic_link_promotion, source_repack_bloat, staged_head_capacity_relief, stream_repack, workspace_volume
+from stockagent.data_sync.immutable_replication import open_readonly_no_symlinks
 from stockagent.data_sync.cold_primary import _check_d_primary_mount
 from stockagent.data_sync.dataset_migration import private_history_root
 from stockagent.data_sync.dataset_version_layout import version_policy
@@ -834,19 +837,65 @@ def prior_published(root: Path, row: dict) -> bool:
     return False
 
 
+_RECEIPT_ROWS = ContextVar("source_local_retirement_rows", default=None)
+
+
+@contextmanager
+def retirement_receipt_turn():
+    """Only scheduling projections, never pins, heads, journals or delete authority."""
+    token = _RECEIPT_ROWS.set({})
+    try:
+        yield
+    finally:
+        _RECEIPT_ROWS.reset(token)
+
+
+def _copy_receipt_row(row):
+    # Every field is scalar except the two small, scalar-only bindings.
+    return {k: v.copy() if isinstance(v, dict) else v for k, v in row.items()}
+
+
+def _receipt_generation(path):
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
+            or info.st_mode & 0o022 or info.st_size > 1024**2):
+        return None
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mode, info.st_mtime_ns, info.st_ctime_ns)
+
+
 def discover_pending_retirements(root: Path) -> list[dict]:
     """Only receipts produced by the streamed repacker can authorize this path."""
     result = []
-    for directory in sorted(root.iterdir()):
-        if directory.is_symlink() or not directory.is_dir():
+    cache = _RECEIPT_ROWS.get()
+    pending_cache = {}
+    # Always enumerate E names; in-place edits do not touch parent timestamps.
+    with os.scandir(root) as entries:
+        directories = sorted(Path(e.path) for e in entries if e.is_dir(follow_symlinks=False))
+    for directory in directories:
+        if directory.is_symlink():
             continue
-        receipts = list(directory.glob('*.json'))
+        try:
+            with os.scandir(directory) as children:
+                receipts = [Path(child.path) for child in children if child.name.endswith('.json')]
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
+            continue
         if len(receipts) > 256:
             continue
         for path in receipts:
-            if path.is_symlink() or not re.fullmatch(r'[a-f0-9]{64}\.json', path.name):
+            if not re.fullmatch(r'[a-f0-9]{64}\.json', path.name):
                 continue
             try:
+                before = _receipt_generation(path) if cache is not None else None
+                if before is None and path.is_symlink():
+                    continue
+                previous = cache.get(path) if before is not None else None
+                if previous and previous[0] == before:
+                    if len(pending_cache) < 4096:
+                        pending_cache[path] = previous
+                    if previous[1] <= time.time():
+                        result.append(_copy_receipt_row(previous[2]))
+                    continue
+                next_epoch = 0
                 value = json.loads(path.read_text())
                 if not isinstance(value, dict):
                     continue
@@ -902,9 +951,17 @@ def discover_pending_retirements(root: Path) -> list[dict]:
                     row['shared_historical_content'] = True
                 if value.get('private') is True:
                     row['private'] = True
+                if before is not None:
+                    if before != _receipt_generation(path):
+                        continue  # Changed during parsing. Let the next observation read the new generation.
+                    if len(pending_cache) < 4096 and (type(next_epoch) is int or math.isfinite(next_epoch)):
+                        pending_cache[path] = (before, next_epoch, _copy_receipt_row(row))
                 result.append(row)
             except (OSError, ValueError, TypeError):
                 continue
+    if cache is not None:
+        cache.clear()
+        cache.update(pending_cache)
     # Give the largest newly superseded source a turn first: its source bytes
     # are an upper bound, not a promise of reclaimable encoded bytes. The
     # individual owner still checks actual shared objects, heads and pins.
@@ -1315,42 +1372,134 @@ def _fixed_pair_retirement(root, row, *, cold=Path('/srv/stockagent-packed')):
                 'retry_after_epoch': time.time()+60, 'execution_sha256': RETIRE_IMPLEMENTATION_SHA256}
 
 
-def _sole_member_generation(directories):
-    """Identify both sole files, including their names, without reading payloads."""
+def _scheduled_signature(info):
+    """Same identity as stream_repack._signature for opened or enumerated controls."""
+    return [info.st_dev, info.st_ino, info.st_mode, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns, info.st_nlink]
+
+
+def _sole_member_generation(directories, expected):
+    """List the exact observed directories, rejecting redirected ancestors."""
     result = []
-    for directory in directories:
-        with os.scandir(directory) as children:
-            files = (child for child in children if child.name.endswith('.json'))
-            only = next(files, None)
-            if only is None or next(files, None) is not None:
+    for directory, signature in zip(directories, expected, strict=True):
+        fd = open_readonly_no_symlinks(directory)
+        try:
+            if _scheduled_signature(os.fstat(fd)) != signature or not stat.S_ISDIR(signature[2]):
                 return None
-            signature = stream_repack._signature(Path(only.path))
-            if not stat.S_ISREG(signature[2]) or signature[-1] != 1:
-                return None
-            result.append((only.name, signature))
+            with os.scandir(fd) as children:
+                files = (child for child in children if child.name.endswith('.json'))
+                only = next(files, None)
+                if only is None or next(files, None) is not None:
+                    return None
+                member = _scheduled_signature(only.stat(follow_symlinks=False))
+                if not stat.S_ISREG(member[2]) or member[-1] != 1:
+                    return None
+                result.append((only.name, member))
+        finally:
+            os.close(fd)
     return result
 
 
-def _empty_history_namespace(stage, authority, name, expected, heads, batch_heads=None):
+def _scheduled_control(directory, member, *, read=True):
+    """Bind the actual nonblocking FD to the observed generation even on a cache hit."""
+    name, signature = member
+    fd = open_readonly_no_symlinks(directory/name)
+    try:
+        if (not stat.S_ISREG(signature[2]) or signature[-1] != 1
+                or _scheduled_signature(os.fstat(fd)) != signature):
+            raise SnapshotError('scheduled control changed before observation')
+        if not read:
+            return
+        with os.fdopen(fd, 'rb', closefd=False) as stream:
+            data = stream.read()
+        if len(data) != signature[3] or _scheduled_signature(os.fstat(fd)) != signature:
+            raise SnapshotError('scheduled control changed during observation')
+        return data
+    finally:
+        os.close(fd)
+
+
+def _resolve_scheduled_singleton(authority, name, directories, members):
+    """Validate a single observed D head for scheduling, never for deletion.
+
+    _sole_member_generation already listed both directories and checked the
+    sole files' types and link counts. Read the exact names once. Keep the
+    packed reader's schema, canonical name, time, checksum and HLC fences.
+    The caller re-lists both directories and re-stats the files afterwards.
+    """
+    from stockagent.data_sync import packed_snapshots as packed
+
+    (head_name, _), (manifest_name, _) = members
+    head = json.loads(_scheduled_control(directories[0], members[0]).decode('utf-8'))
+    if not isinstance(head, dict):
+        return None
+    stamp = packed.HLC.from_mapping(head.get('hlc', {}))
+    if (int(head.get('schema_version', -1)) != packed.PACKED_HEAD_SCHEMA_VERSION
+            or validate_slug(str(head.get('dataset', '')), 'head dataset') != name
+            or head_name != validate_slug(str(head.get('node_id', '')), 'head node_id') + '.json'
+            or stamp.physical_ns - time.time_ns() > packed.DEFAULT_MAX_CLOCK_SKEW_SECONDS * 1_000_000_000):
+        return None
+    manifest_path = directories[1]/manifest_name
+    if packed._path_under(authority, str(head.get('manifest_relpath', '')), 'manifest relpath') != manifest_path:
+        return None
+    digest = packed._validate_hash(head.get('manifest_sha256'), 'manifest SHA-256')
+    data = _scheduled_control(directories[1], members[1])
+    if hashlib.sha256(data).hexdigest() != digest:
+        return None
+    manifest = json.loads(data.decode('utf-8'))
+    if (not isinstance(manifest, dict) or packed._validate_manifest(manifest) != stamp
+            or manifest.get('dataset') != name or manifest.get('snapshot_id') != head.get('snapshot_id')
+            or manifest.get('snapshot_id') != manifest_path.stem):
+        return None
+    return {'snapshot_id': manifest['snapshot_id'], 'manifest_sha256': digest}
+
+
+def _warm_scheduled_members(directories, previous):
+    # An opened control is also its own identity probe. No second pathname lookup.
+    before, members, sole = previous
+    for directory, prior, member in zip(directories, before, members, strict=True):
+        fd = open_readonly_no_symlinks(directory)
+        try:
+            if _scheduled_signature(os.fstat(fd)) != prior:
+                return None
+            with os.scandir(fd) as children:
+                files = (entry for entry in children if entry.name.endswith('.json'))
+                only = next(files, None)
+                if (only is None or next(files, None) is not None
+                        or only.name != member[0] or not only.is_file(follow_symlinks=False)):
+                    return None
+                _scheduled_control(directory, member, read=False)
+        finally:
+            os.close(fd)
+    return sole
+
+
+def _empty_history_namespace(stage, authority, name, expected, heads, batch_heads=None, *, primary=None):
     from stockagent.data_sync import superseded_repack_history
     from stockagent.data_sync.packed_object_placement import regular_document
     key = (authority,name)
     if key not in heads:
         directories = (authority/'heads'/name,authority/'manifests'/name)
-        before = [stream_repack._signature(d) for d in directories]
-        if not all(stat.S_ISDIR(info[2]) for info in before):
-            return False
-        # Only the validated singleton D head is reusable, inside this bounded
-        # batch. Every selection re-lists both namespaces, checks the two
-        # files and directories and independently walks the E journals below.
-        members = _sole_member_generation(directories) if batch_heads is not None else None
         previous = batch_heads.pop(key, None) if batch_heads is not None else None
-        if previous and members and previous[:2] == (before, members):
-            sole = previous[2]
+        if previous:
+            before, members, _ = previous
+            sole = _warm_scheduled_members(directories, previous)
         else:
-            sole = superseded_repack_history._sole_current_head(authority,name)
-            if sole and members and _sole_member_generation(directories) != members:
+            before = [stream_repack._signature(d) for d in directories]
+            if not all(stat.S_ISDIR(info[2]) for info in before):
+                return False
+            # Only the validated singleton D head is reusable, inside this bounded
+            # batch. Every selection re-lists both namespaces, checks the two
+            # files and directories and independently walks the E journals below.
+            members = _sole_member_generation(directories, before) if batch_heads is not None else None
+            if batch_heads is None:
+                sole = superseded_repack_history._sole_current_head(authority,name)
+            elif members is None:
                 sole = None
+            else:
+                sole = _resolve_scheduled_singleton(authority, name, directories, members)
+                if sole and _sole_member_generation(directories, before) != members:
+                    sole = None
         heads[key] = sole if before==[stream_repack._signature(d) for d in directories] else None
         if members and heads[key] and len(batch_heads) < 4096:
             batch_heads[key] = (before, members, sole)
@@ -1363,8 +1512,17 @@ def _empty_history_namespace(stage, authority, name, expected, heads, batch_head
         if directory.is_symlink() or not directory.is_dir():
             return False
         for journal in directory.glob('*retirement*.json'):
-            if not journal.name.startswith('retirement-plan-') and regular_document(journal).get('state') != 'completed':
+            if journal.name.startswith('retirement-plan-'):
+                continue
+            capture = primary is not None and journal == stage/'retirement.json'
+            if capture:
+                signature = stream_repack._signature(journal)
+            state = regular_document(journal)
+            if state.get('state') != 'completed':
                 return False
+            if capture:
+                # Only this same call consumes the result. Re-open every journal on every pass.
+                primary.append((signature, state))
     return True
 
 
@@ -1384,10 +1542,13 @@ def completed_head_only_sweep(root,row,heads,prior,*,cold=Path('/srv/stockagent-
             return None
         stage = root.parent/'stream-source-repack-v1'/name/old
         authority = cold/'.local-state/private-history' if row.get('private') is True else cold
-        if not _empty_history_namespace(stage,authority,name,head,heads,batch_heads):
+        primary = []
+        if not _empty_history_namespace(stage,authority,name,head,heads,batch_heads,primary=primary):
             return None
         journal = stage/'retirement.json'
-        stamp = regular_document(journal)
+        if len(primary) != 1:
+            return None
+        journal_signature, stamp = primary[0]
         sha = stamp.get('plan_sha256')
         if (stamp.get('contract')!=repack_retirement.CONTRACT or stamp.get('state')!='completed'
                 or stamp.get('dataset')!=name or stamp.get('old_manifest_sha256')!=old
@@ -1398,6 +1559,8 @@ def completed_head_only_sweep(root,row,heads,prior,*,cold=Path('/srv/stockagent-
         if plan.resolve(strict=True)!=plan:
             return None
         signatures = [stream_repack._signature(p) for p in (journal,plan)]
+        if signatures[0] != journal_signature:
+            return None
         token = stream_repack._identity({'dataset':name,'old':old,'head':head,'plan':sha,'files':signatures})
         if token!=prior:
             full = repack_retirement.load_journal(journal)

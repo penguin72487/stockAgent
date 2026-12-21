@@ -14,11 +14,6 @@ from downloader.finmind_us_calendar import cash_session_close
 TZ = us.NEW_YORK
 
 
-def test_production_permission_reason_does_not_include_native_text():
-    error = ValueError("This API token does not have production permission: fixture-private")
-    assert us.marketdata_login_failure(error) == "production_marketdata_permission_rejected"
-
-
 def contracts(*codes):
     items = [
         SimpleNamespace(exchange=sj.Exchange.NYSE, code=code, region=sj.Region.US, security_type="STK")
@@ -175,47 +170,6 @@ def test_installed_native_sdk_decodes_us_reply_fields_before_parquet():
     assert raw["bid_price"].null_count() == 2
 
 
-def test_closed_schedule_returns_before_native_login_or_creds(tmp_path, monkeypatch):
-    control = tmp_path / "control"
-    us.record_marketdata_access(control, "production_marketdata_permission_rejected")
-    retained = (control / "marketdata_access.json").read_bytes()
-    monkeypatch.setattr(us, "schedule_reason", lambda _: "us_regular_session")
-    monkeypatch.setattr(sj, "Shioaji", lambda **_: pytest.fail("broker login during market hours"))
-    root = tmp_path / "data"
-    assert us.main(["--output-dir", str(root), "--control-dir", str(tmp_path / "control")]) == 0
-    assert not root.exists()
-    assert json.loads((tmp_path / "control/scheduler.json").read_text())["state"] == "us_regular_session"
-    assert (control / "marketdata_access.json").read_bytes() == retained
-    access = json.loads(retained)
-    assert access["read_only"] and not access["market_data_response_verified"]
-
-
-def test_parent_records_native_exit_without_reopening_a_broker_slot(tmp_path, monkeypatch):
-    monkeypatch.setattr(sj, "Shioaji", lambda **_: pytest.fail("native failure reporter must stay offline"))
-    assert us.main(["--control-dir", str(tmp_path), "--native-exit", "139"]) == 0
-    report = json.loads((tmp_path / "scheduler.json").read_text())
-    assert (report["state"], report["reason"], report["signal"]) == ("failed", "native_process_signal", 11)
-    assert report["scheduler"] == us.SCHEDULER
-    assert datetime.fromisoformat(report["next_check_at_utc"]) > datetime.fromisoformat(
-        report["observed_at_utc"]
-    )
-
-
-def test_deferral_keeps_the_native_timer_due_time(tmp_path, monkeypatch):
-    def deferred(_args):
-        raise us.Deferred("production_marketdata_login_BadRequestError")
-
-    monkeypatch.setattr(us, "scheduled_run", deferred)
-    assert us.main(["--control-dir", str(tmp_path)]) == 75
-    report = json.loads((tmp_path / "scheduler.json").read_text())
-    next_check, eligible = us.next_wakes(datetime.fromisoformat(report["observed_at_utc"]))
-    assert report["state"] == "deferred"
-    assert report["scheduler"] == us.SCHEDULER
-    assert report["reason"] == "production_marketdata_login_BadRequestError"
-    assert report["next_check_at_utc"] == next_check.isoformat()
-    assert report["next_eligible_timer_at_utc"] == (eligible.isoformat() if eligible else None)
-
-
 def test_ambiguous_empty_requires_positive_control_and_quota(monkeypatch):
     budget = object.__new__(us.QuoteBudget)
     budget.api = SimpleNamespace(contracts=SimpleNamespace(get=lambda *a, **kw: object()))
@@ -326,7 +280,7 @@ def test_region_and_symbol_punctuation_are_preserved_and_market_cannot_cross(tmp
         assert db.execute("SELECT COUNT(*) FROM contracts WHERE current=1").fetchone()[0] == 2
 
 
-def test_production_reader_fetches_all_sessions_resumes_pages_and_never_refetches(tmp_path, monkeypatch):
+def test_collection_mechanics_on_fixture_fetch_all_sessions_resume_and_never_refetch(tmp_path, monkeypatch):
     observed = datetime(2026, 10, 28, 2, tzinfo=UTC)
     ns = int(datetime(2026, 10, 27, 14, 0, tzinfo=UTC).timestamp()) * 1_000_000_000
 
@@ -340,16 +294,6 @@ def test_production_reader_fetches_all_sessions_resumes_pages_and_never_refetche
             self.contracts = contracts("BRK.A").contracts
             self.contracts.get = lambda code, **kwargs: SimpleNamespace(code=code, **kwargs)
             self.calls = []
-            self.logout_count = 0
-
-        def set_event_callback(self, cb):
-            pass
-
-        def login(self, *, api_key, secret_key, subscribe_trade):
-            assert api_key == "fixture" and secret_key == "fixture" and subscribe_trade is False
-
-        def logout(self):
-            self.logout_count += 1
 
         def usage(self):
             return SimpleNamespace(bytes=10, limit_bytes=1000)
@@ -366,42 +310,31 @@ def test_production_reader_fetches_all_sessions_resumes_pages_and_never_refetche
 
     client = MarketData()
 
-    def connect(*, simulation):
-        assert simulation is False
-        return client
-
-    monkeypatch.setattr(sj, "Shioaji", connect)
+    monkeypatch.setattr(sj, "Shioaji", lambda **_: pytest.fail("fixture must not initiate a broker connection"))
     monkeypatch.setattr(us, "datetime", FixedClock)
     monkeypatch.setattr(us, "schedule_reason", lambda _now: None)
     monkeypatch.setattr(us, "PAGE", 2)
     monkeypatch.setattr(us, "SharedRateLimiter", lambda *a, **k: SimpleNamespace(wait=lambda: None))
     monkeypatch.setenv("STOCKAGENT_SHIOAJI_TRAFFIC_LEDGER_ROOT", str(tmp_path / "traffic"))
-    monkeypatch.delenv("SHIOAJI_API_KEY", raising=False)
-    monkeypatch.delenv("SHIOAJI_SECRET_KEY", raising=False)
-    env = tmp_path / "credentials"
-    env.write_text("SHIOAJI_API_KEY=fixture\nSHIOAJI_SECRET_KEY=fixture\n")
     root = tmp_path / "market"
-    args = [
-        "--output-dir",
-        str(root),
-        "--control-dir",
-        str(tmp_path / "status"),
-        "--lock",
-        str(tmp_path / "broker.lock"),
-        "--env-file",
-        str(env),
-        "--max-seconds",
-        "60",
-    ]
-    assert us.main([*args, "--max-calls", "2"]) == 0
-    assert us.main(args) == 0
+    root.mkdir()
+
+    def fixture_run(max_calls=100):
+        with closing(us.open_queue(root)) as db:
+            return us.collect(
+                client, db, root, observed=observed, max_calls=max_calls,
+                deadline=us.clock.monotonic() + 60,
+            )
+
+    assert fixture_run(2) == "batch_boundary"
+    assert fixture_run() == "no_due_queries"
     called = list(client.calls)
     assert called == [
         ("kbars", str(us.FIRST), str(us.FIRST)),
         ("ticks", str(us.FIRST), 0),
         ("ticks", str(us.FIRST), 2),
     ]
-    assert us.main(args) == 0 and client.calls == called and client.logout_count == 2
+    assert fixture_run() == "no_due_queries" and client.calls == called
     status = json.loads((root / "summary.json").read_text())
     assert status["state"] == "no_due_queries" and status["stored"]["ticks"]["rows"] == 3
     from scripts.check_downloader_functions import shioaji_us_readback
@@ -413,7 +346,7 @@ def test_production_reader_fetches_all_sessions_resumes_pages_and_never_refetche
         page = db.execute("SELECT * FROM work WHERE kind='ticks'").fetchone()
         (us.page_base(root, dict(page, offset=0)).with_suffix(".parquet")).write_bytes(b"broken")
         assert us.audit_stored(db, root) == (2, 1)
-    assert us.main(args) == 0
+    assert fixture_run() == "no_due_queries"
     assert client.calls[len(called) :] == [("ticks", str(us.FIRST), 0), ("ticks", str(us.FIRST), 2)]
     assert (
         root / "parts" / "ticks" / "exchange=NYSE" / "symbol=BRK.A" / "2026-10-27_2026-10-27" / "repair-1"

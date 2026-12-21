@@ -67,6 +67,7 @@ def integrated_gradients(
     forward: Callable, observed: torch.Tensor, baseline: torch.Tensor,
     target: Sequence[int], shared_features: Sequence[bool],
     *, nodes: int, observed_scores: np.ndarray, baseline_scores: np.ndarray, checkpoint=None,
+    prepared_node=None,
 ) -> dict[int, dict]:
     """Re-use each quadrature forward across all symbols in this work packet.
 
@@ -95,13 +96,22 @@ def integrated_gradients(
                     or (weights<=0.).any() or not math.isclose(float(weights.sum()),2.,rel_tol=1e-12)):
                 raise ValueError("invalid higher-order Legendre quadrature")
         reduced = getattr(forward,"reduced_integrand",None)
+        if prepared_node is not None and (not callable(prepared_node) or reduced is None):
+            raise ValueError("prepared nodes require a reduced integrand")
         with torch.enable_grad():
             for idx,(point,mass) in enumerate(zip(xs,weights,strict=True)):
                 if idx<pos:continue
                 if checkpoint is not None:checkpoint.before(idx,areas,missing_gradient)
-                at = torch.lerp(baseline, observed, (float(point) + 1.0) * 0.5).requires_grad_(True)
+                theta = (float(point) + 1.0) * 0.5
+                at = None if prepared_node is not None else torch.lerp(baseline, observed, theta).requires_grad_(True)
                 if reduced is not None:
-                    parts=reduced(at,target,common,observed=observed,baseline=baseline)
+                    if prepared_node is not None:
+                        # The bounded, input-only reduction lives in the caller.
+                        # Keep quadrature order, FP64 accumulation, checkpoint,
+                        # completeness and report ownership in this one loop.
+                        parts=prepared_node(theta,target,common,observed=observed,baseline=baseline)
+                    else:
+                        parts=reduced(at,target,common,observed=observed,baseline=baseline)
                     if set(parts)!=set(target) or any(v.shape!=shape or v.dtype!=torch.float64 for v in parts.values()):
                         raise ValueError("invalid reduced gradient axes")
                     for index,part in parts.items():

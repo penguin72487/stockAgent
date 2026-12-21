@@ -20,8 +20,34 @@ outputs and operator time. Record peak memory, CPU time and retries. Samples
 on another host or shape are starting points. Use the enrolled launcher and
 GPU preflight. See [remote builds](../remote_build_workflow.md).
 
+## Penguin paper simulation
+
+Compare on the [simulation host](runtime.md#node-roles-and-paper-admission)
+under the intended service load. Keep three measurements distinct.
+
+- `scripts/switch_tw_day_trade_strategy.py status` reads the recorded operation.
+  A fresh process should not load replay, data collection or account execution.
+  Verify byte-identical output and rejection of invalid options.
+- For durable publication, use an isolated, ACK-matched copy of the paper
+  state with [the existing benchmark](../../scripts/benchmark_day_trade_persistence.py).
+  Compare `--ledger-codec` and `--mode-snapshots` in separate runs. Record
+  first writes, reuse, CPU and slower samples alongside medians. Require
+  equal decoded results, file and directory sync, commit ACK and applicable
+  recovery checks. Do not conflate a smaller manifest with fewer total bytes.
+- For operating latency, match the original session, account set and signal
+  revisions to [engine and browser evidence](services.md#tw-day-trade-engine-responsiveness).
+  Missing observations remain unverified. Neither timing above proves opening
+  execution latency or authority to replace the active writer.
+
 ## Epoch-Level Timing And Throughput
 
+- New searches should identify which computations the training entry actually
+  shares. A frozen scorer's delta buffer cannot stand in for trainable RMS or
+  backward. For causal windows, compare rolling differences to direct sums on
+  masked prefixes. Time the complete final-fold workflow with independent
+  ledgers, reload, source checks, slow samples and CPU cost. The
+  [inventory study](../rsi_inventory_2026-12-21.md) separates shared decoding
+  from source verification and account parallelism.
 - Match fold, observations, cost, updates, precision, batch and required
   validation, test, curves, plots and checkpoints. Disclose intentional axes.
   Use the selected fold for speed probes, the final fold for current TW

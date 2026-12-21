@@ -3460,3 +3460,114 @@ def test_symlink_that_escapes_source_is_rejected(tmp_path: Path) -> None:
 
     with pytest.raises(SnapshotError, match="escapes the snapshot root"):
         publish_packed_snapshot(sync_root, "prices", source)
+
+
+@pytest.mark.parametrize("fault", ["ok", "changed_result", "wrong_query", "wrong_url", "wrong_endpoint",
+    "wrong_provider", "pending", "empty", "inactive", "no_result", "no_db", "old_result", "non_canonical_task",
+    "redirected", "other_request", "unmatched_folder", "raw_missing", "corrupt_file", "different_base", "wal"])
+def test_openbb_consumed_bill_checkpoint(tmp_path, monkeypatch, fault):
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from stockagent.data_sync.dataset_migration import private_history_root
+
+    src = tmp_path/'data_openBB'
+    authority = tmp_path/'primary'
+    initialize_packed_layout(authority, node_id='test')
+    cold = private_history_root(authority, {'private_history': {
+        'enabled': True, 'relative_root': '.local-state/private-history',
+        'shared_export': False, 'nas_export': False, 'source_retirement': False}})
+    monkeypatch.setattr(packed_snapshots, '_OPENBB_RESUME_ROOT', src)
+    monkeypatch.setattr(packed_snapshots, '_OPENBB_RESUME_COLD', cold)
+    endpoint = 'uscongress.bill_info'
+    scope = 'https://api.congress.gov/v3/bill/107/s/11?format=json'
+    query = {'bill_url': scope}
+    key = json.dumps(dict(schema=1, endpoint=endpoint, scope=scope, kwargs=query),
+                     sort_keys=True, separators=(',', ':'))
+    task = hashlib.sha256(key.encode()).hexdigest() if fault != 'non_canonical_task' else 'a'*64
+    folder = src/'_state/request_checkpoints/congress_gov'/task
+    folder.mkdir(parents=True)
+    label = hashlib.sha256(scope.encode()).hexdigest()
+    checkpoint = folder / (label + '.json')
+    if fault != 'unmatched_folder':
+        checkpoint.write_bytes(b'{"test":true}')
+    if fault == 'other_request':
+        (folder / ('c'*64+'.json')).write_bytes(b'{}')
+    if fault == 'corrupt_file':
+        (folder / (label+'.json.corrupt.4')).write_bytes(b'{}')
+    raw = src/'unrelated.json'
+    raw.write_bytes(b'{}')
+    dbpath = src/'_state/openbb_archive.sqlite3'
+    opts = dict(private_observation_cohort=True, node_id='test',
+                excluded_subtrees=['_state/openbb_archive.sqlite3', '_state/openbb_archive.sqlite3-wal'])
+    ds = 'local-openbb'
+    prev = publish_packed_snapshot(cold, ds, src, **opts)
+    base = (prev.manifest['snapshot_id'], prev.manifest_sha256)
+    for file in folder.iterdir():
+        file.unlink()
+    folder.rmdir()
+    out = src/'data/uscongress/bill_info'/task[:2]/('https_api.congress.gov_v3_bill_107_s_11_format=json-'+task[:16]+'.parquet')
+    out.parent.mkdir(parents=True)
+    if fault == 'raw_missing':
+        raw.unlink()
+    ts = datetime.now(timezone.utc)
+    then = ts - timedelta(days=1) if fault == 'old_result' else ts
+    row = dict(_openbb_endpoint=endpoint, _scope_key=scope, source_url=scope, _provider='congress_gov',
+               _retrieved_at=then.isoformat(), _query_json=json.dumps(query), congress='107', type='S', number='11')
+    if fault == 'wrong_query':
+        row['_query_json'] = '{}'
+    if fault == 'wrong_url':
+        row['number'] = '42'
+    if fault == 'wrong_endpoint':
+        row['_openbb_endpoint'] = 'other'
+    if fault == 'wrong_provider':
+        row['_provider'] = 'other'
+    if fault != 'no_result':
+        pq.write_table(pa.Table.from_pylist([row]), out)
+    if fault == 'redirected':
+        other = out.with_suffix('.other')
+        out.rename(other)
+        out.symlink_to(other.name)
+    if fault != 'no_db':
+        db = sqlite3.connect(dbpath)
+        db.execute('CREATE TABLE tasks(task_id PRIMARY KEY, scope_key, kwargs_json, output_path, '
+                   'updated_at, endpoint, selected_provider, active, status, rows)')
+        db.execute('INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?)',
+            (task, scope, json.dumps(query), str(out), ts.isoformat(), endpoint, 'congress_gov',
+             int(fault != 'inactive'), fault if fault in ('pending','empty') else 'success', 1))
+        db.commit()
+        db.close()
+    if fault == 'wal':
+        dbpath.with_suffix('.sqlite3-wal').write_bytes(b'wal')
+    if fault == 'different_base':
+        base = (base[0], 'c'*64)
+    if fault == 'changed_result':
+        original = packed_snapshots._guard_openbb_requests
+        def change(source, proofs, entries=None):
+            if entries is None:
+                out.write_bytes(b'replaced')
+            return original(source, proofs, entries)
+        monkeypatch.setattr(packed_snapshots, '_guard_openbb_requests', change)
+    opts.update(require_previous_files_present=True, expected_incremental_base=base)
+    if fault != 'ok':
+        with pytest.raises(SnapshotError):
+            publish_packed_snapshot(cold, ds, src, **opts)
+        assert resolve_latest_packed(cold, ds).manifest_sha256 == prev.manifest_sha256
+        return
+    hint = packed_snapshots._openbb_finished_request
+    name = checkpoint.relative_to(src).as_posix()
+    assert hint(cold, src, ds, base, name, 'file')
+    assert hint(cold, src, ds, base, name.rpartition('/')[0], 'directory')
+    assert not hint(cold, src, ds, base, name, 'directory')
+    assert not hint(cold, src, ds, base, name.replace(label, 'd'*64), 'file')
+    assert not hint(cold, src, ds, None, name, 'file')
+    assert not hint(cold, src, 'other', base, name, 'file')
+    assert not hint(authority, src, ds, base, name, 'file')
+    new = publish_packed_snapshot(cold, ds, src, **opts)
+    status = json.loads(new.manifest['metadata']['openbb_completed_bill_requests_v1'])
+    assert status['requests'] == 1 and status['previous'] == prev.manifest_sha256
+    assert (fetch_packed_snapshot(cold,tmp_path/'old',prev)/name).read_bytes() == b'{"test":true}'
+    current = fetch_packed_snapshot(cold,tmp_path/'current',new)
+    assert not (current/name).exists()
+    assert (current/out.relative_to(src)).read_bytes() == out.read_bytes()

@@ -7,6 +7,64 @@ from scripts import audit_tw_day_trade_fixed_restore as fixed
 from stockagent.live import paper_journal, paper_recovery, tw_day_trade_service_sync as sync
 
 
+def test_d_adoption_uses_the_same_operations_inode_for_link_and_exchange(tmp_path, monkeypatch):
+    from pathlib import Path
+    from scripts import prepare_tw_day_trade_d_adoption as adopt
+    from scripts.promote_tw_day_trade_replay import _exchange_directories
+
+    live = tmp_path / "live"
+    logical = tmp_path / "artifacts/operations"
+    backing = tmp_path / "service_data/operations"
+    for folder in (live, logical / "scope", backing / "scope"):
+        folder.mkdir(parents=True)
+    alias = backing / "scope/candidate"
+    target = logical / "scope/candidate"
+    samefile = Path.samefile
+    original = adopt._mount_id
+    assert adopt.atomic_candidate_path(live, target, repo_root=tmp_path) == target
+    # Equal devices with different bind-mount ids. Neither a separate copy nor
+    # a renamed/replaced subdirectory is an authorized rollback location.
+    monkeypatch.setattr(adopt, "_mount_id", lambda path: 77 if path.is_relative_to(logical) else 19)
+    with pytest.raises(ValueError, match="verified same-mount"):
+        adopt.atomic_candidate_path(live, target, repo_root=tmp_path)
+    monkeypatch.setattr(Path, "samefile", lambda p,q: (p,q)==(logical,backing) or samefile(p,q))
+    with pytest.raises(ValueError, match="parent differs"):
+        adopt.atomic_candidate_path(live, target, repo_root=tmp_path)
+    def bind(p,q):
+        if p.is_relative_to(logical):
+            p = backing / p.relative_to(logical)
+        if q.is_relative_to(logical):
+            q = backing / q.relative_to(logical)
+        return samefile(p,q)
+    monkeypatch.setattr(Path, "samefile", bind)
+    assert adopt.atomic_candidate_path(live, target, repo_root=tmp_path)==alias
+    target.mkdir()
+    alias.mkdir()
+    (live / "original").write_bytes(b"prior")
+    (alias / "new").write_bytes(b"verified")
+    chosen = adopt.atomic_candidate_path(live, target, repo_root=tmp_path)
+    assert chosen==alias and original(live)==original(chosen)
+    _exchange_directories(live, chosen)
+    assert (live / "new").read_bytes()==b"verified" and (alias / "original").read_bytes()==b"prior"
+
+
+def test_d_adoption_rejects_redirected_parent_and_nested_mount(tmp_path, monkeypatch):
+    from scripts import prepare_tw_day_trade_d_adoption as adopt
+    live, work = tmp_path / "live", tmp_path / "work"
+    live.mkdir()
+    work.mkdir()
+    link = tmp_path / "alias"
+    link.symlink_to(work, target_is_directory=True)
+    with pytest.raises(ValueError, match="unredirected"):
+        adopt.atomic_candidate_path(live, link / "target", repo_root=tmp_path)
+    target = work / "target"
+    target.mkdir()
+    monkeypatch.setattr(adopt, "_mount_id", lambda p: int(p==target))
+    with pytest.raises(ValueError, match="cannot exchange"):
+        adopt.atomic_candidate_path(live, target, repo_root=tmp_path)
+    assert not list(live.iterdir())
+
+
 def test_direct_D_admission_uses_pinned_prior_observed_demand_but_not_stale_refs(tmp_path):
     from scripts.verify_tw_day_trade_d_restore import _prior_carrier_admission
     capture=tmp_path/"capture.json"

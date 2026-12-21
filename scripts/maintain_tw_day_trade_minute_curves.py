@@ -110,6 +110,17 @@ def _maintain_event_catalogs(state_dir, status_path, observed):
         results["opening_diagnostics"] = ({"status":"source_bound_window","session":day,"modes":len(roster),
                                             "integrity":parsed[2]["integrity"]}
                                            if parsed else {"status":"waiting_source"})
+        if parsed and (state_dir / "status.json").is_file():
+            # Only prepare the last sessions of enrolled accounts, never fill
+            # gaps with today's prices or advance the holdings ledger.
+            modes = _object(state_dir / "status.json").get("modes", {})
+            prior = {modes[m].get("session_date") for m in roster if isinstance(modes.get(m),dict)}
+            for old in sorted(d for d in prior if isinstance(d,str) and d < day):
+                cached = dashboard_opening_diagnostics(state_dir, old, roster,
+                            publish_catalog=True, dated_slot=True)
+                results.setdefault("retained_diagnostics", {})[old] = (
+                    {"status":"source_bound_window","integrity":cached[2]["integrity"]}
+                    if cached else {"status":"waiting_source"})
     except (OSError, ValueError, RuntimeError) as error:
         results["opening_diagnostics"] = {"status":"retry_next_cycle","reason":str(error)[:400]}
     try:
@@ -117,6 +128,7 @@ def _maintain_event_catalogs(state_dir, status_path, observed):
                      {"observed_at":observed.isoformat(), "sources":results})
     except OSError as error:
         print(f"[event-session-index] telemetry unavailable: {error}", file=sys.stderr)
+    return results
 
 
 def _prewarm_public_history() -> dict[str, Any]:
@@ -710,6 +722,8 @@ def parse_args() -> argparse.Namespace:
         default=Path("artifacts/operations/tw_day_trade_minute_curves/latest.json"),
     )
     parser.add_argument("--no-fetch", action="store_true")
+    parser.add_argument("--catalog-only", action="store_true",
+                        help="Refresh derived dashboard indexes under the existing lease without replay or ledger writes.")
     parser.add_argument("--valuation-only-recovery", action="store_true",
                         help="Recover retained valuations only; never run the execution replay worker.")
     parser.add_argument("--automatic-postclose-recovery", action="store_true",
@@ -747,6 +761,16 @@ def main() -> None:
             return
 
         observed = datetime.now(TAIPEI)
+        if getattr(args, "catalog_only", False):
+            if args.automatic_postclose_recovery or args.valuation_only_recovery:
+                raise ValueError("catalog-only cannot be combined with paper recovery")
+            catalogs = _maintain_event_catalogs(state_dir, status_path, observed)
+            if not catalogs:
+                raise RuntimeError("catalogs deferred during the protected session")
+            print(json.dumps(catalogs, sort_keys=True))
+            if any(r.get("status") == "retry_next_cycle" for r in catalogs.values()):
+                raise RuntimeError("incomplete dashboard catalog update")
+            return
         if getattr(args, "automatic_postclose_recovery", False):
             _maintain_event_catalogs(state_dir, status_path, observed)
         if getattr(args, "valuation_only_recovery", False) and historical_query_is_protected(observed):

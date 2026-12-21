@@ -1,13 +1,8 @@
-"""Incremental production US market-data history in the existing Shioaji history slot."""
+"""US history collection mechanics; the scheduled entry is a credential-free policy observer."""
 
 from __future__ import annotations
 
-import argparse
-from contextlib import closing
 from datetime import UTC, date, datetime, time, timedelta
-import fcntl
-import inspect
-import math
 import json
 import os
 from pathlib import Path
@@ -16,11 +11,13 @@ import time as clock
 from urllib.parse import quote
 
 from downloader.artifact_io import atomic_write_json, atomic_write_parquet, sha256_file
-from downloader.common import SharedRateLimiter, load_env_file, resolve_request_interval
+from downloader.common import SharedRateLimiter, resolve_request_interval
+from downloader.shioaji_us_history_access import (
+    FIRST, ROOT, SOURCE, TAIPEI, calendar_wakes, main,
+)
 from stockagent.live.shioaji_schedule import (
     HISTORICAL_MAX_TRAFFIC_FRACTION,
     NEW_YORK,
-    TAIPEI,
     TrafficBudgetReached,
     TrafficUsageUnavailable,
     admit_historical_traffic,
@@ -30,21 +27,15 @@ from stockagent.live.shioaji_schedule import (
     us_equity_close_candidate,
 )
 
-ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "data_us_shioaji"
-CONTROL = ROOT / "artifacts/data_repair/shioaji_us_history"
-SHARED = ROOT / "artifacts/data_repair/shioaji_history_shared/login.lock"
 WAITERS = tuple(
     ROOT / f"artifacts/data_repair/{name}/scheduler.json"
     for name in ("shioaji_futures_history", "shioaji_historical_market_data")
 )
-FIRST = date(2026, 10, 27)
 DAY = timedelta(days=1)
 PAGE = 100_000
 SESSIONS = ("PreMarket", "Regular", "AfterHours", "Overnight")
 SESSION_CODES = {"Unknown": 0, **{name: i for i, name in enumerate(SESSIONS, 1)}}
-SOURCE = "shioaji_us_equity_all_sessions_v1"
-SCHEDULER = "stockagent-shioaji-us-history.timer"
 KCOLS = ("ts", "Open", "High", "Low", "Close", "Volume", "Amount", "Session")
 TCOLS = (
     "ts",
@@ -67,26 +58,6 @@ class Deferred(Exception):
 
 class ReferenceEmpty(Deferred):
     """A liquid reference hasn't supplied positive evidence for this session scope."""
-
-
-def marketdata_login_failure(error: Exception) -> str:
-    """Classify native login replies without persisting their sensitive details."""
-    detail = str(error).casefold()
-    code = str(getattr(error, "code", ""))
-    if code == "451" or "too many connections" in detail:
-        return "connection_capacity"
-    if any(word in detail for word in ("sign data is timeout", "signature has expired", "signature expired")):
-        return "production_login_signature_timeout"
-    if any(word in detail for word in ("invalid api key", "api key is invalid", "api key not found",
-                                       "invalid token", "api key expired", "wrong api key")):
-        return "production_api_key_rejected"
-    if any(word in detail for word in ("ip not allowed", "invalid ip", "ip is not allowed", "ip restriction")):
-        return "production_ip_rejected"
-    if code == "403" or ("production" in detail and "permission" in detail) or any(
-            word in detail for word in ("permission denied", "not authorized", "no permission",
-                                                        "insufficient permission", "權限", "not entitled")):
-        return "production_marketdata_permission_rejected"
-    return "production_marketdata_login_" + type(error).__name__
 
 
 def closed_head(now: datetime) -> date:
@@ -119,11 +90,7 @@ def schedule_reason(now: datetime) -> str | None:
 
 
 def next_wakes(now: datetime) -> tuple[datetime, datetime | None]:
-    local = now.astimezone(TAIPEI)
-    hour = local.replace(minute=0, second=0, microsecond=0)
-    candidates = {hour + timedelta(hours=i, minutes=5) for i in range(72)}
-    candidates.update(datetime.combine(local.date() + i * DAY, time(5, 0, 20), TAIPEI) for i in range(4))
-    future = sorted(value for value in candidates if value > local)
+    future = calendar_wakes(now)
     eligible = next(
         (
             value
@@ -985,214 +952,6 @@ def collect(api, db, root, *, observed, max_calls, deadline):
             db, root, head, budget.calls, state if state != "running" else "interrupted", datetime.now(UTC)
         )
     return state
-
-
-def scheduled_run(args):
-    from stockagent.data.working_parquet import require_source_acquisition_capacity
-    from stockagent.data_sync.workspace_source_handoff import guard_path
-
-    observed = datetime.now(UTC)
-
-    def report(reason):
-        stamp = datetime.now(UTC)
-        next_timer, eligible = next_wakes(stamp)
-        next_check = (
-            stamp + timedelta(seconds=60)
-            if reason
-            in (
-                "higher_priority_history_waiting",
-                "history_login_slot_busy",
-                "connection_capacity",
-                "awaiting_market_publication",
-            )
-            else next_timer
-        )
-        record = {
-            "source": SOURCE,
-            "state": reason,
-            "observed_at_utc": stamp.isoformat(),
-            "next_check_at_utc": next_check.isoformat(),
-            "next_eligible_timer_at_utc": eligible.isoformat() if eligible else None,
-            "history_start": str(FIRST),
-            "scheduler": SCHEDULER,
-        }
-        atomic_write_json(args.control_dir / "scheduler.json", record)
-        print(json.dumps(record), flush=True)
-
-    reason = schedule_reason(observed)
-    if reason:
-        report(reason)
-        return 79 if reason == "higher_priority_history_waiting" else 0
-    calls = (
-        args.max_calls
-        if args.max_calls is not None
-        else math.ceil(args.max_seconds / resolve_request_interval("shioaji_quote_query"))
-    )
-    if calls < 1 or args.max_seconds < 1:
-        raise ValueError("positive query and wall-time budgets required")
-    guard_path(args.output_dir)
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    # Measure physical headroom before borrowing the shared broker connection.
-    require_source_acquisition_capacity(args.output_dir)
-    args.lock.parent.mkdir(parents=True, exist_ok=True)
-    with args.lock.open("a+b") as slot:
-        try:
-            fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            report("history_login_slot_busy")
-            return 79
-        reason = schedule_reason(datetime.now(UTC))
-        if reason:
-            report(reason)
-            return 79 if reason == "higher_priority_history_waiting" else 0
-        guard_path(args.output_dir)
-        if (args.output_dir / "history.sqlite3").is_file():
-            with closing(open_queue(args.output_dir)) as db:
-                latest = db.execute("SELECT value FROM metadata WHERE key='catalog_observed_at'").fetchone()
-                if latest and 0 <= (observed - datetime.fromisoformat(latest[0])).total_seconds() < 3600:
-                    head = closed_head(observed)
-                    seed(db, head)
-                    if next_work(db, observed, head) is None:
-                        state = idle_state(db, observed)
-                        summary(db, args.output_dir, head, 0, state, observed)
-                        report(state)
-                        return 79 if state == "awaiting_market_publication" else 0
-        secrets = {k: os.environ[k] for k in ("SHIOAJI_API_KEY", "SHIOAJI_SECRET_KEY") if os.environ.get(k)}
-        load_env_file(
-            args.env_file, allowed_names=("SHIOAJI_API_KEY", "SHIOAJI_SECRET_KEY"), environment=secrets
-        )
-        if not all(secrets.get(k) for k in ("SHIOAJI_API_KEY", "SHIOAJI_SECRET_KEY")):
-            raise Deferred("credentials_unavailable")
-        import shioaji as sj
-
-        report("connecting_readonly")
-        api = sj.Shioaji(simulation=False)
-        logged_in = False
-        try:
-            if "offset" not in inspect.signature(api.ticks).parameters:
-                raise Deferred("us_full_tick_paging_sdk_required")
-            api.set_event_callback(lambda *_: None)
-            try:
-                api.login(
-                    api_key=secrets["SHIOAJI_API_KEY"],
-                    secret_key=secrets["SHIOAJI_SECRET_KEY"],
-                    subscribe_trade=False,
-                )
-            except sj.ShioajiError as exc:
-                reason = marketdata_login_failure(exc)
-                if reason == "connection_capacity":
-                    report(reason)
-                    return 79
-                if reason in {"production_marketdata_permission_rejected", "production_api_key_rejected",
-                              "production_ip_rejected"}:
-                    record_marketdata_access(args.control_dir, reason)
-                raise Deferred(reason) from exc
-            logged_in = True
-            record_marketdata_access(args.control_dir, "production_marketdata_login_succeeded")
-            with closing(open_queue(args.output_dir)) as db:
-                state = collect(
-                    api,
-                    db,
-                    args.output_dir,
-                    observed=datetime.now(UTC),
-                    max_calls=calls,
-                    deadline=clock.monotonic() + args.max_seconds,
-                )
-            report(state)
-            return 79 if state in ("higher_priority_history_waiting", "awaiting_market_publication") else 0
-        finally:
-            if logged_in:
-                api.logout()
-
-
-def record_marketdata_access(control_dir: Path, state: str) -> None:
-    """Preserve a real login outcome across later market-window checks."""
-    atomic_write_json(control_dir / "marketdata_access.json", {
-        "source": SOURCE,
-        "state": state,
-        "observed_at_utc": datetime.now(UTC).isoformat(),
-        "read_only": True,
-        "market_data_response_verified": False,
-    })
-
-
-def main(argv=None):
-    from stockagent.data.working_parquet import SourceWorkingCapacityDeferred
-    from stockagent.data_sync.workspace_volume import WorkspaceMountProbeTimeout
-    from stockagent.data_sync.desync_snapshots import SnapshotError
-
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output-dir", type=Path, default=OUTPUT)
-    parser.add_argument("--control-dir", type=Path, default=CONTROL)
-    parser.add_argument(
-        "--env-file", type=Path, default=Path(os.environ.get("SHIOAJI_ENV_FILE", ROOT / ".env"))
-    )
-    parser.add_argument(
-        "--lock",
-        type=Path,
-        default=Path(os.environ.get("SHIOAJI_HISTORY_LOGIN_LOCK_ROOT", SHARED.parent)) / "login.lock",
-    )
-    parser.add_argument(
-        "--max-calls", type=int, help="Optional finite batch size; default follows the shared rate limit"
-    )
-    parser.add_argument("--max-seconds", type=int, default=3600)
-    parser.add_argument("--native-exit", type=int, choices=range(129, 193), help=argparse.SUPPRESS)
-    args = parser.parse_args(argv)
-    if args.native_exit:
-        stamp = datetime.now(UTC)
-        next_timer, eligible = next_wakes(stamp)
-        atomic_write_json(
-            args.control_dir / "scheduler.json",
-            {
-                "source": SOURCE,
-                "scheduler": SCHEDULER,
-                "state": "failed",
-                "reason": "native_process_signal",
-                "signal": args.native_exit - 128,
-                "observed_at_utc": stamp.isoformat(),
-                "next_check_at_utc": next_timer.isoformat(),
-                "next_eligible_timer_at_utc": eligible.isoformat() if eligible else None,
-            },
-        )
-        return 0
-    try:
-        return scheduled_run(args)
-    except Exception as exc:
-        capacity = exc.admission if isinstance(exc, SourceWorkingCapacityDeferred) else None
-        reason = (capacity.get("reason") or SourceWorkingCapacityDeferred.REASON if capacity is not None
-                  else str(exc) if isinstance(exc, Deferred) else type(exc).__name__)
-        retry_probe = bool(capacity and capacity.get("probe_inflight") and
-                           reason in {"capacity_sample_pending", "capacity_sample_expired"})
-        stamp = datetime.now(UTC)
-        next_timer, eligible = next_wakes(stamp)
-        atomic_write_json(
-            args.control_dir / "scheduler.json",
-            {
-                "source": SOURCE,
-                "scheduler": SCHEDULER,
-                "state": "deferred"
-                if isinstance(
-                    exc, (Deferred, SourceWorkingCapacityDeferred, WorkspaceMountProbeTimeout, SnapshotError)
-                )
-                else "failed",
-                "reason": reason,
-                **({"capacity": capacity, "provider_calls": getattr(exc, "provider_calls", 0)}
-                   if capacity is not None else {}),
-                "observed_at_utc": stamp.isoformat(),
-                "next_check_at_utc": (stamp + timedelta(seconds=60) if retry_probe else next_timer).isoformat(),
-                "next_eligible_timer_at_utc": eligible.isoformat() if eligible else None,
-            },
-        )
-        print(f"[shioaji-us-history] {reason}", flush=True)
-        if retry_probe:
-            return 79
-        return (
-            75
-            if isinstance(
-                exc, (Deferred, SourceWorkingCapacityDeferred, WorkspaceMountProbeTimeout, SnapshotError)
-            )
-            else 1
-        )
 
 
 if __name__ == "__main__":

@@ -5,6 +5,10 @@ scope and config govern the task. Topic contracts below apply to the behavior
 being changed. Historical experiments, installed hardware and skills supply
 evidence, not universal design constraints. Paths are repo-relative.
 
+Use the [node roles and paper admission](docs/agents/runtime.md#node-roles-and-paper-admission)
+for research and simulation. End each conversation with a ready-to-paste
+next prompt grounded in verified progress, remaining work and current authority.
+
 ## Acceptance
 
 - Inspect Git state before editing. Preserve unrelated and overlapping work.

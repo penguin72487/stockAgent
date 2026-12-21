@@ -1,0 +1,114 @@
+{
+  "version": "rsi-aqrs-20261221-v1",
+  "scope": "synthetic offline engineering tasks only",
+  "max_generations": 3,
+  "max_stagnation": 2,
+  "dev_width": 3,
+  "elite_width": 2,
+  "confirm_repeats": 4,
+  "transfer_repeats": 4,
+  "baseline": {
+    "kernel": "dense",
+    "reuse": false,
+    "context": "all",
+    "order": "forward",
+    "lookup": "scan",
+    "workflow": "two_pass",
+    "examples": true
+  },
+  "rules": {
+    "kernel": [
+      "dense",
+      "thin",
+      "prefix",
+      "rolling"
+    ],
+    "reuse": [
+      false,
+      true
+    ],
+    "context": [
+      "all",
+      "fields",
+      "lossy"
+    ],
+    "order": [
+      "forward",
+      "reverse"
+    ],
+    "lookup": [
+      "scan",
+      "index"
+    ],
+    "workflow": [
+      "two_pass",
+      "single",
+      "compiled"
+    ],
+    "examples": [
+      false,
+      true
+    ]
+  },
+  "breeders": [
+    "fixed",
+    "profile",
+    "repair"
+  ],
+  "budget": {
+    "launches": 90,
+    "child_wall_s": 15,
+    "child_cpu_s": 10,
+    "child_memory_mib": 1024,
+    "child_input_mib": 6,
+    "child_output_mib": 8,
+    "external_llm_calls": 0,
+    "remote_gpu_s": 0,
+    "real_orders": 0,
+    "financial_trials": 0,
+    "external_spend": 0
+  },
+  "accept": {
+    "numerical_atol_bp": 1e-9,
+    "decision_accuracy": 1,
+    "minimum_median_speedup": 1.12,
+    "max_memory_ratio": 1.25,
+    "max_token_ratio": 1,
+    "qualification_pairs": 3,
+    "deploy_live": false
+  },
+  "workloads": {
+    "dev": {
+      "rows": 120,
+      "n": 127,
+      "block": 11,
+      "draws": 1024,
+      "unique": 4,
+      "repeats": 2
+    },
+    "qualification": {
+      "rows": 420,
+      "n": 243,
+      "block": 20,
+      "draws": 20000,
+      "unique": 4,
+      "repeats": 3
+    },
+    "transfer": {
+      "rows": 521,
+      "n": 367,
+      "block": 41,
+      "draws": 20000,
+      "unique": 5,
+      "repeats": 2
+    }
+  },
+  "excluded": [
+    "financial model updates",
+    "external credentials",
+    "production prompts",
+    "external benchmarks reused as training",
+    "general-purpose code execution",
+    "ordinary proposer access to labels"
+  ]
+}

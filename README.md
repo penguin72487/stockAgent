@@ -215,6 +215,11 @@ run_fintech_python train.py --help
 
 ## penguin 資料源本與遠端訓練分工
 
+**現役 Vast.ai 是主要運算機**，已授權的研究可用這台實例的全部可用資源。
+**Penguin（Windows／WSL）負責下載、模擬與下單服務**。研究通過驗收後，
+只把測試需要的模型、最小輸入與版本證據交給 Penguin 的獨立模擬模式。
+實盤權限獨立管理。詳見[運算分工與模擬驗收](docs/agents/runtime.md#node-roles-and-paper-admission)。
+
 2026-10-01 起，penguin 的常態保留目標是**整理過、去重的權威來源與來源憑證**。
 訓練需要的特徵、label、panel、fold、tensor、tape 與編譯 cache，在遠端依固定來源版本
 用既有工具按需生成，不因冷庫收到新版本就在 penguin 解封或生成。

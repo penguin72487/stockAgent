@@ -3,6 +3,21 @@ import {readFileSync} from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 
+test("inventory note keeps dated marks, later ledger state and paper-only exits separate", () => {
+  const app = readFileSync(new URL("../services/tw_day_trade_dashboard/app.js", import.meta.url), "utf8");
+  const engine = vm.createContext({number: String, shortTime: String});
+  vm.runInContext(app.slice(app.indexOf("function inventoryReconciliationLabel("), app.indexOf("function renderCommittedModeExecution(")), engine);
+  const data = {contract:"paper_mark_and_current_inventory_v1", session_date:"2026-11-27",
+    mark_count:630, ledger_count:440, mark_at:"11-27 13:30", ledger_mark_at:"12-18 23:59",
+    mark_stale:true, same_time_paper_exits:190, count_difference_matches:true};
+  const view = {session_date:data.session_date, open_position_count:630, inventory_reconciliation:data};
+  assert.match(engine.inventoryReconciliationLabel(view), /11-27 13:30.*630.*過期.*190.*非成交.*12-18 23:59.*440.*原日/);
+  assert.match(engine.inventoryReconciliationLabel({...view,inventory_reconciliation:{...data,same_time_paper_exits:189}}), /待核對/);
+  assert.equal(engine.inventoryReconciliationLabel({...view,session_date:"2026-12-18"}),"");
+  assert.equal(engine.inventoryReconciliationLabel({...view,open_position_count:440}),"");
+  assert.equal(engine.inventoryReconciliationLabel({...view,inventory_reconciliation:null}),"");
+});
+
 test("an old guardian success cannot stay green or advertise a fixed official roster", () => {
   const app = readFileSync(new URL("../services/tw_day_trade_dashboard/app.js", import.meta.url), "utf8");
   const code = app.slice(app.indexOf("  const guardian = data.unattended_guardian"),app.indexOf("  const openingModes ="));

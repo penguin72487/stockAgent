@@ -181,7 +181,7 @@ def live_capacity(report, *, c_next_growth=None):
 
 def _catalog_progress(version_state, cold):
     """Bind the active plan and installed seals, without scanning data trees."""
-    from stockagent.data_sync.local_migration_window import _receipt_document, catalog_baseline_coverage
+    from stockagent.data_sync.local_migration_window import _receipt_document, catalog_baseline_coverage, catalog_work_scope
     from stockagent.data_sync.packing_checkpoint import catalog_seal_evidence
 
     current = _receipt_document(version_state/'current.json')
@@ -245,7 +245,9 @@ def _catalog_progress(version_state, cold):
             else:
                 diagnostic['installed_object_bytes'] = seal['bytes']
         pending[name] = diagnostic
-    return {'state':'blocked' if invalid else 'waiting' if pending else 'ready',
+    scope = catalog_work_scope(ROOT, operation, progress, accepted, refreshing, now=time.time(), cold=cold)
+    return {'state':'blocked' if invalid else 'deferred' if scope['deferred'] and not scope['eligible_pending']
+            else 'waiting' if pending else 'ready', 'catalog_scope':scope,
             'total':len(datasets), 'accepted':len(accepted), 'accepted_previous':len(refreshing),
             'missing_baselines':pending, 'unconfirmed_installs':invalid}
 
@@ -588,6 +590,10 @@ def main(argv=None):
             if probe.get('forecast_only'):
                 print(f"    {probe['forecast_dataset']} 按上一包配置 {probe['previous_pack_allocation_bytes']/2**30:.3f} GiB "
                       f"試算，單包尚差 {probe['one_similar_pack_shortfall_bytes']/2**30:.3f} GiB，實際提交時重新核定")
+            if (cohort := probe.get('catalog_scope')) and cohort['deferred']:
+                print(f"    完整清冊 {cohort['covered']}/{cohort['total']}，目前可處理 "
+                      f"{cohort['covered']}/{cohort['eligible_total']}，其中 {cohort['refreshing']} 筆沿用已驗前版刷新。"
+                      "永豐美股尚未首發，延後納入，保留未發布缺證。")
             for source, item in probe.get('missing_baselines',{}).items():
                 print(f"    {source}  {item['state']}  {item.get('last_error_type') or ''}")
             if name == 'retirement' and 'current_locks' in probe:
@@ -643,9 +649,18 @@ def main(argv=None):
                     print(f"本輪有工作暫緩的服務  {len(deferred)} 項")
                     for row in deferred:
                         print(f"  {row['id']}  exit=75  {row['next_timer_at'] or '等候原排程'}")
-    if any(probe['state'] not in ('ready','waiting') or args.require_complete and probe['state'] != 'ready'
-           for probe in report.get('automation',{}).values()):
-        return 75
+    for name, probe in report.get('automation',{}).items():
+        if probe['state'] == 'ready':
+            continue
+        if args.require_complete:
+            return 75
+        scope = probe.get('catalog_scope') or {}
+        if (name == 'baseline' and probe['state'] == 'deferred'
+                and scope.get('deferred') == ['us-shioaji-history'] and scope.get('eligible_pending') == 0
+                and scope.get('retirement_authority') is False):
+            continue
+        if probe['state'] != 'waiting':
+            return 75
     if args.live and (report['live_systemd']['state'] == 'unknown' or report['live_systemd']['failed_services']):
         return 75
     if args.live and args.require_complete and report['live_systemd'].get('deferred_services'):

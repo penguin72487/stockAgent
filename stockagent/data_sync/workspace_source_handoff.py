@@ -555,6 +555,72 @@ def inode(path: Path) -> list[int]:
     return [s.st_dev, s.st_ino]
 
 
+_OBSERVATION: ContextVar[dict | None] = ContextVar('handoff_observation', default=None)
+
+
+@contextmanager
+def observation_pass():
+    """One read-only monitor family, never a staging or retirement guard."""
+    token = _OBSERVATION.set({})
+    try:
+        yield
+    finally:
+        _OBSERVATION.reset(token)
+
+
+def _file_identity(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise SnapshotError('redirected observation input')
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _observed_sources(queue):
+    memo = _OBSERVATION.get()
+    if memo is None:
+        return queue.load_sources()
+    key = _file_identity(queue.CONFIG)
+    if key != memo.get('queue'):
+        sources = queue.load_sources()
+        if key != _file_identity(queue.CONFIG):
+            raise SnapshotError('source staging configuration changed during observation')
+        memo.update(queue=key, sources=sources)
+    return memo['sources']
+
+
+def _volume_identity(workspace):
+    config = volume.configuration()
+    shared = Path(config['shared_root'])
+    if workspace != Path(config['mount_point']):
+        raise SnapshotError('workspace changed during observation')
+    roots = []
+    for path in (workspace, shared):
+        info = path.lstat()
+        mount = provider_workspace._mount_id(path)
+        if not stat.S_ISDIR(info.st_mode) or mount is None:
+            return None
+        roots.append((info.st_dev, info.st_ino, mount))
+    return (tuple(roots), _file_identity(volume.CONFIG), _file_identity(volume.ENROLLMENT),
+            _file_identity(workspace / volume.MARKER))
+
+
+def _check_workspace(workspace):
+    memo = _OBSERVATION.get()
+    if memo is None:
+        volume.check()
+        return
+    try:
+        key = _volume_identity(workspace)
+    except (OSError, KeyError, SnapshotError):
+        # A partial probe cannot serve as evidence. Use the full check.
+        key = None
+    if key is None or key != memo.get('volume'):
+        volume.check()
+        if key is not None and key != _volume_identity(workspace):
+            raise SnapshotError('workspace identity changed during observation')
+        memo['volume'] = key
+
+
 def enrolled():
     from scripts import run_workspace_source_staging as queue
     scope = _scope()
@@ -563,7 +629,7 @@ def enrolled():
         projected_scope = projected.FUTURES_765 if scope.name == FUTURES_765_NAME else projected.default_scope()
         matches = [projected.handoff_item(projected_scope)]
     else:
-        matches = [item for item in queue.load_sources() if item['name'] == scope.name]
+        matches = [item for item in _observed_sources(queue) if item['name'] == scope.name]
     if len(matches) != 1 or matches[0]['source'] != scope.source.relative_to(ROOT).as_posix():
         raise SnapshotError('source handoff staging enrollment differs')
     workspace = Path(volume.configuration()['mount_point'])
@@ -1427,7 +1493,7 @@ def _assert_retained(value):
     """Allow a reboot's device renumbering only within the same guarded C/E roots."""
     _, workspace, destination, evidence, _ = enrolled()
     backup = _scope().backup
-    volume.check()
+    _check_workspace(workspace)
     if (backup.is_symlink() or not backup.is_dir()
             or backup.stat().st_dev != ROOT.stat().st_dev
             or backup.stat().st_ino != value.get('original_inode')

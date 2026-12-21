@@ -58,33 +58,8 @@ if [[ "$finlab_finite_general_only" == "1" ]]; then
   fi
 fi
 
-# The quota resets at 08:00 Taipei time, but live Taiwan opening has a
-# protected 08:20–09:10 resource window.  The service itself can run for four
-# hours, so a pass started as early as 04:00 can otherwise carry heavy work
-# across the opening.  Any such session-day pass only starts keys whose full
-# configured timeout plus termination grace fits before 08:18.  Earlier timer
-# passes hit the service's four-hour deadline before this boundary.
-finlab_preopen=0
-finlab_preopen_deadline=0
+# Only the provider account reset constrains a batch crossing 08:00 Taipei.
 finlab_reset_confirmed=0
-finlab_local_clock="$(TZ=Asia/Taipei date +%H%M%S)"
-if [[ "$finlab_local_clock" > "035959" && "$finlab_local_clock" < "082000" ]]; then
-  if finlab_calendar_result="$("$finlab_python_bin" "$finlab_repo_root/scripts/check_outside_tw_opening_resource_window.py" \
-      --official-calendar-root "$finlab_repo_root/data_tw_public" --session-status)"; then
-    finlab_preopen=1
-    finlab_preopen_deadline="$(TZ=Asia/Taipei date -d "$(TZ=Asia/Taipei date +%F) 08:18:00" +%s)"
-  else
-    finlab_calendar_exit=$?
-    # Exit 1 can also be an interpreter failure. Only an explicit structured
-    # no-session result permits skipping the session-day runway.
-    if [[ "$finlab_calendar_exit" != "1" ]] || ! "$finlab_python_bin" -c \
-        'import json,sys; sys.exit(0 if json.load(sys.stdin).get("stock_session") is False else 1)' \
-        <<< "$finlab_calendar_result"; then
-      echo "[finlab] session calendar check failed; deferring rather than risking the opening" >&2
-      exit 75
-    fi
-  fi
-fi
 
 mkdir -p "$finlab_repo_root/data_finlab"
 exec 9>"$finlab_repo_root/data_finlab/.sync.lock"
@@ -93,19 +68,6 @@ if ! flock -n 9; then
   exit 0
 fi
 
-if (( finlab_preopen )) && (( $(date +%s) >= finlab_preopen_deadline )); then
-  echo "[finlab] opening protection is too close; waiting for the 09:10 resume"
-  exit 0
-fi
-
-finlab_has_key_runway() {
-  if (( ! finlab_preopen )); then
-    return 0
-  fi
-  local runway_seconds=$((finlab_preopen_deadline - $(date +%s)))
-  (( runway_seconds > finlab_key_timeout_seconds + 30 ))
-}
-
 finlab_confirm_daily_reset_if_due() {
   local current_clock
   current_clock="$(TZ=Asia/Taipei date +%H%M%S)"
@@ -113,23 +75,14 @@ finlab_confirm_daily_reset_if_due() {
     if ! timeout --signal=TERM --kill-after=10s 140s \
       "$finlab_python_bin" "$finlab_repo_root/scripts/snapshot_finlab_quota.py" \
         --confirm-daily-reset --wait-seconds 120; then
-      echo "[finlab] 08:00 reset not yet confirmed by account quota; 09:10 resume remains scheduled"
+      echo "[finlab] 08:00 reset not yet confirmed by account quota; retry on the existing timer"
       return 1
     fi
     finlab_reset_confirmed=1
   fi
 }
 
-if ! finlab_has_key_runway; then
-  echo "[finlab] pre-open runway ended; next sweep begins at 09:10 Asia/Taipei"
-  exit 0
-fi
 if ! finlab_confirm_daily_reset_if_due; then
-  exit 0
-fi
-
-if (( finlab_preopen )) && (( $(date +%s) >= finlab_preopen_deadline )); then
-  echo "[finlab] quota confirmation exhausted the pre-open runway; waiting for 09:10"
   exit 0
 fi
 
@@ -153,26 +106,15 @@ fi
 finlab_consecutive_timeouts=0
 finlab_state="not_run"
 finlab_resume_options=()
-if (( finlab_preopen )); then
-  finlab_general_batch_size=1  # The original full-key opening runway stays binding.
-fi
 finlab_group_timeout_seconds=$((finlab_key_timeout_seconds * finlab_general_batch_size))
 finlab_handoff_options=()
 if [[ "$finlab_finite_general_only" == "0" ]]; then
   finlab_handoff_options=(--allow-stock-minute-handoff)
 fi
 for ((finlab_batch = 1; finlab_batch <= finlab_max_batches; finlab_batch++)); do
-  if ! finlab_has_key_runway; then
-    echo "[finlab] pre-open runway ended; next sweep begins at 09:10 Asia/Taipei"
-    break
-  fi
   # A pass started before 08:00 must not bypass the same reset confirmation
   # that a newly started pass would perform after crossing 08:00.
   if ! finlab_confirm_daily_reset_if_due; then
-    break
-  fi
-  if ! finlab_has_key_runway; then
-    echo "[finlab] reset check consumed the pre-open runway; next sweep begins at 09:10 Asia/Taipei"
     break
   fi
   finlab_attempt_id="${BASHPID}-$(date +%s%N)"
@@ -240,7 +182,7 @@ done
 
 # A bounded operator pass can make progress on the due-work gate without
 # restarting a paused maintenance timer or entering optional post-sync work.
-# The regular catalog, account lock, capacity, opening, quota and receipts
+# The regular catalog, account lock, capacity, quota and receipts
 # above remain authoritative; a partial batch is not a completion claim.
 if [[ "$finlab_finite_general_only" == "1" ]]; then
   echo "[finlab] finite general-only pass ended; remaining work and timer state are unchanged"
@@ -257,11 +199,6 @@ fi
 finlab_daytrade_pending="$(run_fintech_python -c 'from datetime import UTC, datetime; from pathlib import Path; from stockagent.data.finlab_gap_priority import pending_daytrade_priority; print(int(pending_daytrade_priority(Path("data_finlab"), now=datetime.now(UTC))))')"
 if [[ "$finlab_daytrade_pending" == "1" ]]; then
   echo "[finlab] yielding the account before optional post-sync work"
-  exit 0
-fi
-
-if (( finlab_preopen )); then
-  echo "[finlab] pre-open acquisition complete; heavy research build deferred until 09:10"
   exit 0
 fi
 
@@ -396,7 +333,7 @@ finlab_acquire_minutes() {
             break
           fi
           finlab_minute_result="$(run_fintech_python -c \
-            'import json; from pathlib import Path; p=json.loads(Path("data_finlab/intraday/market_status.json").read_text()); priority=p.get("minute_priority",{}); print(p.get("state", "unverified").split(";", 1)[0], str(p.get("active_kind")=="tw_minute" and priority.get("tick_residual_allowed") is True and p.get("state") not in {"running","interrupted","quota_unknown","authentication_failed","waiting_required_general_data","disk_reserve_reached","quota_margin_reached","quota_exhausted","opening_window_yield"}).lower(), str(priority.get("actionable_known_window_partitions", priority.get("pending_known_window_partitions",0))>0 or priority.get("due_publication_rechecks",0)>0).lower())')"
+            'import json; from pathlib import Path; p=json.loads(Path("data_finlab/intraday/market_status.json").read_text()); priority=p.get("minute_priority",{}); print(p.get("state", "unverified").split(";", 1)[0], str(p.get("active_kind")=="tw_minute" and priority.get("tick_residual_allowed") is True and p.get("state") not in {"running","interrupted","quota_unknown","authentication_failed","waiting_required_general_data","disk_reserve_reached","quota_margin_reached","quota_exhausted"}).lower(), str(priority.get("actionable_known_window_partitions", priority.get("pending_known_window_partitions",0))>0 or priority.get("due_publication_rechecks",0)>0).lower())')"
           read -r finlab_minute_state finlab_minute_cleared finlab_minute_actionable <<< "$finlab_minute_result"
           if [[ "$finlab_minute_cleared" == "true" ]]; then
             break

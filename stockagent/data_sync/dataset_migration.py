@@ -45,7 +45,7 @@ from stockagent.data_sync.archive_schedule import (MIGRATION_COMMIT_CONTRACT,
 CONTRACT = "all_catalog_incremental_migration_v1"
 PRIVATE_RELATIVE = ".local-state/private-history"
 CONTROL_SCOPE = "recursive_mutable_controls_v27"
-TW_PUBLIC_CONTROL_SCOPE = "tw_public_working_tables_v28"
+TW_PUBLIC_CONTROL_SCOPE = "tw_public_working_tables_v29"
 FROZEN_CONTROLS_INLINE_LIMIT = 4096
 FINLAB_ANNUAL_PART = re.compile(r'normalized/builds/[0-9a-f]{24}/part-[0-9]{4}\.parquet')
 MIGRATION_OPERATIONS = Path('/var/lib/stockagent/lakehouse-control/dataset-versions/operations')
@@ -158,7 +158,8 @@ def _run_local_snapshot(operation, preparation, expected, attempt, dataset, capt
                         *, state="preparing_local_sqlite"):
     """Only the fixed operation's C journal and E scratch may change in this phase."""
     try:
-        with _operation_owner(operation, wait_seconds=120):
+        with _catalog_journal(operation, scoped=operation.parent == MIGRATION_OPERATIONS, wait_seconds=120) as journal:
+            original = _progress_generation(operation) if journal else None
             current = json.loads((operation.parent.parent / "current.json").read_bytes())
             progress_path = operation / "progress.json"
             progress = json.loads(progress_path.read_bytes())
@@ -171,8 +172,9 @@ def _run_local_snapshot(operation, preparation, expected, attempt, dataset, capt
             try:
                 from stockagent.data_sync.workspace_volume import migration_scratch
 
-                with migration_scratch(_historical_scratch_scope(dataset, status, Path('/srv/stockagent-packed'))
-                                       and operation.parent == MIGRATION_OPERATIONS):
+                with (migration_scratch(_historical_scratch_scope(dataset, status, Path('/srv/stockagent-packed'))
+                                        and operation.parent == MIGRATION_OPERATIONS),
+                      journal.prepare() if journal else nullcontext()):
                     capture()
             except (OSError, ValueError, SnapshotError, sqlite3.Error) as error:
                 status.update(state="waiting_retry", error_type=type(error).__name__, error=str(error),
@@ -181,6 +183,10 @@ def _run_local_snapshot(operation, preparation, expected, attempt, dataset, capt
             else:
                 status.update(state="pending", retry_at_unix=0)
             progress["updated_at_utc"] = _now()
+            if journal:
+                journal.check()
+                if _progress_generation(operation) != original:
+                    raise _MigrationOwnerBusy('local capture lost its exact progress generation')
             atomic_write_json(progress_path, progress)
     except PackedPublicationBusy:
         return 3
@@ -433,6 +439,10 @@ def migration_owner_observation(directory, owner):
         if os.fstat(descriptor).st_ino != path.lstat().st_ino:
             raise ValueError('migration owner lock inode changed during status')
         matches = _same_migration_process(owner)
+        if not held and os.path.lexists(directory/'progress-writer.lock'):
+            writer = _progress_writer_pid(directory)
+            held = writer is not None
+            matches = matches and (not held or writer == owner['pid'])
         return {'lock_held': held, 'process_matches': matches}
     finally:
         os.close(descriptor)
@@ -598,7 +608,7 @@ class _MigrationOwnerBusy(PackedPublicationBusy):
 
 
 @contextmanager
-def _operation_owner(directory: Path, *, wait_seconds=0):
+def _operation_owner(directory: Path, *, wait_seconds=0, _shared=False):
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     if directory.resolve() != directory:
         raise SnapshotError("migration journal must not be redirected")
@@ -606,13 +616,14 @@ def _operation_owner(directory: Path, *, wait_seconds=0):
     descriptor = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(descriptor, (fcntl.LOCK_SH if _shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
         except BlockingIOError:
             if wait_seconds <= 0:
                 raise _MigrationOwnerBusy("the original migration operation is still active") from None
             # flock(1) blocks on this same open file description. The grant
             # survives the child and stays with this transaction until close.
-            code = subprocess.run(['/usr/bin/flock','--exclusive','--timeout',str(wait_seconds),str(descriptor)],
+            code = subprocess.run(['/usr/bin/flock','--shared' if _shared else '--exclusive',
+                                   '--timeout',str(wait_seconds),str(descriptor)],
                                   pass_fds=(descriptor,), timeout=wait_seconds+3, check=False).returncode
             if code == 1:
                 raise _MigrationOwnerBusy("the original migration operation is still active") from None
@@ -623,14 +634,259 @@ def _operation_owner(directory: Path, *, wait_seconds=0):
         os.close(descriptor)
 
 
+def _progress_generation(operation):
+    from stockagent.data_sync.packed_object_placement import signature
+
+    return tuple(tuple(signature(path)) for path in
+                 (operation.parent.parent/'current.json', operation/'plan.json', operation/'progress.json'))
+
+
+def _journal_inode(path, descriptor=None):
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
+            or info.st_mode & 0o077 or (descriptor is not None and not os.path.samestat(info, os.fstat(descriptor)))):
+        raise SnapshotError('catalog journal lock changed')
+    return info
+
+
+def _progress_writer_pid(operation):
+    from stockagent.data_sync.kernel_locks import exclusive_flock_owner, whole_file_locks
+
+    path = operation/'progress-writer.lock'
+    info = _journal_inode(path)
+    owner = _journal_inode(operation/'owner.lock')
+    locks = Path('/proc/locks').read_text(encoding='ascii')
+    if (not os.path.samestat(info, _journal_inode(path))
+            or not os.path.samestat(owner, _journal_inode(operation/'owner.lock'))):
+        raise SnapshotError('progress writer changed')
+    pid = exclusive_flock_owner(locks, (os.major(info.st_dev), os.minor(info.st_dev)), info.st_ino)
+    if pid is not None and ('FLOCK', 'READ', pid, False) in whole_file_locks(
+            locks, (os.major(owner.st_dev), os.minor(owner.st_dev)), owner.st_ino):
+        return pid
+    return None
+
+
+def _journal_lock(stack, path, *, create=False, shared=False):
+    flags = os.O_CREAT | os.O_RDWR if create else os.O_RDONLY
+    fd = os.open(path, flags | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    stack.callback(os.close, fd)
+    _journal_inode(path, fd)
+    try:
+        fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise _MigrationOwnerBusy('catalog journal busy') from None
+    _journal_inode(path, fd)
+    return fd
+
+
+class _ProgressWriter:
+    """Keep one writer and exclude every original EX owner, even during a handoff."""
+
+    def __init__(self, operation, stack, owner):
+        self.operation = operation
+        self.owner = owner
+        self.gate = _journal_lock(stack, operation/'journal-turn.lock', create=True)
+        # Close admission before assuming a reused PID/attempt. ExitStack
+        # drops the writer first, including during interrupted acquisition.
+        self.writer = _journal_lock(stack, operation/'progress-writer.lock', create=True)
+        self.open = False
+        self.check()
+
+    def check(self):
+        if self.open:
+            raise SnapshotError('journal write during scoped preparation')
+        for name, fd in (('owner', self.owner), ('progress-writer', self.writer), ('journal-turn', self.gate)):
+            _journal_inode(self.operation/(name+'.lock'), fd)
+
+    @contextmanager
+    def prepare(self):
+        self.check()
+        # A fresh nonce for *each* window rejects stale tickets even if the
+        # progress file has not moved. Never convert a live EX flock to SH.
+        if os.pwrite(self.gate, os.urandom(32), 0) != 32:
+            raise SnapshotError('short journal turn token')
+        fcntl.flock(self.gate, fcntl.LOCK_UN)
+        self.open = True
+
+        def close():
+            if self.open:
+                # Only a short cut may hold this gate, never a process
+                # waiting for publication locks, capacity, hashing or copies.
+                fcntl.flock(self.gate, fcntl.LOCK_EX)
+                self.open = False
+                self.check()
+        try:
+            yield close
+        finally:
+            close()
+
+    def wrap(self, original):
+        @contextmanager
+        def turn(waiting):
+            with original(waiting) as join, self.prepare() as close:
+                def commit():
+                    close()
+                    if join is not None:
+                        join()
+                yield commit
+        return turn
+
+
 @contextmanager
-def _local_census_turn(descriptor, current_path, binding, *, stopped, waiting):
+def _catalog_journal(operation, *, scoped, wait_seconds=0):
+    # Original readers and writers take owner.lock EX. SH pins that same
+    # inode without an upgrade gap. Only the new sole writer can lend a turn.
+    with (_operation_owner(operation, wait_seconds=wait_seconds, _shared=scoped) as owner,
+          ExitStack() as stack):
+        yield _ProgressWriter(operation, stack, owner) if scoped else None
+
+
+@contextmanager
+def migration_retirement_turn(operation, plan_sha256, targets, *, control=None, expected=None, version_fd=None):
+    """Short nonblocking gate for a positive, unrelated set of dataset heads.
+
+    Take the original publication/retention locks before this gate. Never
+    write the journal here. This is not authority to delete any object.
+    A None digest is reserved for the local prepared SQLite child path.
+    """
+    from stockagent.data_sync.packed_object_placement import regular_document, signature
+
+    def require(value):
+        if not value:
+            raise _MigrationOwnerBusy('unproven or expired catalog turn')
+
+    require(operation.parent == MIGRATION_OPERATIONS and operation.resolve(strict=True) == operation
+            and bool(re.fullmatch('[a-f0-9]{16}-[a-f0-9]{32}', operation.name))
+            and operation.name.startswith(plan_sha256[:16]+'-') and bool(targets))
+    with ExitStack() as stack:
+        # Freeze operation selection too. A caller that already holds the
+        # version EX must prove that exact descriptor rather than relock it.
+        version_path = operation.parent.parent/'owner.lock'
+        owns_version = version_fd is None
+        if owns_version:
+            version_fd = _journal_lock(stack, version_path, shared=True)
+
+        def check_version():
+            from stockagent.data_sync.kernel_locks import whole_file_locks
+            st = _journal_inode(version_path, version_fd)
+            fields = Path('/proc/self/fdinfo', str(version_fd)).read_text(encoding='ascii').splitlines()
+            records = '\n'.join(line[5:].strip() for line in fields if line.startswith('lock:'))
+            mode = 'READ' if owns_version else 'WRITE'
+            require(('FLOCK', mode, os.getpid(), False) in whole_file_locks(
+                records, (os.major(st.st_dev), os.minor(st.st_dev)), st.st_ino))
+        check_version()
+        pin = _journal_lock(stack, operation/'owner.lock', shared=True)
+        gate = _journal_lock(stack, operation/'journal-turn.lock')
+        token = os.pread(gate, 32, 0)
+        require(len(token) == 32)
+        current = operation.parent.parent/'current.json'
+        generation = _progress_generation(operation)
+        selection = regular_document(current, limit=16*1024**2)
+        plan = regular_document(operation/'plan.json', limit=16*1024**2)
+        state = regular_document(operation/'progress.json', limit=16*1024**2)
+        require(selection.get('operation_directory') == str(operation)
+                and selection.get('contract') == plan.get('contract') == state.get('contract') == CONTRACT
+                and selection.get('plan_sha256') == state.get('plan_sha256') == plan.get('plan_sha256') == plan_sha256
+                and _identity({'catalog':plan['catalog'], 'policy':plan['policy']}) == plan_sha256)
+        owner = state['runtime_owner']
+        rows = state['datasets']
+        busy = [(name, row) for name, row in rows.items()
+                if row['state'] in LOCAL_CAPTURE_STATES or row['state'] in {'processing', 'recovery'}]
+        registry = {entry['dataset']: entry for entry in plan['catalog']}
+        require(len(busy) == 1 and rows.keys() == registry.keys() and len(registry) == len(plan['catalog']))
+        name, active = busy[0]
+        require(name not in targets and active.get('owner_activity_id') == owner.get('activity_id')
+                and bool(owner.get('activity_id')) and bool(active.get('attempt_id')))
+        if active['state'] in LOCAL_CAPTURE_STATES:
+            require(owner.get('active_dataset') is None and owner.get('active_attempt_id') is None)
+        else:
+            require(active['state'] == 'processing' and owner.get('active_dataset') == name
+                    and owner.get('active_attempt_id') == active['attempt_id'])
+        fixed, witnesses = {}, {}
+        for target, digest in targets.items():
+            require(target in rows and re.fullmatch('[a-z0-9][a-z0-9-]{0,127}', target))
+            row = rows[target]
+            require(row.get('domain') == ('shared' if registry[target]['publish'] else 'host_private'))
+            head = row
+            if head['state'] not in COMMITTED_STATES:
+                require(head['state'] == 'waiting_retry')
+                previous = _refresh_previous_record(operation, target, row)
+                require(previous is not None)
+                path, head = previous
+                witnesses[path] = signature(path)
+            actual = head.get('manifest_sha256')
+            require(head['state'] in COMMITTED_STATES and isinstance(actual, str)
+                    and re.fullmatch('[a-f0-9]{64}', actual))
+            if control is not None:
+                require(len(targets) == 1 and target == control.stem and row.get('domain') == 'host_private'
+                        and control.resolve(strict=True) == control and control.parent in {
+                            operation/'preparations',
+                            _source_refresh_control_root(operation, target, row.get('freshness_refresh'))/'preparations'})
+                witnesses[control] = signature(control)
+            require(actual == digest or (control is not None and digest is None))
+            fixed[target] = actual
+        ticket = (token, generation, fixed, witnesses, owner['pid'], owner['start_ticks'], owner['boot_id'])
+        require(expected is None or ticket == expected)
+
+        def fence():
+            check_version()
+            require(_progress_generation(operation) == generation and os.pread(gate, 32, 0) == token
+                    and _same_migration_process(owner) and _progress_writer_pid(operation) == owner['pid']
+                    and all(signature(path) == stamp for path, stamp in witnesses.items()))
+            _journal_inode(operation/'owner.lock', pin)
+            _journal_inode(operation/'journal-turn.lock', gate)
+        fence()
+        yield ticket, fence
+
+
+@contextmanager
+def _preparation_retirement_owner(operation, control, active, plan, wait):
+    # Preserve the old exclusive protocol for idle and historical operations.
+    # When the active writer offers a scope, do all expensive checks outside
+    # that scope; reacquire it for the exact original generation at commit.
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(_operation_owner(operation))
+        except _MigrationOwnerBusy:
+            if operation != active or not (operation/'journal-turn.lock').exists():
+                if not wait:
+                    raise
+            else:
+                targets = {control.stem: None}
+                try:
+                    with migration_retirement_turn(operation, plan, targets, control=control) as (ticket, _):
+                        pass
+                except _MigrationOwnerBusy:
+                    if not wait:
+                        raise
+                else:
+                    yield lambda: migration_retirement_turn(
+                        operation, plan, targets, control=control, expected=ticket)
+                    return
+            stack.enter_context(_operation_owner(operation, wait_seconds=wait))
+        yield None
+
+
+@contextmanager
+def _local_census_turn(descriptor, current_path, binding, *, stopped, waiting, activity_prepare=None):
     """Retain the per-operation owner while offering D maintenance its own turn."""
     lock = current_path.parent/'owner.lock'
     original = os.fstat(descriptor)
+    def validate():
+        current = json.loads(current_path.read_bytes())
+        if (not os.path.samestat(original, lock.lstat()) or lock.is_symlink()
+                or (current.get('operation_directory'), current.get('plan_sha256')) != binding):
+            raise PackedPublicationBusy('original operation changed while the local census ran')
     fcntl.flock(descriptor, fcntl.LOCK_UN)
     try:
-        yield
+        with (activity_prepare() if activity_prepare is not None else nullcontext()) as rejoin:
+            def commit():
+                if rejoin is not None:
+                    rejoin()
+                if stopped():
+                    raise PackedPublicationBusy('original operation stopped before head commit')
+                validate()
+            yield commit
     finally:
         while True:
             try:
@@ -641,10 +897,7 @@ def _local_census_turn(descriptor, current_path, binding, *, stopped, waiting):
                     raise InterruptedError('original worker stopped waiting for the D publication turn') from None
                 waiting()
                 time.sleep(2)
-        current = json.loads(current_path.read_bytes())
-        if (not os.path.samestat(original, lock.lstat()) or lock.is_symlink()
-                or (current.get('operation_directory'), current.get('plan_sha256')) != binding):
-            raise PackedPublicationBusy('original operation changed while the local census ran')
+        validate()
 
 
 def _openbb_audit_scratch_paths(source: Path) -> list[str]:
@@ -656,6 +909,47 @@ def _openbb_audit_scratch_paths(source: Path) -> list[str]:
         return sorted('_state/' + entry.name for entry in entries
                       if re.fullmatch(r'file-audit-[a-z0-9_]{8}', entry.name)
                       and entry.is_dir(follow_symlinks=False))
+
+
+_DATABASE_EXTENSIONS = (".db", ".sqlite", ".sqlite3")
+_SCAN_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+
+
+def _sqlite_header(name, *, parent=None, device=None):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    with os.fdopen(os.open(name, flags, dir_fd=parent), "rb") as file:
+        info = os.fstat(file.fileno())
+        if device is not None and info.st_dev != device:
+            raise SnapshotError("SQLite discovery crossed outside its fixed source mounts")
+        return stat.S_ISREG(info.st_mode) and file.read(16) == b"SQLite format 3\x00"
+
+
+def _finmind_sqlite_hints(source, excluded, previous_states):
+    """Prior names accelerate *positive* enrollment only. Never infer completeness."""
+    databases = []
+    for relative in previous_states:
+        if not isinstance(relative, str) or not relative.lower().endswith(_DATABASE_EXTENSIONS):
+            continue
+        path = _safe_relative_path(relative, "previous SQLite location")
+        if (path.as_posix() != relative or any(relative == name or relative.startswith(name + '/')
+                                               for name in excluded)):
+            continue
+        # Probe only the precise previous relative names. Walk each component
+        # without following links. An absent candidate still has to pass the
+        # complete independent directory census before preparation is closed.
+        try:
+            with ExitStack() as owner:
+                parent = os.open(source, _SCAN_DIRECTORY)
+                owner.callback(os.close, parent)
+                for part in path.parts[:-1]:
+                    parent = os.open(part, _SCAN_DIRECTORY, dir_fd=parent)
+                    owner.callback(os.close, parent)
+                if (stat.S_ISREG(os.stat(path.name, dir_fd=parent, follow_symlinks=False).st_mode)
+                        and _sqlite_header(path.name, parent=parent)):
+                    databases.append(source / path)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+    return sorted(databases, key=lambda path: (path.relative_to(source).parts[:-1], path.name))
 
 
 def _sqlite_databases(source: Path, excluded: list[str], *, progress=None) -> list[Path]:
@@ -690,17 +984,152 @@ def _sqlite_databases(source: Path, excluded: list[str], *, progress=None) -> li
                 examined += 1
                 if examined % 1024 == 0 and time.monotonic() - last_report >= 5:
                     report()
-                if not entry.name.lower().endswith((".db", ".sqlite", ".sqlite3")) or entry.path in ignored:
+                if not entry.name.lower().endswith(_DATABASE_EXTENSIONS) or entry.path in ignored:
                     continue
                 if not entry.is_file(follow_symlinks=False):
                     continue
-                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-                with os.fdopen(os.open(entry.path, flags), "rb") as file:
-                    if stat.S_ISREG(os.fstat(file.fileno()).st_mode) and file.read(16) == b"SQLite format 3\x00":
-                        databases.append(Path(entry.path))
+                if _sqlite_header(entry.path):
+                    databases.append(Path(entry.path))
     report()
     # Keep the original parent-first order without sorting millions of unrelated file names.
     return sorted(databases, key=lambda path: (path.relative_to(source).parts[:-1], path.name))
+
+
+def _new_wal_growth(size):
+    """The pinned online backup creates one empty destination, not a copy of its WAL."""
+    if type(size) is not int or not 0 < size < 2**61:
+        raise SnapshotError('invalid native page footprint')
+    # Round the payload and include two extra 32 MiB extents for the empty
+    # destination journal, metadata and allocation rounding at either end.
+    quantum = 32 * 1024**2
+    return ((size + quantum - 1) // quantum + 2) * quantum
+
+
+def _empty_wal_stage(staging):
+    return (staging.resolve(strict=True) == staging
+            and {p.name for p in staging.iterdir()} == {'backup-intent.json'}
+            and not (staging/'backup-intent.json').is_symlink())
+
+
+def _pending_native_growth(operation, row, workspace):
+    """One small scheduling hint. Only the pinned transaction can admit bytes."""
+    if (operation.parent != MIGRATION_OPERATIONS or not row.get('freshness_refresh')
+            or row.get('error_type') != 'CapacityDeferred'):
+        return None
+    from stockagent.data_sync.packed_object_placement import regular_document
+    try:
+        control = _source_refresh_control_root(operation, 'local-openbb', row['freshness_refresh'])
+        doc = regular_document(control/'preparations/local-openbb.json')
+        source = Path(row['source'])
+        if (doc['dataset'] != 'local-openbb' or doc['source'] != str(source)
+                or source != Path(__file__).resolve().parents[2]/'data_openBB'):
+            return None
+        pending = next(x for x in doc['sqlite_states'] if 'snapshot_id' not in x)
+        stage = Path(pending['retained_snapshot_staging'])
+        if (pending['native_backup_state'] != 'pending' or 'consistent_state' in pending
+                or pending['source_relative'] != '_state/openbb_archive.sqlite3'
+                or stage.parent != workspace/'migration/dataset-versions'/operation.name/'sqlite-snapshots'
+                or not re.fullmatch(r'sqlite-[0-9a-f]{32}', stage.name) or not _empty_wal_stage(stage)):
+            return None
+        database = source/pending['source_relative']
+        marker = regular_document(stage/'backup-intent.json')
+        if (marker != dict(contract='owned_sqlite_backup_intent_v1',source=str(database),
+                           source_relative=pending['source_relative'],target='snapshot.sqlite3')
+                or database.resolve(strict=True) != database or not database.is_file()):
+            return None
+        with database.open('rb') as stream:
+            if stream.read(20)[18:] != b'\x02\x02':
+                return None
+            return _new_wal_growth(os.fstat(stream.fileno()).st_size)
+    except (OSError, ValueError, KeyError, TypeError, StopIteration, SnapshotError):
+        return None
+
+
+@contextmanager
+def _wal_workspace(original, staging):
+    from stockagent.data_sync.workspace_volume import reserve_write
+    if not original.in_transaction or not _empty_wal_stage(staging):
+        raise SnapshotError('new WAL backup lost its private stage or pinned source')
+    count = original.execute('PRAGMA page_count').fetchone()[0]
+    width = original.execute('PRAGMA page_size').fetchone()[0]
+    growth = _new_wal_growth(count * width)
+    token = hashlib.sha256(('native-sqlite-pages:' + str(staging)).encode()).hexdigest()
+    with reserve_write(growth, key=token):
+        if not _empty_wal_stage(staging):
+            raise SnapshotError('new WAL backup destination appeared during admission')
+        # Never permit replacement of an existing backup in the reduced budget.
+        fd = os.open(staging/'snapshot.sqlite3', os.O_CREAT|os.O_EXCL|os.O_RDONLY|os.O_NOFOLLOW, 0o600)
+        try:
+            yield count * width, fd
+        finally:
+            os.close(fd)
+
+
+_WAL_LOCALITY_MIN = 1 << 30
+
+
+def _wal_hint_room(workspace, size):
+    from stockagent.data_sync import workspace_volume
+    from stockagent.data_sync.packed_sqlite_delta import resident_memory_headroom
+    import shutil
+    for name, cap in (('memory', 4), ('io', 22)):
+        reading = Path('/proc/pressure', name).read_text().split('full avg10=')[1].split()[0]
+        if not 0 <= float(reading) < cap:
+            return False
+    floor = workspace_volume.configuration()['minimum_free_bytes']
+    return (resident_memory_headroom() > size * 2 and floor > 0
+            and all(p.is_mount() and shutil.disk_usage(p).free > floor
+                    for p in (workspace, Path('/mnt/e'))))
+
+
+def _wal_resident(fd, offset, length):
+    import ctypes as c
+    import mmap
+    vec = (c.c_ubyte * (length // mmap.PAGESIZE))()
+    # The private mapping only furnishes an address for mincore. Never touch its pages.
+    with mmap.mmap(fd, length, access=mmap.ACCESS_COPY, offset=offset) as buf:
+        address = c.addressof(c.c_char.from_buffer(buf))
+        if c.CDLL(None).mincore(c.c_void_p(address), c.c_size_t(length), vec):
+            raise OSError('unsupported mincore')
+    return bytes(vec)
+
+
+def _wal_populate(fd, offset, length):
+    import mmap
+    with mmap.mmap(fd, length, access=mmap.ACCESS_READ, offset=offset) as buf:
+        buf.madvise(getattr(mmap, 'MADV_POPULATE_READ', 22))  # Linux 5.14+
+
+
+def _wal_locality(target, fd, expected, workspace, heartbeat):
+    """Best effort only on a newly created, standalone, owned OpenBB backup."""
+    if expected < _WAL_LOCALITY_MIN:
+        return
+    for offset in range(0, expected, 8 << 20):
+        try:
+            import sys
+            import mmap
+            length = min(8 << 20, expected - offset)
+            if sys.platform != 'linux' or length % mmap.PAGESIZE:
+                return
+            if offset % (64 << 20) == 0 and not _wal_hint_room(workspace, expected):
+                return
+            st = os.fstat(fd)
+            if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size != expected
+                    or st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o600
+                    or target.resolve(strict=True) != target or not os.path.samestat(st, target.lstat())):
+                return
+            pages = _wal_resident(fd, offset, length)
+            hinted = False
+            for miss in re.finditer(b'\x00{32,}', pages):
+                _wal_populate(fd, offset + miss.start() * mmap.PAGESIZE,
+                              (miss.end() - miss.start()) * mmap.PAGESIZE)
+                hinted = True
+            if hinted:
+                time.sleep(0.008)
+        except (OSError, MemoryError, BufferError, OverflowError, RuntimeError, ImportError,
+                AttributeError, ValueError, TypeError, LookupError, StopIteration):
+            return
+        heartbeat('checking_sqlite_snapshot')
 
 
 def _snapshot_sqlite(database: Path, staging: Path, logical_path: str, *, progress=None) -> dict:
@@ -755,7 +1184,18 @@ def _snapshot_sqlite(database: Path, staging: Path, logical_path: str, *, progre
         staging.mkdir(mode=0o700)
         atomic_write_json(staging / "backup-intent.json", marker)
     target = staging / "snapshot.sqlite3"
-    _require_capture_headroom(staging.parent, database.stat().st_size)
+    native_pages = False
+    if (logical_path == '_state/openbb_archive.sqlite3' and _empty_wal_stage(staging)
+            and database == Path(__file__).resolve().parents[2]/'data_openBB'/logical_path):
+        from stockagent.data_sync import workspace_volume
+        if workspace_volume.ENROLLMENT.is_file():
+            workspace = Path(workspace_volume.configuration()['mount_point'])
+            native_pages = (staging.parent.name == 'sqlite-snapshots'
+                            and staging.parents[2] == workspace/'migration/dataset-versions'
+                            and re.fullmatch(r'sqlite-[0-9a-f]{32}',staging.name) is not None
+                            and database.resolve(strict=True) == database)
+    if not native_pages:
+        _require_capture_headroom(staging.parent, database.stat().st_size)
     if any(path.is_symlink() for path in staging.iterdir()):
         raise SnapshotError("native SQLite scratch is redirected")
     from stockagent.data_sync.materialized_cache import process_references_many
@@ -770,7 +1210,7 @@ def _snapshot_sqlite(database: Path, staging: Path, logical_path: str, *, progre
                     if type(total) is int and type(remaining) is int and total > 0 else {})
         report('snapshotting_sqlite_state', **counters)
     with closing(sqlite3.connect("file:" + quote(str(database), safe="/") + "?mode=ro", uri=True,
-                                 timeout=5)) as original, closing(sqlite3.connect(target)) as snapshot:
+                                 timeout=5)) as original, ExitStack() as held:
         journal_mode = original.execute("PRAGMA journal_mode").fetchone()[0]
         if journal_mode == "wal":
             # Pin one WAL end mark before incremental backup. Otherwise busy
@@ -779,7 +1219,17 @@ def _snapshot_sqlite(database: Path, staging: Path, logical_path: str, *, progre
             # transaction on a rollback-journal source.
             original.execute("BEGIN")
             original.execute("SELECT rootpage FROM sqlite_schema LIMIT 1").fetchall()
+        expected_size = None
+        if native_pages and journal_mode == "wal":
+            expected_size, owned_fd = held.enter_context(_wal_workspace(original, staging))
+        elif native_pages:
+            _require_capture_headroom(staging.parent, database.stat().st_size)
+        snapshot = held.enter_context(closing(sqlite3.connect(target)))
         original.backup(snapshot, pages=1024, progress=sqlite_progress, sleep=0.05)
+        if expected_size is not None:
+            if target.stat().st_size != expected_size:
+                raise SnapshotError('native backup differs from its pinned SQLite page count')
+            original.rollback()  # No source WAL pin during destination integrity checks.
         # Only the owned backup destination is normalized. A portable closed
         # backup must not depend on live destination WAL/SHM files, and a
         # connection context manager alone does NOT close its connection.
@@ -788,6 +1238,8 @@ def _snapshot_sqlite(database: Path, staging: Path, logical_path: str, *, progre
         if snapshot.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
             raise SnapshotError("native SQLite backup did not become a standalone database")
         report('checking_sqlite_snapshot', force=True)
+        if expected_size is not None and not snapshot.in_transaction:
+            _wal_locality(target, owned_fd, expected_size, workspace, report)
         if progress is not None:
             def sqlite_check_heartbeat():
                 report('checking_sqlite_snapshot')
@@ -927,6 +1379,9 @@ def _mutable_control_file_locations(source: Path) -> dict[str, tuple[str, ...]]:
 
         locations['.'] = tuple(name+'.parquet.source.json' for name in TW_INDEX_FUTURES_TABLES)
     if source.name == 'data_tw_public':
+        # The daily collector atomically replaces this run summary alongside
+        # its CSV. Bind the named file to the current preparation only.
+        locations['shioaji'] += ('download_summary.json',)
         # Both original builders atomically publish these exact companions.
         # They are separate fixed observations, not a globally atomic pair.
         from stockagent.data_sync.partitioned_publication_heads import (
@@ -1446,8 +1901,80 @@ def _freeze_futures_contract_catalog(source, staging, frozen, excluded):
         frozen[manifest_name]['previous_observed_receipt'] = previous
 
 
+def _plain_control_name(name, json_control, all_json, control_names):
+    return ((json_control or name == ".sync.lock")
+            and (all_json or name in control_names or name.endswith(("_status.json", "_progress.json", "_state.json"))))
+
+
+def _finmind_control_walk(source, excluded, mounts, databases, advance, control_files, control_names):
+    """One mandatory census for FinMind controls and every SQLite candidate.
+
+    Keep only a directory frontier and the matched filenames. Check the
+    descriptor of *every* directory, including those without any controls.
+    """
+    mounted = {str(root): (device, inode) for root, device, inode in mounts}
+    ignored = {str(source / name) for name in excluded}
+    exact = {str(source / folder): names for folder, names in control_files.items()}
+    root = str(source)
+    if root not in mounted:
+        raise SnapshotError("FinMind control root is not enrolled")
+    pending = [(root, mounted[root][0], False)]
+    while pending:
+        directory, device, latest = pending.pop()
+        expected_inode = None
+        if directory in mounted:
+            device, expected_inode = mounted[directory]
+        children, files = [], []
+        advance(True)
+        descriptor = os.open(directory, _SCAN_DIRECTORY)
+        try:
+            info = os.fstat(descriptor)
+            if info.st_dev != device or (expected_inode is not None and info.st_ino != expected_inode):
+                raise SnapshotError("local control capture crossed outside its fixed source mounts")
+            named = exact.get(directory, ())
+            all_json = latest or directory == root
+            with os.scandir(descriptor) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        child = directory + "/" + entry.name
+                        if child not in ignored:
+                            children.append(child)
+                        continue
+                    advance(False)
+                    lower = entry.name.lower()
+                    if lower.endswith(_DATABASE_EXTENSIONS):
+                        path = directory + "/" + entry.name
+                        if (path not in ignored and entry.is_file(follow_symlinks=False)
+                                and _sqlite_header(entry.name, parent=descriptor, device=device)):
+                            databases.append(Path(path))
+                    elif (entry.name in named or
+                          _plain_control_name(entry.name, lower.endswith(".json"), all_json, control_names)):
+                        files.append(entry.name)
+        finally:
+            os.close(descriptor)
+        if files:
+            yield directory, [], files
+        pending.extend((child, device, latest or child.endswith("/latest"))
+                       for child in sorted(children, reverse=True))
+
+
+def _finmind_sqlite_exclusions(source, relative):
+    # In particular, a path previously occupied by a database cannot hide
+    # a new subtree during the census. Never traverse a redirected root.
+    names = (relative, relative + "-wal", relative + "-shm", relative + "-journal")
+    for name in names:
+        try:
+            info = (source / name).lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            raise SnapshotError("FinMind SQLite path is no longer a regular file")
+    return names
+
+
 def _freeze_controls(source: Path, staging: Path, excluded: list[str], *, existing=None,
-                     progress=None, upgrade_from=None, local_mounts=(), immutable_paper_journal=False) -> dict:
+                     progress=None, upgrade_from=None, local_mounts=(), immutable_paper_journal=False,
+                     discover_sqlite=None, intent_excluded=None) -> dict:
     """Freeze bounded controls and known atomically published mutable outputs.
 
     Unknown in-place writers are NOT silently accepted: the canonical source
@@ -1459,12 +1986,17 @@ def _freeze_controls(source: Path, staging: Path, excluded: list[str], *, existi
     staging.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     intent_path = staging.with_suffix(".intent.json")
     scope = TW_PUBLIC_CONTROL_SCOPE if source.name == 'data_tw_public' else CONTROL_SCOPE
-    intent = {"contract": scope, "source": str(source), "excluded": sorted(excluded)}
+    previous_tw = ('tw_public_working_tables_v28',) if source.name == 'data_tw_public' else ()
+    if intent_excluded is not None and (source.name != 'data_finmind' or upgrade_from != CONTROL_SCOPE
+            or not set(intent_excluded) < set(excluded) or discover_sqlite is not None):
+        raise SnapshotError("invalid prior FinMind control scope")
+    intent = {"contract": scope, "source": str(source),
+              "excluded": sorted(excluded if intent_excluded is None else intent_excluded)}
     if intent_path.exists():
         previous_intent = json.loads(intent_path.read_bytes())
         if intent_path.is_symlink() or previous_intent not in tuple(
                 {**intent, "contract": version} for version in
-                (scope, CONTROL_SCOPE, "recursive_mutable_controls_v2", "recursive_mutable_controls_v3",
+                (scope, *previous_tw, CONTROL_SCOPE, "recursive_mutable_controls_v2", "recursive_mutable_controls_v3",
                  "recursive_mutable_controls_v4", "recursive_mutable_controls_v5",
                  "recursive_mutable_controls_v6", "recursive_mutable_controls_v7",
                  "recursive_mutable_controls_v8", "recursive_mutable_controls_v9",
@@ -1504,6 +2036,8 @@ def _freeze_controls(source: Path, staging: Path, excluded: list[str], *, existi
                       "logical_bytes_processed": 0, "logical_bytes_total": None,
                       "files_examined": examined, "controls_frozen": len(frozen),
                       "control_bytes_frozen": captured_bytes,
+                      **({'additional_sqlite_found':len(discover_sqlite)}
+                         if discover_sqlite is not None else {}),
                       **({'control_scan_total':scan_total} if scan_total is not None else {})})
     report()
     control_names = {"state.json", "manifest.json", "checkpoint.json", "cursor.json", "current.json",
@@ -1512,6 +2046,9 @@ def _freeze_controls(source: Path, staging: Path, excluded: list[str], *, existi
     control_file_locations = _mutable_control_file_locations(source)
     streamed_control_locations = _mutable_streamed_control_locations(source)
     json_control_locations = _mutable_json_control_locations(source)
+    if discover_sqlite is not None and (source.name != 'data_finmind' or upgrade_from is not None
+            or not local_mounts or published_locations or streamed_control_locations or json_control_locations):
+        raise SnapshotError("shared discovery requires the full FinMind control census")
     def walk_error(error):
         raise error
     if upgrade_from in {'recursive_mutable_controls_v3', 'recursive_mutable_controls_v4',
@@ -1525,7 +2062,7 @@ def _freeze_controls(source: Path, staging: Path, excluded: list[str], *, existi
                         'recursive_mutable_controls_v19', 'recursive_mutable_controls_v20',
                         'recursive_mutable_controls_v21', 'recursive_mutable_controls_v22',
                         'recursive_mutable_controls_v23', 'recursive_mutable_controls_v24',
-                        'recursive_mutable_controls_v25', 'recursive_mutable_controls_v26', CONTROL_SCOPE, scope}:
+                        'recursive_mutable_controls_v25', 'recursive_mutable_controls_v26', CONTROL_SCOPE, scope, *previous_tw}:
         # Completed recursive censuses only need named delta probes. v4 added
         # reports/atomic outputs; v5 added rule-only TAIFEX, v6 news controls.
         # v7 adds native CEX reports/lock epochs and the official feature table;
@@ -1551,8 +2088,7 @@ def _freeze_controls(source: Path, staging: Path, excluded: list[str], *, existi
         # v26 observes the original Taiwan index futures working table references.
         # v27 captures FinMind option plans and the TW research feature reference.
         # TW v28 adds provider references, keeping other producers' censuses intact.
-        # Large receipt
-        # trees are observed directly into cold packs, never millions of copies.
+        # TW v29 adds the daily Shioaji run summary. Keep the existing captures.
         # Never rewalk millions of raw files or replace retained observations.
         locations = [source / name for name in control_file_locations]
         locations.extend(source / name for name in published_locations)
@@ -1576,6 +2112,21 @@ def _freeze_controls(source: Path, staging: Path, excluded: list[str], *, existi
                     files.update(member.name for member in directory.iterdir() if member.name.endswith('.json'))
                 yield directory, [], sorted(files)
         walks = delta_walks()
+    elif discover_sqlite is not None:
+        directories = 0
+        def advance(is_directory):
+            nonlocal directories, examined, last_progress
+            if is_directory:
+                directories += 1
+                check = not directories % 512
+            else:
+                examined += 1
+                check = not examined % 1024
+            if check and progress is not None and time.monotonic() - last_progress >= 5:
+                last_progress = time.monotonic()
+                report()
+        walks = _finmind_control_walk(source, excluded, local_mounts, discover_sqlite, advance,
+                                      control_file_locations, control_names)
     else:
         walks = os.walk(source, followlinks=False, onerror=walk_error)
     for directory, names, files in walks:
@@ -1591,16 +2142,18 @@ def _freeze_controls(source: Path, staging: Path, excluded: list[str], *, existi
                           if (relative / name).as_posix() not in excluded)
         if immutable_paper_journal and directory == source and not names:
             scan_total = len(files)
+        all_json = not relative.parts or "latest" in relative.parts
+        location = relative.as_posix()
         for name in sorted(files):
-            examined += 1
-            if (progress is not None and examined % 1024 == 0
+            if discover_sqlite is None:
+                examined += 1
+            if (discover_sqlite is None and progress is not None and examined % 1024 == 0
                     and time.monotonic() - last_progress >= 5):
                 last_progress = time.monotonic()
                 report()
             # Classify names BEFORE constructing/stating millions of immutable
             # payload paths. Only candidate controls need a file-level stat.
             json_control = name.lower().endswith(".json")
-            location = relative.as_posix()
             named_file_control = name in control_file_locations.get(location, ())
             streamed_control = name in streamed_control_locations.get(location, ())
             json_lines = (source.name == 'data_tw_public' and (
@@ -1610,10 +2163,8 @@ def _freeze_controls(source: Path, staging: Path, excluded: list[str], *, existi
                 name in published_locations[location] if published_locations[location] is not None
                 else name.endswith('.parquet')))
             declared_json_control = json_control and location in json_control_locations
-            if not (published_payload or streamed_control or named_file_control or declared_json_control) and (
-                    (not json_control and name != ".sync.lock")
-                    or (relative.parts and "latest" not in relative.parts and name not in control_names
-                        and not name.endswith(("_status.json", "_progress.json", "_state.json")))):
+            if not (published_payload or streamed_control or named_file_control or declared_json_control
+                    or _plain_control_name(name, json_control, all_json, control_names)):
                 continue
             logical = (relative / name).as_posix()
             if logical in frozen or logical in excluded:
@@ -2395,7 +2946,7 @@ def retire_historical_frozen_preparation(*, apply, progress=None, continue_close
             if wait and progress:
                 progress({**wait_hint, 'stage':'waiting_catalog_retirement_turn', 'wait_seconds':wait,
                           'target_bytes':target, 'available_bytes':available})
-            with _operation_owner(operation, wait_seconds=wait):
+            with _preparation_retirement_owner(operation, control, active, active_plan, wait) as cut:
                 live = regular_document(current)
                 if (live.get('operation_directory'), live.get('plan_sha256')) != (str(active), active_plan):
                     continue
@@ -2440,6 +2991,7 @@ def retire_historical_frozen_preparation(*, apply, progress=None, continue_close
                         continue
                 return frozen.retire_loose_cold_copy(stage, row, apply=apply, progress=progress,
                                                      restore_waiver=waiver,
+                                                     **({'commit_turn':cut} if cut is not None else {}),
                                                      **({'preserve_unpublished':True} if unpublished else
                                                         {'recover_missing':True} if recover else {}))
         except (OSError, ValueError, SnapshotError) as error:
@@ -2573,7 +3125,40 @@ def _validate_prepared_controls(path, prepared, *, reuse_generations, progress=N
             atomic_write_json(path, prepared)
 
 
-def _private_preparation(entry: dict, args, source: Path, cold: Path, policy: dict) -> dict:
+@contextmanager
+def _news_sqlite_turn(args, source, preparation, source_owner, report):
+    """Lend the catalog only while copying the private SQLite stage under .build.lock."""
+    prepare = getattr(args, 'journal_preparation', None)
+    if source_owner is None or prepare is None:
+        yield
+        return
+    from stockagent.data_sync.kernel_locks import exclusive_flock_owner
+    from stockagent.data_sync.packed_object_placement import signature
+
+    def binding():
+        info = os.fstat(source_owner)
+        rows = Path('/proc/self/fdinfo', str(source_owner)).read_text(encoding='ascii').splitlines()
+        locks = '\n'.join(line[5:].strip() for line in rows if line.startswith('lock:'))
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or not os.path.samestat(info, (source/'.build.lock').lstat())
+                or exclusive_flock_owner(locks, (os.major(info.st_dev), os.minor(info.st_dev)), info.st_ino)
+                != os.getpid()):
+            raise SnapshotError('news build owner changed during SQLite capture')
+        return _progress_generation(args.migration_state), signature(preparation)
+
+    before = binding()
+    with prepare(lambda: report({'stage': 'waiting_D_publication_turn', 'acceptance': False})) as rejoin:
+        if not callable(rejoin):
+            raise SnapshotError('news SQLite capture lacks a catalog owner')
+        yield
+        rejoin()
+    # The version EX is restored on context exit. Never accept a stale intent
+    # or mutate the preparation while an unrelated short turn is still open.
+    if binding() != before or getattr(args, 'stop_requested', lambda: False)():
+        raise PackedPublicationBusy('news SQLite capture lost its original preparation')
+
+
+def _private_preparation(entry: dict, args, source: Path, cold: Path, policy: dict, *, news_owner=None) -> dict:
     """Persist SQLite bindings/control copies before attempting the main head.
 
     A busy cold writer or process restart must not copy a 10 GB database again.
@@ -2611,6 +3196,30 @@ def _private_preparation(entry: dict, args, source: Path, cold: Path, policy: di
         for row in prepared['sqlite_states']:
             _retire_sqlite_member_under_pressure(entry, args, cold, row)
     known = {row["source_relative"] for row in prepared["sqlite_states"]}
+    schedule = getattr(args, "schedule_local_snapshot", None)
+    joint = False
+    if (finmind and schedule is not None and prepared['state'] == 'preparing'
+            and not entry.get('retained_source_contract') and 'control_scope' not in prepared
+            and 'controls' not in prepared):
+        staging = (Path(prepared["controls_staging"]) if "controls_staging" in prepared else
+                   _migration_scratch_root(args.migration_state, create=True) / "controls"
+                   / ("controls-" + uuid.uuid4().hex))
+        joint = _local_control_path(args.migration_state, source, staging)
+        if joint and "controls_staging" not in prepared:
+            prepared["controls_staging"] = str(staging)
+            atomic_write_json(path, prepared)
+
+    def enroll(databases):
+        for database in databases:
+            relative = database.relative_to(source).as_posix()
+            if relative in known:
+                continue
+            name = str(entry["dataset"]) + "-state-" + hashlib.sha256(relative.encode()).hexdigest()[:12]
+            stage = _migration_scratch_root(args.migration_state, create=True) / "sqlite-snapshots" / ("sqlite-" + uuid.uuid4().hex)
+            prepared["sqlite_states"].append({"source_relative": relative, "dataset": name,
+                "retained_snapshot_staging": str(stage), "native_backup_state": "pending"})
+            known.add(relative)
+
     def pending_and_discovered():
         # Complete the exact, already-journaled SQLite work first. A busy D
         # writer used to make every retry rewalk millions of unrelated files.
@@ -2621,18 +3230,14 @@ def _private_preparation(entry: dict, args, source: Path, cold: Path, policy: di
         resume = any("snapshot_id" not in row for row in registered)
         if resume:
             yield from tuple(registered)
-        for database in _sqlite_databases(source, excluded,
-                                         progress=getattr(args, "publication_progress", None)):
-            relative = database.relative_to(source).as_posix()
-            if relative in known:
-                continue
-            name = str(entry["dataset"]) + "-state-" + hashlib.sha256(relative.encode()).hexdigest()[:12]
-            stage = _migration_scratch_root(args.migration_state, create=True) / "sqlite-snapshots" / ("sqlite-" + uuid.uuid4().hex)
-            # Persist the exact native backup target BEFORE copying a byte.
-            # Restarting an interrupted attempt reuses this SQLite destination
-            # via its own backup API, never a growing pile of orphan 10 GB files.
-            prepared["sqlite_states"].append({"source_relative": relative, "dataset": name,
-                "retained_snapshot_staging": str(stage), "native_backup_state": "pending"})
+        if joint:
+            if not registered:
+                enroll(_finmind_sqlite_hints(source, excluded, previous_states))
+        else:
+            enroll(_sqlite_databases(source, excluded,
+                                     progress=getattr(args, "publication_progress", None)))
+        # Pin the native targets before copying any bytes, including on resume.
+        if len(registered) != existing:
             atomic_write_json(path, prepared)
         yield from registered[existing if resume else 0:]
 
@@ -2648,8 +3253,10 @@ def _private_preparation(entry: dict, args, source: Path, cold: Path, policy: di
                 database = source / row["source_relative"]
                 staging = Path(row["retained_snapshot_staging"])
                 def capture():
-                    row["consistent_state"] = _snapshot_sqlite(database, staging, row["source_relative"],
-                        progress=report_sqlite if reporter is not None else None)
+                    with _news_sqlite_turn(args, source, path, news_owner, report_sqlite):
+                        proof = _snapshot_sqlite(database, staging, row["source_relative"],
+                            progress=report_sqlite if reporter is not None else None)
+                    row["consistent_state"] = proof
                     row["native_backup_state"] = "snapshot_ready"
                     atomic_write_json(path, prepared)
 
@@ -2677,6 +3284,8 @@ def _private_preparation(entry: dict, args, source: Path, cold: Path, policy: di
                 if saved is None:
                     saved = delta.publish(cold,row["dataset"],frozen,node_id=args.node_id,metadata=meta,
                         consistent_state=row['consistent_state'],
+                        **({'journal_preparation': args.journal_preparation}
+                           if getattr(args, 'journal_preparation', None) is not None else {}),
                         migration_restore_waiver=getattr(args,'migration_restore_waiver',None),
                         progress=(lambda phase,done,total:report_sqlite({'stage':'publishing_sqlite_state','sqlite_substage':phase,
                             'completed_bytes':done,'total_bytes':total})) if reporter is not None else None)
@@ -2691,6 +3300,8 @@ def _private_preparation(entry: dict, args, source: Path, cold: Path, policy: di
                     loose_file_threshold_bytes=max(8 * 1024**2, row['consistent_state']['snapshot_bytes']) + 1,
                     large_file_layout='whole-file-v1',
                     batch_directory_fsync=True, publication_lock_nonblocking=True,
+                    **({'journal_preparation': args.journal_preparation}
+                       if getattr(args, 'journal_preparation', None) is not None else {}),
                     **({'progress': lambda event: report_sqlite({**event, 'sqlite_substage': event.get('stage'),
                                                                  'stage': 'publishing_sqlite_state'})}
                        if reporter is not None else {}),
@@ -2698,14 +3309,29 @@ def _private_preparation(entry: dict, args, source: Path, cold: Path, policy: di
             row.update(snapshot_id=saved.manifest["snapshot_id"], manifest_sha256=saved.manifest_sha256)
             atomic_write_json(path, prepared)
             _retire_sqlite_member_under_pressure(entry, args, cold, row)
-        prepared.update(state="prepared", prepared_at_utc=_now())
-        atomic_write_json(path, prepared)
+        if not joint:
+            prepared.update(state="prepared", prepared_at_utc=_now())
+            atomic_write_json(path, prepared)
     # Repeat bounded named control probes, not the initial raw/database census.
     # Keep old captures; only controls first appearing since preparation append.
-    if prepared.get("state") == "prepared":
-        for row in prepared["sqlite_states"]:
+    if prepared.get("state") == "prepared" or joint:
+        # The first full freeze can discover more SQLite databases. Preserve
+        # its exact staging intent on later named probes, while applying *all*
+        # known database and sidecar exclusions to every live read.
+        intent_excluded = None
+        prefix = prepared.get('control_sqlite_prefix')
+        if prefix is not None and (not finmind or type(prefix) is not int
+                or not 0 <= prefix < len(prepared['sqlite_states'])
+                or prepared.get('control_scope') != CONTROL_SCOPE):
+            raise SnapshotError("invalid FinMind control discovery prefix")
+        for i, row in enumerate(prepared["sqlite_states"]):
+            if i == prefix:
+                intent_excluded = list(excluded)
             relative = row["source_relative"]
-            excluded.extend((relative, relative + "-wal", relative + "-shm", relative + "-journal"))
+            if joint:
+                excluded.extend(_finmind_sqlite_exclusions(source, relative))
+            else:
+                excluded.extend((relative, relative + "-wal", relative + "-shm", relative + "-journal"))
         if "controls_staging" not in prepared:
             prepared["controls_staging"] = str(_migration_scratch_root(args.migration_state, create=True) / "controls"
                                                / ("controls-" + uuid.uuid4().hex))
@@ -2716,14 +3342,31 @@ def _private_preparation(entry: dict, args, source: Path, cold: Path, policy: di
             journal_objects = (entry['dataset'] == 'tw-paper-journal-objects'
                                and entry.get('role') == 'private-daily-service-increment'
                                and source.name == 'journal_objects')
+            discovered = [] if joint else None
             controls = _freeze_controls(source, staging, excluded,
                 existing=prepared.get("controls", {}), progress=progress,
                 upgrade_from=prepared.get("control_scope"), local_mounts=local_mounts,
+                **({'discover_sqlite': discovered} if joint else {}),
+                **({'intent_excluded': intent_excluded} if intent_excluded is not None else {}),
                 **({'immutable_paper_journal': True} if journal_objects else {}))
             if local_mounts and _local_control_mounts(source) != local_mounts:
                 raise SnapshotError('local control capture mounts changed before commit')
             scope = TW_PUBLIC_CONTROL_SCOPE if source.name == 'data_tw_public' else CONTROL_SCOPE
-            if controls != prepared.get('controls') or prepared.get('control_scope') != scope:
+            if joint:
+                # Do not close the preparation before the entire authorized
+                # namespace has been seen. Publish newly discovered databases
+                # through the normal native intents, then rediscover for late
+                # arrivals without repeating the expensive control capture.
+                for relative in known:
+                    _finmind_sqlite_exclusions(source, relative)
+                if discovered:
+                    for database in discovered:
+                        _finmind_sqlite_exclusions(source, database.relative_to(source).as_posix())
+                    prepared['control_sqlite_prefix'] = len(prepared['sqlite_states'])
+                    enroll(sorted(discovered, key=lambda p: (p.relative_to(source).parts[:-1], p.name)))
+                else:
+                    prepared.update(state="prepared", prepared_at_utc=_now())
+            if joint or controls != prepared.get('controls') or prepared.get('control_scope') != scope:
                 prepared.update(controls=controls, control_scope=scope)
                 atomic_write_json(path, prepared)
 
@@ -2751,6 +3394,8 @@ def _private_preparation(entry: dict, args, source: Path, cold: Path, policy: di
             schedule(lambda: _run_local_snapshot(args.migration_state, path, prepared,
                 args.snapshot_attempt_id, entry["dataset"], capture_checked, args.retry_seconds, state=state))
             raise _LocalSnapshotScheduled(state)
+        if joint:
+            raise SnapshotError("FinMind shared discovery lost its local capture scope")
         capture_controls()
     _reconcile_prepared_sqlite(entry, args, cold, prepared)
     _upgrade_prepared_sqlite(entry, args, cold, prepared)
@@ -2842,7 +3487,7 @@ def _private_publish(repo: Path, entry: dict, args, parent: Path, policy: dict, 
         from stockagent.data_sync.retained_source import validate_catalog
         validate_catalog(entry)
     with (_source_coordination_lock(entry, wait_seconds=0)
-          if native_news or retained_contract else nullcontext()), \
+          if native_news or retained_contract else nullcontext()) as source_owner, \
             MetadataRows(dict, dict) as bootstrap_index, ExitStack() as private_preparation:
         status = _status(entry, _running_commands(), sync_root=cold)
         if not status["source_exists"] or (native_news and status["active_blockers"]):
@@ -2937,7 +3582,8 @@ def _private_publish(repo: Path, entry: dict, args, parent: Path, policy: dict, 
         excluded.extend(binding["name"] for binding in source_links)
         if entry['dataset'] == 'local-openbb':
             excluded.extend(_openbb_audit_scratch_paths(source))
-        prepared = _private_preparation(entry, args, source, cold, policy)
+        prepared = _private_preparation(entry, args, source, cold, policy,
+                                        news_owner=source_owner if native_news else None)
         history_anchor = None
         if entry['dataset'] == 'finmind-free' and parent == Path('/srv/stockagent-packed'):
             from scripts.prepare_finmind_cold_history import catalog_history_anchor, record_census_workload
@@ -3020,6 +3666,8 @@ def _private_publish(repo: Path, entry: dict, args, parent: Path, policy: dict, 
             private_partitioned_heads=(working_heads or entry['dataset'] == 'finmind-free'
                 and source == (repo / 'data_finmind').resolve()),
             local_census_turn=local_turn,
+            **({'journal_preparation': args.journal_preparation}
+               if local_turn is None and getattr(args, 'journal_preparation', None) is not None else {}),
             census_checkpoint=checkpoint,
             **({'volatile_finmind_metadata': True} if getattr(args, 'volatile_finmind_metadata', False) else {}),
             **({'volatile_bybit_metadata': True} if getattr(args, 'volatile_bybit_metadata', False) else {}),
@@ -4329,6 +4977,35 @@ def _yield_to_prepared_catalog_seal(directory: Path, parent: Path, entry: dict, 
     return True
 
 
+def _unissued_us_history(entry, row):
+    """A known, private, never-issued source has no work until its first local page."""
+    from scripts.publish_data_releases import _source_path
+
+    if (entry.get('dataset') != 'us-shioaji-history' or entry.get('source') != 'data_us_shioaji/parts'
+            or entry.get('publish') is not False or entry.get('role') != 'training-and-source-audit'
+            or row.get('state') != 'waiting_source_owner' or row.get('domain') != 'host_private'
+            or any(key in row for key in ('snapshot_id', 'manifest_sha256', 'freshness_refresh',
+                                          'migration_commit_receipt', 'installed_D_seal'))):
+        return False
+    publication = row.get('publication') or {}
+    status = publication.get('source_status') or {}
+    source = _source_path(entry)
+    if (publication.get('state') != 'waiting_source_directory' or row.get('source') != str(source)
+            or status.get('dataset') != entry['dataset'] or status.get('source') != str(source)
+            or status.get('source_exists') is not False or status.get('publish') is not False
+            or status.get('active_blockers') != [] or status.get('latest_cold_freshness') is not None):
+        return False
+    try:
+        if not stat.S_ISDIR(source.lstat().st_mode):
+            return False
+        with os.scandir(source) as pages:
+            return next(pages, None) is None
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False  # Retain normal source errors and admission checks.
+
+
 def _missing_source_wait(entry, row, *, now, retry_seconds):
     """Poll a never-seen root cheaply and start normally as soon as the collector creates it."""
     from scripts.publish_data_releases import _source_path
@@ -4450,6 +5127,14 @@ def _source_precondition_wait(entry: dict, row: dict, datasets: dict, *, retry_s
             max(workspace_wait['minimum_free_bytes'], normal_reserve))
         required = workspace_wait['minimum_free_bytes'] + growth
         phase = workspace_wait.get('workspace_phase')
+        if (entry['dataset'] == 'local-openbb' and phase is None and publication_dir is not None
+                and available < required and not row.get('native_page_admission_attempted')):
+            estimate = _pending_native_growth(publication_dir.parent, row, workspace)
+            if estimate and available >= workspace_wait['minimum_free_bytes'] + reserved + estimate + CONTROL_HEADROOM_BYTES:
+                # One transition from an old percentage estimate. A failed native
+                # reservation reports the actual pinned growth for later turns.
+                row['native_page_admission_attempted'] = True
+                required = workspace_wait['minimum_free_bytes'] + reserved + estimate + CONTROL_HEADROOM_BYTES
         legacy_ram_probe = (entry['dataset'] == 'finmind-free' and phase is None
                             and row.get('error_type') == 'CapacityDeferred'
                             and isinstance(row.get('installed_D_seal'), dict)
@@ -4639,6 +5324,22 @@ def _source_precondition_wait(entry: dict, row: dict, datasets: dict, *, retry_s
     return False
 
 
+def _public_refresh_reserved(cold, directory):
+    """Hint for one scheduler pass only. Never replace the real D admission."""
+    from stockagent.data_sync import retirement_turn, workspace_volume
+
+    if cold != Path('/srv/stockagent-packed') or directory.parent != MIGRATION_OPERATIONS:
+        return False
+    try:
+        root = workspace_volume.path('migration')/'source-local-exact-repack'
+        intent = root/retirement_turn.INTENT_LOCK_NAME
+        return (not intent.is_symlink() and intent.is_file()
+                and retirement_turn.retirement_requested(root))
+    except (OSError, ValueError, KeyError, SnapshotError):
+        # The real publisher diagnoses invalid storage. Never hide it as contention.
+        return False
+
+
 def migrate_catalog(repo: Path, args, catalog: list[dict]) -> dict:
     """One resumable operation; all concrete catalog sources, not just repo links."""
     from scripts.publish_data_releases import _publish_entry, _source_path
@@ -4693,7 +5394,12 @@ def migrate_catalog(repo: Path, args, catalog: list[dict]) -> dict:
     run_args.batch_directory_fsync = True
     recovery_pause = getattr(args, 'recovery_pause_path', None)
     state_path = directory / "progress.json"
-    with _operation_owner(directory):
+    scoped = (directory.parent == MIGRATION_OPERATIONS and parent == Path('/srv/stockagent-packed')
+              and getattr(args, 'journal_preparation', None) is not None)
+    with _catalog_journal(directory, scoped=scoped) as journal:
+        if journal:
+            run_args.local_census_turn = journal.wrap(args.local_census_turn)
+            run_args.journal_preparation = journal.wrap(args.journal_preparation)
         if state_path.exists():
             result = json.loads(state_path.read_text())
             if result.get("contract") != CONTRACT or result.get("plan_sha256") != identity:
@@ -4707,10 +5413,22 @@ def migrate_catalog(repo: Path, args, catalog: list[dict]) -> dict:
                     "source": str(_source_path(entry))} for entry in entries}}
             atomic_write_json(directory / "plan.json", {"contract": CONTRACT, "plan_sha256": identity,
                 "catalog": entries, "policy": policy, "source_retirement": False})
-        # This exact operation's exclusive lock proves no previous activity is
+        # This exact operation's exclusive writer proves no previous activity is
         # still writing here. Preserve its attempt/proof and fixed snapshot;
         # do not leave a crashed process permanently displayed as processing.
         prior_owner = result.get('runtime_owner') or {}
+        # The unchanged gap remains uncommitted. Suppress only heartbeat writes
+        # on otherwise idle passes. All actual changes still go through save().
+        unsaved_idle = (getattr(args, 'check_first_release_idle', False)
+                        and result.get('state') == 'processing' and not prior_owner.get('active_dataset')
+                        and not prior_owner.get('active_attempt_id')
+                        and result.get('pending_source_priority', []) == list(priorities)
+                        and set(result['datasets']) == {item['dataset'] for item in entries}
+                        and 'us-shioaji-history' in result['datasets']
+                        and all(_unissued_us_history(item, result['datasets'][item['dataset']])
+                                if item['dataset'] == 'us-shioaji-history'
+                                else result['datasets'][item['dataset']]['state'] in COMMITTED_STATES
+                                for item in entries))
         for dataset, row in result['datasets'].items():
             local_capture = row['state'] in LOCAL_CAPTURE_STATES
             if (local_capture and row.get('owner_activity_id') and row['owner_activity_id'] == prior_owner.get('activity_id')
@@ -4737,6 +5455,10 @@ def migrate_catalog(repo: Path, args, catalog: list[dict]) -> dict:
                     'started_at_utc': _now(), 'active_dataset': None, 'active_attempt_id': None}
         result['runtime_owner'] = activity
         def save():
+            nonlocal unsaved_idle
+            unsaved_idle = False
+            if journal:
+                journal.check()
             states = [row["state"] for row in result["datasets"].values()]
             committed = states.count('migration_committed')
             state = ('migration_committed' if committed else 'verified') if all(
@@ -4745,8 +5467,10 @@ def migrate_catalog(repo: Path, args, catalog: list[dict]) -> dict:
             if committed or 'migration_committed_datasets' in result:
                 result['migration_committed_datasets'] = committed
             atomic_write_json(state_path, result)
-        save()
+        if not unsaved_idle:
+            save()
         if refresh_interval is not None:
+            old_schedule = result.get('whole_root_refresh')
             supplied = getattr(args, 'whole_root_refresh_observed_epoch', None)
             refresh_now = time.time() if supplied is None else supplied
             if type(refresh_now) not in (int, float) or not math.isfinite(refresh_now):
@@ -4780,9 +5504,11 @@ def migrate_catalog(repo: Path, args, catalog: list[dict]) -> dict:
                     successor = None
                 _arm_whole_root_refresh(directory, result, due[0], observed=refresh_now,
                                         successor=successor)
-            save()
+            if not unsaved_idle or (refresh_allowed and due) or old_schedule != result['whole_root_refresh']:
+                save()
         completed_this_call = 0
         attempted_this_call = 0
+        deferred_public = getattr(args, 'deferred_public_refresh', None)
         stop_requested = getattr(args, 'stop_requested', lambda: False)
         verify_scoped = frozenset(getattr(args, 'verify_source_publications', ()))
         streaming_recovery = getattr(args, 'continuous_migration', False)
@@ -4926,6 +5652,8 @@ def migrate_catalog(repo: Path, args, catalog: list[dict]) -> dict:
                 # Keep the original attempt, sealed staging and retry clock intact.
                 if archived_refresh_held(entry['dataset'], row):
                     continue
+                if _unissued_us_history(entry, row):
+                    continue
                 before_check=row.get('retry_at_unix')
                 if _missing_source_wait(entry,row,now=time.time(),retry_seconds=args.retry_seconds):
                     if row.get('retry_at_unix')!=before_check:
@@ -5003,6 +5731,14 @@ def migrate_catalog(repo: Path, args, catalog: list[dict]) -> dict:
                     continue
                 if row.get("retry_at_unix", 0) > time.time():
                     continue
+                # A retirement reservation bars every new public D head. Do
+                # not spend the sole attempt or replace the last receipt to
+                # rediscover this. Private work and recovery keep their turn.
+                if (deferred_public is not None and entry['publish']
+                        and row.get('freshness_refresh') and 'snapshot_id' not in row
+                        and (deferred_public or _public_refresh_reserved(parent, directory))):
+                    deferred_public.add(entry['dataset'])
+                    continue
                 missing = _missing_snapshot_id(row)
                 if missing is not None:
                     authority = parent if entry['publish'] else parent/PRIVATE_RELATIVE
@@ -5020,6 +5756,12 @@ def migrate_catalog(repo: Path, args, catalog: list[dict]) -> dict:
                     # a present hint merely permits a full source/union check.
                     source_path = _source_path(entry).resolve()
                     still_missing = False
+                    fx = {}
+                    if entry['dataset'] == 'yahoo-market':
+                        from stockagent.data_sync.packed_snapshots import _fx_retirement
+                        pending = row.get('freshness_refresh') or {}
+                        fx = _fx_retirement(parent, source_path, entry['dataset'],
+                            (pending.get('previous_snapshot_id'), pending.get('previous_manifest_sha256')))
                     for item in blocked_paths:
                         name = item.get('path') if isinstance(item, dict) else item
                         kind = item.get('kind') if isinstance(item, dict) else 'file'
@@ -5032,7 +5774,19 @@ def migrate_catalog(repo: Path, args, catalog: list[dict]) -> dict:
                                     'symlink': stat.S_ISLNK}[kind](info.st_mode):
                                 still_missing = True
                                 break
-                        except OSError:
+                        except OSError as exc:
+                            # Only the receipt-bound omissions can proceed to
+                            # the publisher's full inventory and pin checks.
+                            if (isinstance(exc, FileNotFoundError) and entry['dataset'] == 'local-openbb'
+                                    and not entry['publish'] and row.get('freshness_refresh')):
+                                from stockagent.data_sync.packed_snapshots import _openbb_finished_request
+                                binding = row['freshness_refresh']
+                                if _openbb_finished_request(parent/PRIVATE_RELATIVE, source_path, entry['dataset'],
+                                    (binding.get('previous_snapshot_id'), binding.get('previous_manifest_sha256')),
+                                    name, kind):
+                                    continue
+                            if isinstance(exc, FileNotFoundError) and kind == 'file' and name in fx:
+                                continue
                             still_missing = True
                             break
                     if still_missing:
@@ -5393,6 +6147,9 @@ def migrate_catalog(repo: Path, args, catalog: list[dict]) -> dict:
             result["completed_passes"] = pass_number + 1
             save()
             time.sleep(args.retry_seconds)
+        if unsaved_idle:
+            args.first_release_idle = True
+            result['runtime_owner'] = prior_owner
         return result
 
 
@@ -5729,12 +6486,12 @@ def _advance_finmind_handoff(result: dict) -> bool:
 
 
 def advance_catalog_versions(repo: Path, configuration: dict, *, now: float | None = None,
-                             stop_requested=None) -> dict:
+                             stop_requested=None, activity_prepare=None) -> dict:
     """Run the catalog transaction, then its enrolled local preparation under the operation lease."""
     scheduled = []
     try:
         result = _advance_catalog_versions(repo, configuration, now=now, stop_requested=stop_requested,
-                                           schedule_local_snapshot=scheduled.append)
+                                           schedule_local_snapshot=scheduled.append, activity_prepare=activity_prepare)
     except _MigrationOwnerBusy:
         # A scheduled D readback or E retirement can hold this exact journal.
         # The same workflow will poll it again without a failed activity.
@@ -5742,7 +6499,10 @@ def advance_catalog_versions(repo: Path, configuration: dict, *, now: float | No
     if stop_requested and stop_requested():
         return result
     if scheduled:
-        result["next_poll_seconds"] = scheduled[0]()
+        # The enrolled local snapshot validates its own exclusive operation
+        # and intent. Its native copy and integrity check need no global gate.
+        with (activity_prepare() if activity_prepare is not None else nullcontext()):
+            result["next_poll_seconds"] = scheduled[0]()
     if (not (stop_requested and stop_requested()) and result.get('state') != 'disabled'
             and repo == Path(__file__).resolve().parents[2]
             and Path(configuration['state_root'])/'dataset-versions' == MIGRATION_OPERATIONS.parent
@@ -5754,7 +6514,7 @@ def advance_catalog_versions(repo: Path, configuration: dict, *, now: float | No
     return result
 
 
-def _advance_catalog_versions(repo, configuration, *, now, stop_requested, schedule_local_snapshot):
+def _advance_catalog_versions(repo, configuration, *, now, stop_requested, schedule_local_snapshot, activity_prepare=None):
     """One bounded source step for the existing Temporal storage worker.
 
     No market API, new scheduler/service, external export or moving-latest
@@ -5911,6 +6671,7 @@ def _advance_catalog_versions(repo, configuration, *, now, stop_requested, sched
                                      and cold == Path('/srv/stockagent-packed') else None),
             maximum_completed_sources=1, retire_staging=True,
             maximum_attempted_sources=1,
+            check_first_release_idle=current.get('state') == 'processing',
             pending_source_priority=settings.get('pending_source_priority', ()),
             finish_catalog_plan_sha256=finish_catalog_plan_sha256,
             committed_recovery_only=committed_recovery_only,
@@ -5927,9 +6688,14 @@ def _advance_catalog_versions(repo, configuration, *, now, stop_requested, sched
             resume_armed_daily=(resume_armed_daily and not committed_recovery_only and allowed_unchanged_pending is None),
             whole_root_refresh_stop_requested=refresh_stop,
             whole_root_refresh_observed_epoch=observed if now is not None else None)
+        deferred_public = set()
+        args.deferred_public_refresh = deferred_public
         if root == MIGRATION_OPERATIONS.parent and cold == Path('/srv/stockagent-packed'):
             args.local_census_turn = lambda waiting: _local_census_turn(
-                version_owner, current_path, original_binding, stopped=args.stop_requested, waiting=waiting)
+                version_owner, current_path, original_binding, stopped=args.stop_requested, waiting=waiting,
+                activity_prepare=activity_prepare)
+            if activity_prepare is not None:
+                args.journal_preparation = args.local_census_turn
         result = migrate_catalog(repo, args, catalog)
         if args.stop_requested():
             return {**{key: current[key] for key in ('state','source_count','verified_datasets','plan_sha256')},
@@ -5950,7 +6716,9 @@ def _advance_catalog_versions(repo, configuration, *, now, stop_requested, sched
                 current.get('preserved_cycle_deadline_unix', observed + interval))
         if result.get('whole_root_refresh'):
             current['whole_root_refresh'] = result['whole_root_refresh']
-        atomic_write_json(current_path, current)
+        if (not getattr(args, 'first_release_idle', False)
+                or any(current.get(k) != live.get(k) for k in set(current) | set(live) if k != 'updated_at_utc')):
+            atomic_write_json(current_path, current)
         # Host paths and licensed source metadata stay in the local journal,
         # not in Temporal history or a public dashboard.
         # Hand off immediately when another source is eligible. Busy sources
@@ -5959,8 +6727,11 @@ def _advance_catalog_versions(repo, configuration, *, now, stop_requested, sched
         recovery_paused = not continuous_migration and _recovery_paused(args.recovery_pause_path)
         resumed = set(result.get('whole_root_refresh', {}).get('resuming_armed_sources', ()))
         held_archive = {name for name, row in result['datasets'].items() if archived_refresh_held(name, row)}
+        # An in-flight recovery can retain a smaller plan than the live catalog.
+        unissued = {entry['dataset'] for entry in entries if entry['dataset'] == 'us-shioaji-history'
+                    and _unissued_us_history(entry, result['datasets'].get(entry['dataset'], {}))}
         pending = [row for name, row in result['datasets'].items() if row['state'] not in COMMITTED_STATES
-                   and name not in held_archive
+                   and name not in held_archive and name not in unissued and name not in deferred_public
                    and not (recovery_paused and name not in verify_scoped and row.get('state') == 'recovery_deferred_user_migration')
                    and not (row.get('freshness_refresh') and 'snapshot_id' not in row and not permit_refresh and name not in resumed)
                    and (not committed_recovery_only or 'snapshot_id' in row)
@@ -5969,7 +6740,8 @@ def _advance_catalog_versions(repo, configuration, *, now, stop_requested, sched
         poll_clock = time.time()
         held_refresh = any(row.get('freshness_refresh') and 'snapshot_id' not in row and not permit_refresh
                            for row in result['datasets'].values())
-        default_delay = retry if (recovery_paused and result['state'] not in COMMITTED_STATES or held_refresh or held_archive) else 0
+        default_delay = retry if (recovery_paused and result['state'] not in COMMITTED_STATES
+                                  or held_refresh or held_archive or unissued or deferred_public) else 0
         remaining = min((row.get('retry_at_unix', 0) - poll_clock for row in pending), default=default_delay)
         delay = min(retry, max(0, math.ceil(remaining)))
         if refresh_interval is not None and permit_refresh:

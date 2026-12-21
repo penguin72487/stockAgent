@@ -1071,10 +1071,17 @@ def test_setup_hook_syncs_only_global_commands(monkeypatch: pytest.MonkeyPatch) 
         "service_heartbeat",
         "signal_now_job_resumer",
         "preopen_prepare",
+        "preopen_reference_signal",
+        "intraday_research_preview",
+        "futures_preopen_reference_signal",
         "opening_source_repair",
         "daily_summary",
         "model_auto_deployment",
     }
+    assert len(started_loops) == len(set(started_loops))
+    assert all(startup_events.index("start:" + name) > startup_events.index("sync")
+               for name in ("preopen_reference_signal", "intraday_research_preview",
+                            "futures_preopen_reference_signal"))
     assert "artifact_backfill" not in started_loops
     assert startup_events[:5] == [
         "start:postclose_fast_arm",

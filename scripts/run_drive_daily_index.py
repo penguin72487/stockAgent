@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 from pathlib import Path
 import sys
@@ -65,7 +66,8 @@ def refresh():
             def recheck():
                 daily.require(authorized(drive) == request)
 
-            result = daily.reconcile(owner.COLD, DIRECT, owner.CATALOG, ROOT, drive, recheck=recheck)
+            result = daily.reconcile(owner.COLD, DIRECT, owner.CATALOG, ROOT, drive, recheck=recheck,
+                                     retired_reference_evidence=True)
             record.update(result)
             if result['stage'] == 'caught_up':
                 record['last_success_at_epoch'] = time.time()
@@ -82,17 +84,62 @@ def refresh():
     print('Drive daily index', record['stage'], record['verified'], record['verified_objects'])
 
 
+def reconcile_historical_reference_evidence(*, publish):
+    """Single narrow initial readback/test; the native daily run reuses its one listing."""
+    from stockagent.data_sync import reference_archive_evidence as retired
+
+    drive = owner.transport()
+    request = authorized(drive)
+    owner._check_d_primary_mount(owner.COLD)
+    pointer = ROOT / "current.json"
+    source = owner.spool.document(owner.CATALOG)
+    public = {r["dataset"] for r in source["datasets"] if r.get("publish") is True}
+    old = daily.previous(pointer)
+    listing = daily.cloud_metadata(drive)
+    approved, objects, report = retired.collect(owner.COLD, DIRECT, drive, listing, public, old)
+    daily.require(authorized(drive) == request and daily.previous(pointer) == old
+                  and owner.spool.document(owner.CATALOG) == source
+                  and not (approved.keys() & old["heads"].values()))
+    fresh = {**old, "versions": {**old["versions"], **approved},
+             "objects": sorted(set(old["objects"]) | objects.keys())}
+    if publish:
+        if fresh != old:
+            daily.write_private(pointer, {**fresh, "sha256": owner.spool.identity(fresh)})
+        retired.receipt(ROOT, report, fresh)
+    print("Historical reference evidence", len(approved), sum(v.get("members", 0) for v in report.values()),
+          "published" if publish else "preview", "no payload readback")
+    return 0 if approved else 1
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--status-retired-evidence", action="store_true")
+    modes.add_argument("--preview-retired-evidence", action="store_true")
+    modes.add_argument("--verify-retired-evidence", action="store_true")
+    options = parser.parse_args()
+    if options.status_retired_evidence:
+        import json
+        from stockagent.data_sync.reference_archive_evidence import checked_public
+        try:
+            print(json.dumps(checked_public(ROOT), sort_keys=True))
+        except (OSError, SnapshotError, ValueError, KeyError, TypeError, AttributeError):
+            print(json.dumps({"state": "unavailable"}))
+            return 1
+        return 0
     ROOT.mkdir(mode=0o700, exist_ok=True)
     info = ROOT.lstat()
     daily.require(ROOT.resolve(strict=True) == ROOT and info.st_uid == os.geteuid()
                   and not info.st_mode & 0o077)
     try:
         with owner._try_publication_lock(ROOT/'writer.lock'):
+            if options.preview_retired_evidence or options.verify_retired_evidence:
+                return reconcile_historical_reference_evidence(publish=options.verify_retired_evidence)
             refresh()
+            return 0
     except owner.PackedPublicationBusy:
         return
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

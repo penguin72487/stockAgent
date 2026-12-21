@@ -721,6 +721,23 @@ class MetadataRows(Generic[T]):
         else:
             yield from self._query()
 
+    def ordered_path_kinds(self) -> Iterator[tuple[str, str]]:
+        """Read just the ordered keys for a frozen workspace coverage check."""
+        if self._db is None:
+            for value in self._rows:
+                row = self._encode(value)
+                yield row['path'], row['kind']
+            return
+        cursor = self._db.execute('SELECT path,kind FROM entries ORDER BY path')
+        self._cursors.add(cursor)
+        try:
+            for key, kind in cursor:
+                yield key.decode('utf-8', errors='surrogatepass'), kind
+        finally:
+            if cursor in self._cursors:
+                self._cursors.remove(cursor)
+                cursor.close()
+
     def in_publication_order(self) -> Iterator[T]:
         """Bounded sorted batches for updating only already-yielded members.
 
@@ -793,6 +810,42 @@ class MetadataRows(Generic[T]):
 
             yield lookup
 
+    def portable_census_columns(self):
+        """Sort the sealed projection only. Never put pack addresses in the portable digest.
+
+        Legacy rows carrying explicit paths and links retain their normal decoder.
+        The ordinal and storage columns come from the same SQLite snapshot.
+        """
+        if self._db is None:
+            for row in self.in_census_order():
+                yield row.census_order, row.kind, row.path, row.size, row.target
+            return
+        self._db.commit()
+        cursor = self._db.execute("""
+            SELECT json_extract(data,'$.census_order') AS ordinal, kind, path, size,
+                   CASE WHEN kind IN ('file','directory')
+                          AND json_type(data,'$.census_order')='integer'
+                          AND json_type(data,'$.path') IS NULL
+                          AND json_type(data,'$.target') IS NULL
+                          AND json_extract(data,'$.kind')=kind
+                          AND json_type(data,'$.size')='integer'
+                          AND json_extract(data,'$.size')=size
+                        THEN NULL ELSE data END
+            FROM entries ORDER BY ordinal
+        """)
+        self._cursors.add(cursor)
+        try:
+            for order, kind, key, size, payload in cursor:
+                if payload is None:
+                    yield order, kind, key.decode("utf-8", errors="surrogatepass"), size, None
+                else:
+                    row = self._decode_record(key, payload)
+                    yield row.census_order, row.kind, row.path, row.size, row.target
+        finally:
+            if cursor in self._cursors:
+                self._cursors.remove(cursor)
+                cursor.close()
+
     def in_census_order(self) -> Iterator[T]:
         """Original portable scan order without retaining a second inventory.
 
@@ -814,6 +867,129 @@ class MetadataRows(Generic[T]):
                 if cursor in self._cursors:
                     self._cursors.remove(cursor)
                     cursor.close()
+
+    def checked_census_rows(self):
+        """Validate the discarded physical permutation during normal binding.
+
+        A virtual union later computes the portable digest over every logical
+        row. Physical census numbers still have to be a complete permutation.
+        One bit per row replaces a second sorted decode solely for that check.
+        """
+        from stockagent.data_sync.desync_snapshots import SnapshotError
+        expected = len(self)
+        seen = bytearray((expected + 7) // 8)
+        total = 0
+        for total, row in enumerate(self, 1):
+            order = row.census_order
+            if type(order) is not int or not 0 <= order < expected:
+                raise SnapshotError('observed cohort lost its complete census order')
+            slot, bit = order >> 3, 1 << (order & 7)
+            if seen[slot] & bit:
+                raise SnapshotError('observed cohort lost its complete census order')
+            seen[slot] |= bit
+            yield row
+        if total != expected:
+            raise SnapshotError('observed cohort lost its complete census order')
+        if self._db is not None:
+            self._db.commit()
+
+    def portable_union_summary(self) -> dict:
+        """Fingerprint an immutable, merged SQLite tree without reading storage addresses.
+
+        Consecutive siblings already have the right order in the path index.
+        Sort bounded runs, not full paths plus back-pointers for every leaf.
+        The private workspace, growth checks and portable walk ABI are unchanged.
+        """
+        import zlib
+
+        db = self._db
+        if db is None:
+            raise ValueError("portable union requires a spilled index")
+        counts = dict(files=0, directories=0, symlinks=0, logical_bytes=0)
+        # payload path is present in older rows and for nontrivial names.
+        # For those, compare against the original decoder rather than relying on
+        # SQLite text conversion of escaped or surrogate code points.
+        scan = """
+            SELECT path,kind,size,
+                   CASE WHEN json_type(data,'$.path') IS NULL
+                          AND json_extract(data,'$.kind')=kind
+                          AND json_type(data,'$.size')='integer'
+                          AND json_extract(data,'$.size')=size
+                        THEN NULL ELSE data END
+            FROM entries ORDER BY path
+        """
+
+        def runs():
+            parents = {}
+            last = None
+            body = bytearray()
+            total = 0
+            with closing(db.execute(scan)) as cursor:
+                for total, (key, kind, size, payload) in enumerate(cursor, 1):
+                    if total % 8192 == 0:
+                        self._check_space()
+                    if (not isinstance(key, bytes) or not key or b'\0' in key
+                            or key.startswith(b'/') or key.endswith(b'/') or b'//' in key
+                            or kind not in ('file', 'directory') or type(size) is not int or size < 0):
+                        raise ValueError('invalid portable union row')
+                    if payload is not None:
+                        row = self._decode_record(key, payload)
+                        if (self._key(row.path), row.kind, row.size) != (key, kind, size):
+                            raise ValueError('portable union projection differs from its row')
+                    parent, _, leaf = key.rpartition(b'/')
+                    if leaf in (b'.', b'..') or (parent and parent not in parents):
+                        raise ValueError('logical inventory parent is not a directory')
+                    if kind == 'directory':
+                        # All children begin with the parent's bytes. Once the
+                        # sorted scan leaves a prefix it can never return. Keep
+                        # prefixes even across punctuation siblings (a!, a/, a0).
+                        while parents and not key.startswith(next(reversed(parents))):
+                            parents.popitem()
+                        parents[key] = None
+                        counts['directories'] += 1
+                        flag, tag, size = b'\0', b'D\0', 0
+                    else:
+                        counts['files'] += 1
+                        counts['logical_bytes'] += size
+                        flag, tag = b'\1', b'F\0'
+                    if last != (parent, flag) or len(body) >= 64 * 1024:
+                        if body:
+                            yield rank, start, zlib.compress(body, 1) if len(body) >= 1024 else bytes(body), len(body)
+                            body.clear()
+                        # NUL separates components and ranks before all child
+                        # bytes. Directories, files, then sorted subtrees.
+                        rank = (b'\2' + parent.replace(b'/', b'\0\2') + b'\0' if parent else b'') + flag
+                        last, start = (parent, flag), total
+                    name = key if key.isascii() else key.decode('utf-8', 'surrogatepass').encode('utf-8', 'surrogateescape')
+                    body.extend(tag + name + b'\0' + str(size).encode('ascii') + b'\0\n')
+                if body:
+                    yield rank, start, bytes(body), 0
+            if total != len(self):
+                raise ValueError('portable union row count changed')
+
+        digest = hashlib.sha256()
+        db.execute('CREATE TABLE portable_runs (rank BLOB, start INTEGER, body BLOB NOT NULL, '
+                   'raw_length INTEGER NOT NULL, PRIMARY KEY(rank,start)) WITHOUT ROWID')
+        try:
+            with closing(db.cursor()) as write:
+                write.executemany('INSERT INTO portable_runs VALUES (?,?,?,?)', runs())
+            with closing(db.execute('SELECT body,raw_length FROM portable_runs ORDER BY rank,start')) as cursor:
+                for chunk, length in cursor:
+                    if length >= 1024:
+                        chunk = zlib.decompress(chunk)
+                        if len(chunk) != length:
+                            raise ValueError('invalid portable union block')
+                    digest.update(chunk)
+        except BaseException as failure:
+            # SQLITE_FULL can invalidate this journal_mode=OFF scratch DB.
+            # Preserve the first exception for the owner's capacity policy.
+            try:
+                db.execute('DROP TABLE portable_runs')
+            except sqlite3.Error as cleanup:
+                failure.add_note(f"portable_runs cleanup failed ({getattr(cleanup, 'sqlite_errorname', type(cleanup).__name__)})")
+            raise
+        db.execute('DROP TABLE portable_runs')
+        return dict(counts, portable_fingerprint_sha256=digest.hexdigest())
 
     def in_portable_walk_order(self) -> Iterator[T]:
         """Order a link-free tree as os.walk without holding it in Python RAM.
@@ -1107,4 +1283,3 @@ class PathKindIndex:
 
     def __len__(self):
         return len(self._rows)
-

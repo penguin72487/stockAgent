@@ -191,13 +191,70 @@ def retain_reader_version(cold, fixed):
     return pin
 
 
+class _ReceiptVersion:
+    """One private proof, never a new pin, reader handle or payload cache."""
+
+    def __init__(self, fixed, pin, generation):
+        self.pin = pin
+        self.generation = generation
+        self.manifest = fixed.manifest
+        self.manifest_sha256 = fixed.manifest_sha256
+        self.manifest_path = fixed.manifest_path
+        expected = _signature(self.manifest_path)
+        # Resolve checked the pin against its original bytes. Bind that digest
+        # to this exact manifest inode, fencing replacements during resolution.
+        if (packed.sha256_file(self.manifest_path) != self.manifest_sha256
+                or _signature(self.manifest_path) != expected
+                or _signature(pin) != generation or pin.lstat().st_nlink != 1):
+            raise SnapshotError('FinMind receipt version changed during resolution')
+        self.original = expected
+
+    def current(self):
+        return (_signature(self.manifest_path) == self.original
+                and _signature(self.pin) == self.generation and self.pin.lstat().st_nlink == 1)
+
+
+class _ReceiptVersions:
+    """Coalesce concurrent misses for the same fixed Complement version only."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.value = None
+
+    def resolve(self, cold, pin, generation):
+        # Never retain a publication lock, SQLite connection, ZIP or decoded
+        # receipt across windows. A miss re-enters the canonical pin resolver.
+        packed._check_packed_read_authority(cold)
+        with self.lock:
+            prior = self.value
+            if (prior is not None and prior.pin == pin and prior.generation == generation
+                    and prior.manifest_path.parent == cold/'manifests'/DATASET):
+                try:
+                    if prior.current():
+                        return prior
+                except OSError:
+                    pass  # Re-enter the fixed resolver for its canonical missing-file error.
+            self.value = None
+            fixed = packed.resolve_packed_pin(cold, pin, expected_dataset=DATASET, require_objects=False)
+            self.value = _ReceiptVersion(fixed, pin, generation)
+            return self.value
+
+
+_receipt_versions = _ReceiptVersions()
+if hasattr(os, 'register_at_fork'):
+    os.register_at_fork(after_in_child=_receipt_versions.__init__)
+
+
 def _authority(cold, fixed):
     if fixed.manifest['dataset'] != DATASET:
         raise SnapshotError('FinMind history requires its original private dataset')
     packed._check_packed_read_authority(cold)
     expected = cold/'manifests'/DATASET/(fixed.manifest['snapshot_id']+'.json')
-    if (fixed.manifest_path != expected or expected.resolve(strict=True) != expected
-            or packed.sha256_file(expected) != fixed.manifest_sha256):
+    if fixed.manifest_path != expected or expected.resolve(strict=True) != expected:
+        raise SnapshotError('FinMind fixed manifest changed')
+    if isinstance(fixed, _ReceiptVersion):
+        if not fixed.current():
+            raise SnapshotError('FinMind retained receipt version changed')
+    elif packed.sha256_file(expected) != fixed.manifest_sha256:
         raise SnapshotError('FinMind fixed manifest changed')
     descriptor = fixed.manifest['archive']['inventory']
     inventory = packed._read_object_path(cold, descriptor['relpath'], 'FinMind fixed inventory')
@@ -791,6 +848,56 @@ if hasattr(os, 'register_at_fork'):
     os.register_at_fork(after_in_child=_decode_capacity.__init__)
 
 
+# Reuse directory metadata only. Each window still obtains its own file
+# descriptor, revalidates the generation, opens the local ZIP header and
+# verifies CRC, uncompressed length and the manifest SHA of every member.
+import zipfile as _receipt_zip
+class _ReceiptDirectory(_receipt_zip.ZipFile):
+    _slot = None
+    _guard = threading.Lock()
+
+    def __init__(self, path, mode="r", *, identity):
+        if mode != 'r' or not isinstance(path, Path):
+            raise SnapshotError("only fixed local receipt packs can use the directory reader")
+        self._identity = identity
+        super().__init__(path, mode=mode)
+
+    def _RealGetContents(self):
+        from stockagent.data_sync.packed_sqlite_delta import resident_memory_headroom
+        code = type(self)
+        st = os.fstat(self.fp.fileno())
+        sig = packed._source_stat(st)
+        if sig != self._identity:
+            raise SnapshotError('FinMind descriptor does not match the selected object')
+        # One cached immutable directory in this process. No files, payloads
+        # or authority decisions survive the reader lease.
+        key = (self.filename, sig)
+        with code._guard:
+            prior = code._slot
+            if prior and prior[0] == key and prior[1] <= resident_memory_headroom() // 8:
+                self.NameToInfo, self.filelist, self.start_dir, self._comment = prior[2:]
+                return
+            code._slot = None
+            del prior
+            super()._RealGetContents()
+            if packed._source_stat(os.fstat(self.fp.fileno())) != sig:
+                raise SnapshotError("FinMind receipt archive changed during directory load")
+            if len(self.NameToInfo) != len(self.filelist):
+                raise SnapshotError("ambiguous duplicate receipt pack member")
+            cost = sum(2048 + 8 * len(x.filename) + len(x.extra) + len(x.comment) for x in self.filelist)
+            if cost and cost <= resident_memory_headroom() // 8:
+                code._slot = (key, cost, self.NameToInfo, self.filelist, self.start_dir, self._comment)
+
+
+def _reset_directory():
+    _ReceiptDirectory._slot = None
+    _ReceiptDirectory._guard = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_directory)
+
+
 def _read_indexed_bytes(cold, fixed, document, names, *, receipt_pin=None):
     """One publication lease, immutable SQLite index and physical ZIP pass per request.
 
@@ -841,7 +948,9 @@ def _read_indexed_bytes(cold, fixed, document, names, *, receipt_pin=None):
 
                 packed._materialize_indexed_files(cold, fixed.manifest, selected, None,
                     d_primary_native_blob_reads=False, d_primary_native_pack_reads=False,
-                    durable=False, on_copy=None, durability_queue=None, consume_file=consume)
+                    durable=False, on_copy=None, durability_queue=None, consume_file=consume,
+                    receipt_directory=(lambda path, mode: _ReceiptDirectory(
+                        path, mode, identity=signatures[path])) if receipts else None)
                 if by_name:
                     raise SnapshotError('FinMind direct member was not delivered')
         _check_originals(cold, control)
@@ -953,6 +1062,7 @@ def open_retained_member(owner_root, member_path, *, receipt_writer=False):
 def retained_receipts(owner_root, receipt_paths):
     """Look up a batch of missing Complement originals in input order."""
     from stockagent.data_sync import provider_workspace, workspace_volume as volume
+    from stockagent.data_sync.cold_primary import pin_read_batch
 
     if not isinstance(receipt_paths, (tuple, list)) or not receipt_paths:
         raise SnapshotError('FinMind receipts require a nonempty list or tuple')
@@ -981,9 +1091,10 @@ def retained_receipts(owner_root, receipt_paths):
     volume.check(c=config)
     cold = Path(config['cold_root'])/'.local-state/private-history'
     generation = _signature(pin)
-    fixed = packed.resolve_packed_pin(cold, pin, expected_dataset=DATASET, require_objects=False)
-    document = Path(config['mount_point'])/'migration'/STATE/(fixed.manifest_sha256+'.json')
-    data = _read_indexed_bytes(cold, fixed, document, tuple(dict.fromkeys(names)), receipt_pin=generation)
+    with pin_read_batch(Path(config['cold_root'])):
+        fixed = _receipt_versions.resolve(cold, pin, generation)
+        document = Path(config['mount_point'])/'migration'/STATE/(fixed.manifest_sha256+'.json')
+        data = _read_indexed_bytes(cold, fixed, document, tuple(dict.fromkeys(names)), receipt_pin=generation)
     return tuple(data[name] for name in names)
 
 

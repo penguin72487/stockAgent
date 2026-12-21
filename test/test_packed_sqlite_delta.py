@@ -192,3 +192,72 @@ def test_sqlite_frames_reject_low_savings_missing_intervals_and_corruption(
         ]
         == 3
     )
+
+
+@pytest.mark.parametrize("cause", ["ok", "cancel", "head", "source", "unchanged"])
+def test_sqlite_delta_handoff_closes_before_publication(frozen, monkeypatch, cause):
+    """Encoding can overlap unrelated custodians, head movement cannot."""
+    from contextlib import contextmanager
+    import fcntl
+
+    root, name, source, old, meta = frozen
+    db = source / "snapshot.sqlite3"
+    with db.open("r+b") as stream:
+        stream.seek(d.BLOCK)
+        stream.write(b"fixed update")
+    if cause == "unchanged":
+        old = d.publish(root, name, source, node_id="test", metadata=meta)
+    marks = []
+    prior = old.head_path.read_bytes()
+    real_encode = d._encode
+    real_write = p.atomic_write_json
+
+    def write(path, data, *args, **kw):
+        if path == old.head_path:
+            assert marks[-1] == "rejoined"
+            marks.append("head")
+        return real_write(path, data, *args, **kw)
+
+    def encode(*args, **kwargs):
+        assert marks == ["yielded"]
+        marks.append("encoding")
+        return real_encode(*args, **kwargs)
+
+    @contextmanager
+    def preparation(wait):
+        marks.append("yielded")
+
+        def resume():
+            assert marks == ["yielded", "encoding"]
+            marks.append("rejoined")
+            if cause == "cancel":
+                raise p.PackedPublicationBusy("maintenance during SQLite preparation")
+            if cause == "head":
+                monkeypatch.setattr(p, "resolve_latest_packed", lambda *a, **kw: type("Other", (), {"manifest_sha256": "b"*64})())
+            if cause == "source":
+                with db.open("ab") as stream:
+                    stream.write(b"late")
+
+        try:
+            yield resume
+        finally:
+            for slot in ("retention-global", name):
+                lock = root / ".local-state/locks" / ("publish-" + slot + ".lock")
+                with lock.open("rb+") as fd:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            marks.append("owner")
+
+    monkeypatch.setattr(d, "_encode", encode)
+    monkeypatch.setattr(p, "atomic_write_json", write)
+
+    def publish():
+        return d.publish(root, name, source, node_id="test", metadata=meta, journal_preparation=preparation)
+
+    if cause in ("ok", "unchanged"):
+        new = publish()
+        assert (new.manifest_sha256 == old.manifest_sha256) == (cause == "unchanged")
+    else:
+        with pytest.raises((SnapshotError, p.PackedPublicationBusy)):
+            publish()
+    assert marks == ["yielded", "encoding", "rejoined"] + (["head"] if cause == "ok" else []) + ["owner"]
+    assert (old.head_path.read_bytes() != prior) == (cause == "ok")

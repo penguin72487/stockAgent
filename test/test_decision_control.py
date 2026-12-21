@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from stockagent.models.decision_control import (
-    DecisionControl, risk_targets, plan, rebalance, resolve_control, MARGIN, NATIVE,
+    DecisionControl, risk_targets, plan, rebalance, resolve_control, MARGIN, NATIVE, compose_signals,
 )
 from stockagent.models.futures_account_policy import (
     is_futures_account_policy_packet, futures_account_policy_version, futures_account_policy_width,
@@ -52,9 +52,10 @@ def test_two_step_solution_matches_independent_grid_and_gradients():
     assert torch.autograd.grad(w.sum(),b)[0].abs().sum()>0
 
 
-def test_cash_permutation_empty_day_and_causality():
+@pytest.mark.parametrize("mode", ["state_control", "state_compose"])
+def test_cash_permutation_empty_day_and_causality(mode):
     torch.manual_seed(28)
-    m = DecisionControl(64,futures=False)
+    m = DecisionControl(64,futures=False,mode=mode)
     x = torch.randn(5,80,64,requires_grad=True)
     mask = torch.rand(5,80)>.25
     mask[-1] = False
@@ -136,9 +137,10 @@ def test_six_field_packet_reaches_public_loss_and_applies_before_gap():
     assert p.grad[...,4:].abs().sum()>0
 
 
+@pytest.mark.parametrize("mode", ["state_control", "state_compose"])
 @pytest.mark.parametrize("futures",[True,False])
-def test_controller_accepts_single_compiled_graph(futures):
-    model=DecisionControl(64,futures=futures,references=futures)
+def test_controller_accepts_single_compiled_graph(futures,mode):
+    model=DecisionControl(64,futures=futures,references=futures,mode=mode)
     x=torch.randn(4,9,64,requires_grad=True)
     valid=torch.ones(4,9,dtype=torch.bool)
     ctx=None
@@ -153,9 +155,10 @@ def test_controller_accepts_single_compiled_graph(futures):
     assert x.grad is not None and torch.isfinite(x.grad).all()
 
 
-def test_causal_contracts_physical_state_and_gradients():
+@pytest.mark.parametrize("mode", ["state_control", "state_compose"])
+def test_causal_contracts_physical_state_and_gradients(mode):
     torch.manual_seed(503)
-    model=DecisionControl(64,futures=True)
+    model=DecisionControl(64,futures=True,mode=mode)
     x=torch.randn(3,8,64,requires_grad=True)
     tradable=torch.ones(3,8,dtype=torch.bool)
     f=torch.zeros(3,8,MARGIN+5)
@@ -187,6 +190,36 @@ def test_causal_contracts_physical_state_and_gradients():
     assert x.grad.norm()>0 and torch.isfinite(x.grad).all()
     assert all(p.grad is not None and p.grad.norm()>0 for p in model.parameters())
     assert model.readout[-1].weight.grad[5].norm()>0
+    if mode == "state_compose":
+        assert torch.all(model.readout[-1].weight.grad[-4:].norm(dim=-1)>0)
+
+
+def test_composition_oracle_and_no_masked_gradient():
+    v = torch.randn(2,4,4,dtype=torch.double,requires_grad=True)
+    g = torch.randn_like(v,requires_grad=True)
+    m = torch.tensor([[True,False,True,True],[False]*4])
+    y = compose_signals(v, g, m)
+    ids = [0,2,3]
+    avg = v[0,ids].mean(dim=0)
+    unscaled = []
+    for j in ids:
+        delta = v[0,j]-avg
+        candidates = torch.stack((avg[:2],delta[:2],delta[2:]*avg[2:].tanh(),avg[:2]*0))
+        unscaled.append(g[0,j,:3].softmax(0) @ candidates[:3])
+    z = torch.stack(unscaled)
+    expected = (z / (z.square().mean(0)+.05**2).sqrt()).tanh()
+    expected *= (1-g[0,ids].softmax(-1)[:,3:4])
+    torch.testing.assert_close(y[0,ids], expected)
+    abstain=g.detach().clone()
+    abstain[...,3]=1000
+    assert not compose_signals(v,abstain,m).count_nonzero()
+    assert not compose_signals(v*0,g,m).count_nonzero()
+    assert not y[~m].count_nonzero()
+    assert torch.autograd.gradcheck(lambda x,z:compose_signals(x,z,m),(v,g))
+    y.sum().backward()
+    assert not v.grad[~m].count_nonzero() and not g.grad[~m].count_nonzero()
+    config = _project_temporal_basis_model_config({"decision_rate_mode":"state_compose"})
+    assert config["decision_rate_contract"]["control"]["abi"]=="state_compose_v2"
 
 
 @pytest.mark.filterwarnings("ignore:Sparse CSR tensor support")

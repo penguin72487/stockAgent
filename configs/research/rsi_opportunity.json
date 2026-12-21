@@ -1,0 +1,44 @@
+{
+  "version": "opportunity-20261221-v1",
+  "parent": "2442b710b514c3d8aeb6a9f1f2198c44b2244124e13f856ed73b28b12a0f1e7e",
+  "engine": "d6c20de9688b89741387bab59c8664504c5f9be77a10d4d887efa1fe03eab679",
+  "root": "artifacts/markets/tw_rsi_opportunity_20261221_v1",
+  "op": "artifacts/operations/rsi-opportunity-20261221",
+  "clocks": [
+    "0845",
+    "0900"
+  ],
+  "capital": 10000000,
+  "seed": 620121,
+  "generations": 3,
+  "population": 8,
+  "elite": 3,
+  "workers": 24,
+  "fit_end": "2018-12-28",
+  "stop": "after 72 calibrated proposals, choose by time/clock minimum, reject minimum <= 1 bp/day or drawdown > 15%, keep 2026 sealed",
+  "models": [
+    "delay",
+    "stopping",
+    "freedom"
+  ],
+  "controls": [
+    "gate",
+    "joint",
+    "cash"
+  ],
+  "horizon": 10,
+  "interventions": [
+    "no_option",
+    "no_wait",
+    "no_inventory"
+  ],
+  "architecture": {
+    "basis": "interaction",
+    "memory": "recent"
+  },
+  "historical": [
+    2024,
+    2025
+  ],
+  "armed": false
+}

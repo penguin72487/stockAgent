@@ -159,7 +159,7 @@ def main() -> None:
     from playwright.sync_api import expect, sync_playwright
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--url", default="https://penguin72487.dpdns.org")
+    parser.add_argument("--url", default="https://penguin72487.com")
     parser.add_argument("--session-date", required=True)
     parser.add_argument("--history-date", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)

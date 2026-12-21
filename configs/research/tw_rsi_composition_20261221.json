@@ -1,0 +1,50 @@
+{
+  "id": "tw_rsi_composition_20261221_v2",
+  "abi": "state_compose_v2",
+  "scale": "RMS normalization of the three active votes per date and horizon with a 0.05 floor, tanh then the learned participation probability. No compulsory exposure.",
+  "instance": 64811964,
+  "priority": "user_priority_only_while_previous_studies_paused",
+  "order": [
+    "cash0900/state_compose",
+    "0845/state_compose",
+    "0900/state_compose"
+  ],
+  "generations": [
+    210,
+    211,
+    212
+  ],
+  "fold": {
+    "cash0900": 10,
+    "0845": 14,
+    "0900": 14
+  },
+  "seed": 42,
+  "epochs": 1000,
+  "patience": 100,
+  "only_last": true,
+  "pretrained": false,
+  "capital": 10000000,
+  "previous_completed": "tw_state_control_20261216_v1",
+  "predecessor_digest": "9b7e7d06b09a0d710c16ee60798e169627a0e60bf3c48e89c24e15fede99d0f3",
+  "baselines": {
+    "cash0900": "cash0900/state_control",
+    "0845": "0845/state_control",
+    "0900": "0900/state_control"
+  },
+  "width": 64,
+  "objective": "net_log_utility",
+  "hypothesis": "The conditional mix of shared direction, residual, regime times sensitivity and a zero target improves risk-adjusted utility without extra accounts or turnover.",
+  "selection": "Preserve original validation loss and checkpoint policy. Paired exploratory screen only if net log growth and Sharpe strictly improve, absolute drawdown and turnover do not increase, Sortino does not fall. Each clock reported, no picking best market.",
+  "training": "base training calendar through 2024, fresh parameters",
+  "validation": "2025 reused for checkpoint choice and exploratory screen",
+  "test": "2026 history descriptive only, sealed from controller and promotion",
+  "forward": "new observations after a prospective freeze and independent admission required; no automatic promotion on retrospective evidence",
+  "budget": {
+    "max_jobs": 3,
+    "max_epochs_total": 3000,
+    "external_calls": 0,
+    "world_size": 2,
+    "stop": "100 validation misses or 1000 epochs per job. Halt on failed integrity check. Do not resume old studies."
+  }
+}

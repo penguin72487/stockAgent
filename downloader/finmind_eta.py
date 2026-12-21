@@ -26,33 +26,12 @@ def _number(value: Any) -> float | None:
 
 def scheduled_finish(now: datetime, active_seconds: float, *,
                      day_is_protected: Callable[[date], bool]) -> tuple[datetime, int]:
-    """Convert useful service time to wall time with canonical opening breaks."""
+    """Continuous download service. Provider and release waits are separate."""
     if now.tzinfo is None or not math.isfinite(active_seconds) or active_seconds < 0:
         raise ValueError('aware timestamp and finite nonnegative duration required')
     if active_seconds > 10 * 366 * 86400:
         raise ValueError('estimate exceeds ten-year projection horizon')
-    remaining = active_seconds
-    cursor = now.astimezone(TAIPEI)
-    pause = 0.0
-    for _ in range(3 * 10 * 366 + 4):
-        if remaining <= 0:
-            return cursor.astimezone(UTC), math.ceil(pause)
-        day = cursor.date()
-        next_day = datetime.combine(day + timedelta(days=1), time(), TAIPEI)
-        start = datetime.combine(day, time(8, 20), TAIPEI)
-        end = datetime.combine(day, time(9, 10), TAIPEI)
-        protected = day_is_protected(day)
-        if protected and start <= cursor < end:
-            pause += (end - cursor).total_seconds()
-            cursor = end
-            continue
-        boundary = start if protected and cursor < start else next_day
-        available = (boundary - cursor).total_seconds()
-        if remaining <= available:
-            return (cursor + timedelta(seconds=remaining)).astimezone(UTC), math.ceil(pause)
-        remaining -= available
-        cursor = boundary
-    raise ValueError('calendar projection did not converge')
+    return now.astimezone(UTC) + timedelta(seconds=active_seconds), 0
 
 
 def estimate_completion(workload: dict[str, Any], telemetry: dict[str, Any], now: datetime, *,
@@ -312,7 +291,7 @@ def snapshot_finmind_estimate(root: Path, *, now: datetime | None = None) -> dic
     estimate['assumptions'].append('超過一年的未公布日曆僅按平日保護時段投影；持續新增資料另依週期負載預留。')
     estimate['calendar_states'] = calendar
     if 'unknown' in calendar.values():
-        estimate['assumptions'].append('部分日期缺少官方日曆證據，依現行下載器以平日套用開盤保護。')
+        estimate['assumptions'].append('部分日期缺少官方日曆，交易日限定的更新需求暫以平日估計。')
     evidence = {'schema_version': 1, 'snapshot_contract_version': SNAPSHOT_CONTRACT_VERSION,
                 'estimate': estimate, 'workload': workload, 'telemetry': telemetry,
                 'secondary_admission': admission}

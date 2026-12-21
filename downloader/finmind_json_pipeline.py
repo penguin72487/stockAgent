@@ -29,7 +29,7 @@ from downloader.finmind_pacing import CancellableFinMindLimiter
 from stockagent.data_sync.completed_forward_capacity import CapacityDeferred
 
 CONFIG = Path(__file__).resolve().parents[1] / 'configs/finmind_json_pipeline.json'
-CONTRACT_VERSION = 34  # One cold receipt lookup window per claimed US minute cohort.
+CONTRACT_VERSION = 36  # Overlap authenticated receipt reads with unrelated publications.
 LOCAL_PREFLIGHT_ERRORS = frozenset({'local_traffic_busy', 'local_traffic_unavailable'})
 # A fully occupied 180 ms clock already consumes an entire SponsorPro hour.
 # Allow up to six starts/s only with at least one minute of verified slack
@@ -281,6 +281,96 @@ def _can_recover_idle_slots(account, available, sessions, now, *, scheduled):
     return 0 <= age < ACCOUNT_CACHE_SECONDS and sessions.window_has_slack(now, account['official_requests_per_hour'])
 
 
+def _ready_turn(done, jobs, publishing, receipt_windows):
+    """Choose a completed peer of the same background lane, never wait for one.
+
+    A set returned by wait() has no queue order. Taking a newly arrived US
+    fetch while older peers are ready can open another entire D pin census
+    for a single receipt. Publish the old window first. A completed write,
+    another source, priority-zero or a failed/cancelled fetch keeps its turn.
+    """
+    if not done:
+        return ()
+    first = next(iter(done))
+    task = jobs[first]
+    if (len(done) > 1 and receipt_windows and first not in publishing and first not in receipt_windows
+            and task.dataset == 'USStockPriceMinute' and task.priority > 0
+            and not first.cancelled() and first.exception() is None):
+        for peer in receipt_windows:
+            if (peer in done and peer not in publishing
+                    and jobs[peer].priority == task.priority and jobs[peer].kind == task.kind
+                    and jobs[peer].dataset == task.dataset
+                    and not peer.cancelled() and peer.exception() is None):
+                return (peer,)
+    return (first,)
+
+
+def _queue_receipt_waiters(done, jobs, publishing, parked, receipt_windows,
+                            worker, root, selected, pool, report):
+    """Group completed misses without revisiting account/queue admission per peer.
+
+    Only the original fetch may open a window. A new same-lane miss can
+    await the current issue without joining its version or consuming its
+    payload. Other priorities, local heads and failures stay runnable.
+    """
+    task = jobs[selected]
+    window = receipt_windows.get(selected)
+    if window is None:
+        # Avoid splitting a steady stream into tiny requests as each of
+        # the preceding window's writers frees its response slot.
+        if task.priority > 0 and parked:
+            existing = next((t for j, t in parked.items()
+                             if not t.done() and jobs[j].kind == task.kind
+                             and jobs[j].priority == task.priority), None)
+            if existing is not None and worker._ClaimedReceipts.missing(root, task):
+                parked[selected] = existing
+                return 1
+        peers = {job: pending for job, pending in jobs.items()
+                 if job not in publishing and job not in receipt_windows
+                 and pending.dataset == task.dataset}
+        window = worker._ClaimedReceipts(root, peers.values(), report)
+        receipt_windows.update(dict.fromkeys(peers, window))
+    if pool is None:
+        return 0
+    ticket = window.prepare(task, pool)
+    if ticket is None or ticket.done():
+        return 0
+    parked[selected] = ticket
+    added = 1
+    for job in done:
+        if (job != selected and receipt_windows.get(job) is window
+                and not job.cancelled() and job.exception() is None
+                and worker._ClaimedReceipts.missing(root, jobs[job])):
+            parked[job] = ticket
+            added += 1
+    return added
+
+
+def _completed_turn(jobs, publishing, parked, publication_workers):
+    """Keep fetched bodies in their original slots while one reader does I/O.
+
+    No response is acknowledged or published by the reader. Wake on the
+    common ticket or an independent completion, never on a fetched body
+    that is already parked. Reader work shares the publication pool so the
+    configured worker bound holds even while D is busy.
+    """
+    for job, ticket in tuple(parked.items()):
+        if ticket.done():
+            del parked[job]
+    tickets = set(parked.values())
+    saturated = len(publishing) + len(tickets) >= publication_workers
+    waiting = publishing | tickets if saturated else (jobs.keys() - parked.keys()) | tickets
+    done, _ = wait(waiting, timeout=1, return_when=FIRST_COMPLETED)
+    if not tickets:
+        return done
+    ready = done - tickets
+    for job, ticket in tuple(parked.items()):
+        if ticket in done:
+            ready.add(job)
+            del parked[job]
+    return ready
+
+
 def run_batch(connection, executor, sessions, root, current, account, budget, reservation, now,
               limiter, token, *, config, max_calls, delegated=frozenset(), datasets=None,
               required_keys=None, capacity_sampler, heartbeat, overlap_options=False):
@@ -316,6 +406,8 @@ def run_batch(connection, executor, sessions, root, current, account, budget, re
     jobs = {}
     publishing = set()
     receipt_windows = {}
+    parked = {}
+    parked_total = 0
     receipt_lock = threading.Lock()
     receipt_stats = {'verified': 0, 'isolated': 0, 'busy': 0, 'failed': 0,
                      'verified_paths': 0, 'peak_verified_paths': 0}
@@ -461,9 +553,18 @@ def run_batch(connection, executor, sessions, root, current, account, budget, re
             break
         # Publishing retains its original response slot. When the publication
         # pool is full, wait on it rather than spinning on finished downloads.
-        waiting = publishing if len(publishing) >= publication_workers else jobs
-        done, _ = wait(waiting, timeout=1, return_when=FIRST_COMPLETED)
-        for future in done:
+        done = _completed_turn(jobs, publishing, parked, publication_workers)
+        for future in _ready_turn(done, jobs, publishing, receipt_windows):
+            task = jobs[future]
+            if (future not in publishing and task.dataset == 'USStockPriceMinute'
+                    and not future.cancelled() and future.exception() is None):
+                staged = _queue_receipt_waiters(
+                    done, jobs, publishing, parked, receipt_windows, worker, root, future,
+                    sessions.publisher(publication_workers) if publication_workers > 1 else None,
+                    report_receipt_window)
+                if staged:
+                    parked_total += staged
+                    break
             task = jobs.pop(future)
             receipt_window = receipt_windows.pop(future, None)
             publication_done = future in publishing
@@ -494,14 +595,6 @@ def run_batch(connection, executor, sessions, root, current, account, budget, re
                     options = {'request_metadata': metadata,
                                **({'correction': context} if context else {})}
                     if task.dataset == 'USStockPriceMinute':
-                        if receipt_window is None:
-                            # Only outstanding fetches in this owner's current
-                            # window. Never claim another key or wait to fill it.
-                            peers = {job: pending for job, pending in jobs.items()
-                                     if job not in publishing and job not in receipt_windows
-                                     and pending.dataset == task.dataset}
-                            receipt_window = worker._ClaimedReceipts(root, (task, *peers.values()), report_receipt_window)
-                            receipt_windows.update(dict.fromkeys(peers, receipt_window))
                         options['receipt_window'] = receipt_window
                     if publication_workers > 1:
                         published = sessions.publisher(publication_workers).submit(
@@ -575,6 +668,7 @@ def run_batch(connection, executor, sessions, root, current, account, budget, re
         'download_workers': workers, 'claimed_attempts': attempts, 'cancelled_before_request': cancelled,
         'publication_workers': publication_workers, 'peak_publications': peak_publications,
         'retained_receipt_windows': receipt_stats,
+        'receipt_waiters_off_publishers': parked_total,
         'peak_inflight_responses': peak_inflight,
         'calls': calls, 'accepted_requests': accepted_requests, 'accepted_tasks': accepted,
         'option_turns': option_attempts, 'option_window_checkpoints': option_checkpoints,

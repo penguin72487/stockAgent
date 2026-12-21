@@ -467,6 +467,13 @@ class CandleEncoder(nn.Module):
                 return self._forward_base_with_zero_extra_native(base.float())
         return self._forward_base_with_zero_extra_native(base)
 
+    def _owned_layernorm_projection(self, base: torch.Tensor) -> torch.Tensor:
+        """Keep whole feature reductions and one full GEMM. Mutate only the private live input."""
+        with torch.autocast(base.device.type, enabled=False):
+            for rows in base.view(-1, base.size(-1)).split(4096):
+                rows.copy_(self.input_norm(rows))
+            return self._finish_embedding(self.joint_projection(base))
+
     def _forward_base_with_zero_extra_native(self, base: torch.Tensor) -> torch.Tensor:
 
         if self.extra_continuous_features <= 0:
@@ -507,7 +514,18 @@ class CandleEncoder(nn.Module):
         materialize_aux: bool = True,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor | None]]:
         joint_features = self._base_joint_features(x, owned_inference=owned_inference)
-        embedding = self._forward_base_with_zero_extra(joint_features)
+        # A live factorized window here is caller-owned and disposed after inference.
+        # The original full LayerNorm output otherwise reserves a second FP32 window.
+        if (owned_inference and not self.training and torch.is_inference_mode_enabled()
+                and self.projection_fp32 and self.extra_continuous_features == 0
+                and joint_features is x and x.is_cuda and x.dtype == torch.float32
+                and x.is_contiguous() and x.ndim == 4 and x.numel() >= 2**28
+                and type(self.input_norm) is nn.LayerNorm
+                and self.input_norm.normalized_shape == (x.size(-1),)
+                and not self.input_norm._forward_hooks and not self.input_norm._forward_pre_hooks):
+            embedding = self._owned_layernorm_projection(joint_features)
+        else:
+            embedding = self._forward_base_with_zero_extra(joint_features)
         if not return_aux:
             return embedding, {}
         if not materialize_aux:

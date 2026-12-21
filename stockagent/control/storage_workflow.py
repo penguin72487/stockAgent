@@ -28,7 +28,7 @@ with workflow.unsafe.imports_passed_through():
 
 @contextmanager
 def activity_lease(*, on_heartbeat=None):
-    """Fence the entire activity while retaining its original owner locks."""
+    """Keep heartbeats live. Only an enrolled catalog turn may lend its gate."""
     stopped = threading.Event()
     context = contextvars.copy_context()
     def beat():
@@ -57,10 +57,58 @@ def activity_lease(*, on_heartbeat=None):
                     if activity.is_cancelled() or activity.is_worker_shutdown():
                         raise InterruptedError('storage worker stopped while waiting for its activity lease')
                     time.sleep(0.25)
-            yield
+            yield lambda: _preparation_turn(root, descriptor)
     finally:
         stopped.set()
         thread.join(timeout=1)
+
+
+@contextmanager
+def _preparation_turn(root, descriptor):
+    """Release admission for private preparation, never the operation journal.
+
+    The restart fence is acquired without waiting while we still own the
+    activity gate. A rollout that already owns it keeps the old full fence.
+    A late maintenance writer cannot wait on our D locks while we wait on
+    its gate. In that case defer the head and rejoin after releasing D.
+    """
+    from stockagent.data_sync.packed_snapshots import PackedPublicationBusy
+    path = root / 'dataset-preparation.lock'
+    gate = root / 'activity-lease.lock'
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, 'r+b'):
+        def check():
+            for handle, name in ((descriptor, gate), (fd, path)):
+                info = os.fstat(handle)
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or not os.path.samestat(info, name.lstat())):
+                    raise ValueError('storage activity fence changed during preparation')
+        check()
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            # Never invert the reload order by waiting for its drain.
+            yield None
+            return
+        check()
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        def join(*, publishing=False):
+            while True:
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if publishing:
+                        raise PackedPublicationBusy('activity handoff in progress; keep staged objects') from None
+                    time.sleep(0.1)
+            check()
+            if publishing and (activity.is_cancelled() or activity.is_worker_shutdown()):
+                raise PackedPublicationBusy('storage activity cancelled before publishing its head')
+        try:
+            yield lambda: join(publishing=True)
+        finally:
+            # The publication ExitStack closes all lower D locks first.
+            join()
 
 
 def _catalog_activity_observation(config, state, *, reason=None):
@@ -197,8 +245,9 @@ def stage_source_replication() -> dict:
 @activity.defn
 def advance_dataset_versions() -> dict:
     activity.heartbeat("resuming catalog-backed incremental dataset versions")
-    with activity_lease():
+    with activity_lease() as prepare:
         return advance_catalog_versions(Path(__file__).resolve().parents[2], configuration(),
+            **({'activity_prepare': prepare} if prepare is not None else {}),
             stop_requested=lambda: activity.is_cancelled() or activity.is_worker_shutdown())
 
 

@@ -813,6 +813,36 @@ def _windowed_dataset(key: str) -> bool:
     return is_windowed_key(key)
 
 
+# Twelve external history fields repeatedly returned matrices with no usable rows.
+# Delay an automatic recheck only. Keep the gap visible, never authorize a release,
+# and let a specific request follow the ordinary retry policy.
+_EMPTY_HISTORY_FIELDS = frozenset(
+    f"{market}_{field}" for market in ("hk", "jp", "kr", "uk")
+    for field in ("balance_sheet:other_assets", "income_statement:calendar_year",
+                  "ratios:dividend_yield_percentage")
+)
+
+
+def _empty_history_reset(key, root, now):
+    if key not in _EMPTY_HISTORY_FIELDS:
+        return None
+    attempt = read_key_state(key, root, "attempts")
+    if (attempt.get("dataset") != key or attempt.get("status") != "provider_empty"
+            or type(attempt.get("failure_streak")) is not int or attempt["failure_streak"] < 2
+            or any(type(attempt.get(k)) is not int or attempt[k] <= 0
+                   for k in ("provider_rows", "provider_fields"))
+            or (root / "receipts" / f"{safe_stem(key)}.json").exists()):
+        return None
+    try:
+        when = datetime.fromisoformat(attempt["attempted_at_utc"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    start = quota_cycle_start(now)
+    if when.tzinfo and start <= when <= now:
+        return start + timedelta(days=1)
+    return None
+
+
 def _sync_work_plan(
     available: list[str], curated: dict[str, dict], output_root: Path,
     *, now: datetime, refresh_days: int, retry_unavailable: bool,
@@ -844,6 +874,7 @@ def _build_sync_work_plan(available, curated, output_root, *, now, refresh_days,
     refresh_extra: list[str] = []
     required_outstanding: list[str] = []
     held_for_plan: list[str] = []
+    empty_resets = {}
     downloaded_by_key = {}
     for key in [*curated_keys, *extra_keys]:
         if key not in available_set or _windowed_dataset(key):
@@ -860,6 +891,11 @@ def _build_sync_work_plan(available, curated, output_root, *, now, refresh_days,
             required_outstanding.append(key)
         if key in AUTOMATICALLY_DEFERRED_KEYS or not due:
             continue
+        if not downloaded and key not in gap_requests and key not in curated and not retry_unavailable:
+            next_probe = _empty_history_reset(key, output_root, now)
+            if next_probe is not None:
+                empty_resets[key] = next_probe.isoformat()
+                continue
         if (not downloaded and unavailable_attempt(key, output_root)
                 and not retry_unavailable and not vip_retry_due(key, output_root, now=now)):
             continue
@@ -903,6 +939,7 @@ def _build_sync_work_plan(available, curated, output_root, *, now, refresh_days,
     return {"primary": primary, "validation": validation_refresh,
             "required_outstanding": required_outstanding,
             "required_blocked": sorted(set(required_outstanding) - set(primary)),
+            "empty_history_resets": empty_resets,
             "local_downloads": downloaded_by_key,
             "free_plan_scope_held": held_for_plan,
             "gap_priority_pending": sorted(gap_requests)}
@@ -1320,15 +1357,12 @@ def sync_catalog(
                 expiry = utc_time(active_priority[key].get("expires_at_utc"))
                 if expiry is None or datetime.now(UTC) >= expiry:
                     continue
-            if key_timeout_seconds and priority_datasets is None:
-                # A reusable group can straddle reset/opening. Check at every
-                # key, not only when Bash launched its first process.
-                from scripts.check_outside_tw_opening_resource_window import evaluate
-                runway = (key_timeout_seconds+30+59)//60
-                if not evaluate(datetime.now(UTC), minimum_runway_minutes=runway,
-                                official_calendar_root=ROOT / "data_tw_public")["allowed"]:
-                    summary["state"] = "opening_window_yield"
-                    break
+            if (key_timeout_seconds and priority_datasets is None
+                    and quota_cycle_start(datetime.now(UTC)) != quota_cycle_start(now)):
+                # Re-enter the same owner's reset check, even for long SDK groups.
+                summary["account_reset_replan"] = True
+                summary["state"] = "partial"
+                break
             exempt = incremental_quota_exempt(key, downloaded=has_local_download(key, output_root))
             if not exempt:
                 if time.monotonic() < quota_recheck_not_before:
@@ -1430,7 +1464,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("action", choices=("catalog", "discover", "fetch", "audit-local", "audit-volume-units", "sync", "record-timeout", "pending"))
     parser.add_argument("--dataset", action="append", default=[], help="Exact FinLab key; repeatable")
     parser.add_argument("--priority-only", action="store_true",
-                        help="Sync only exact, still-active priority requests; allow these through the opening window")
+                        help="Sync only exact, still-active priority requests; preserve active priority scope")
     parser.add_argument("--resume-after-futures-turn", action="store_true",
                         help="Run the ordinary catalog batch after the shared owner has offered a finite intraday turn")
     parser.add_argument("--allow-stock-minute-handoff", action="store_true",

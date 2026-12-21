@@ -1307,6 +1307,7 @@ def opening_browser_end_to_end(session_date: str, publication: dict, execution_s
     """
     from stockagent.live.opening_execution_latency import execution_quantities
     from stockagent.live.public_dashboards import public_paper_signal_key
+    from scripts.tw_public_observed_release import scheduled_opening_url
 
     if observed_at.tzinfo is None:
         raise ValueError("browser observer requires an aware clock")
@@ -1321,7 +1322,7 @@ def opening_browser_end_to_end(session_date: str, publication: dict, execution_s
         launch_valid = bool(
             launch.get("contract") == "owned_native_dashboard_browser_probe_v1"
             and launch.get("status") == "passed"
-            and launch.get("url") == "https://penguin72487.dpdns.org/tw-day-trade/"
+            and launch.get("url") == scheduled_opening_url(session_date)
             and launch.get("simulation_only") is True and launch.get("broker_orders") is False
             and launch.get("ledger_writes") is False
             and scheduled.get("state") == "armed" and scheduled.get("session_date") == session_date

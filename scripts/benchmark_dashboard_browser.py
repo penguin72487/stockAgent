@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT))
 
 from downloader.artifact_io import atomic_write_json
 from scripts.probe_browser_runtime import browser_profile_launch_options
+from scripts.tw_public_observed_release import PUBLIC_TW_URL
 
 
 def validate_probe(url: str, output: Path, *, watch_ms: int, port: int) -> Path:
@@ -64,7 +65,7 @@ def scheduled_probe_plan(now: datetime, root: Path) -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--url", default="https://penguin72487.dpdns.org/tw-day-trade/")
+    parser.add_argument("--url", default=PUBLIC_TW_URL)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--watch-ms", type=int)
     parser.add_argument("--scheduled", action="store_true",
@@ -106,7 +107,7 @@ def main() -> int:
         if scheduled or args.observe_accepted_release:
             from scripts.tw_public_observed_release import pin_accepted_release
             try:
-                if args.url != "https://penguin72487.dpdns.org/tw-day-trade/":
+                if args.url != PUBLIC_TW_URL:
                     raise ValueError("release witness must use canonical HTTPS origin")
                 pin = pin_accepted_release(ROOT)
                 proof["accepted_public_release_at_arm"] = pin

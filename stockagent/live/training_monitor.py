@@ -65,8 +65,12 @@ RISK_LABELS = {
     "state_reversal": "風險預算 · 反轉配置",
 }
 RISK_ORDER = [f"{clock}/{mode}" for mode in RISK_LABELS for clock in ("0845", "0900")]
+COMPOSE_STUDY = Path("artifacts/markets/tw_rsi_composition_20261221_v2")
+COMPOSE_PRIORITY = Path("artifacts/operations/rsi-composition-20261221-v2/priority.json")
+COMPOSE_DIGEST = "6b6cd62177fb4a30404803129344284f6358d350e330b9b51da4b1031e3f5334"
+COMPOSE_ORDER = [f"{clock}/state_compose" for clock in ("cash0900", "0845", "0900")]
 RATE_CASH = {k: "0900-rate_cash_" + k.split("/")[1]
-             for k in RATE_ORDER + ENVELOPE_ORDER + JEPA_ORDER + CONTROL_ORDER if k.startswith("cash0900/")}
+             for k in RATE_ORDER + ENVELOPE_ORDER + JEPA_ORDER + CONTROL_ORDER + COMPOSE_ORDER if k.startswith("cash0900/")}
 ENVELOPE_LABELS = {
     "wide_open": "完整歷史，多尺度 128 維 · BF16 SDPA",
     "wide_native": "完整歷史，多尺度 128 維 · FP32",
@@ -317,6 +321,7 @@ CASE_LABELS = {
     **ENVELOPE_LABELS,
     **JEPA_LABELS,
     "state_control": "市場狀態與可微分配置 · 持倉控制",
+    "state_compose": "自組策略 · 共同方向、個別偏離與交互作用",
     **RISK_LABELS,
     "double_funded": "雙時鐘八倍保證金請求，帳內封頂",
 }
@@ -347,7 +352,7 @@ def live_key_for_path(path):
     name = PurePosixPath(path)
     for folder, cases in ((RATE_STUDY,RATE_ORDER), (ENVELOPE_STUDY,ENVELOPE_ORDER),
                           (JEPA_STUDY,JEPA_ORDER), (CONTROL_STUDY,CONTROL_ORDER),
-                          (RISK_STUDY,RISK_ORDER)):
+                          (RISK_STUDY,RISK_ORDER), (COMPOSE_STUDY,COMPOSE_ORDER)):
         rate = PurePosixPath(*folder.parts[1:])
         if name.is_relative_to(rate):
             key = str(name.relative_to(rate))
@@ -635,6 +640,8 @@ def _append_learning_diagnostics(repo, queue, order):
 
 
 def scheduled_artifact_root(key, study, queue):
+    if study == "rsi_composition" and key in COMPOSE_ORDER:
+        return COMPOSE_STUDY / key
     if study == "prior_risk" and key in RISK_ORDER:
         return RISK_STUDY / key
     if study == "state_control" and key in CONTROL_ORDER:
@@ -1034,9 +1041,16 @@ def _public_issuer_speed(value):
                 epoch=epoch if epoch in (1,2,3,4) else None,updated_at=_timestamp(row.get("updated_at")))
 
 
-def _decision_rate_queue(repo, queue, order, *, envelope=False, jepa=False, control=False, risk=False):
+def _decision_rate_queue(repo, queue, order, *, envelope=False, jepa=False, control=False, risk=False, compose=False):
     preceding = ()
-    if risk:
+    if compose:
+        # Stable experiment numbers. Priority execution may precede the held risk study.
+        count, last, study = 209, [RISK_ORDER[-1], "prior_risk"], "rsi_composition"
+        folder, priority, digest, cases = COMPOSE_STUDY, COMPOSE_PRIORITY, COMPOSE_DIGEST, COMPOSE_ORDER
+        preceding = CONTROL_ORDER
+        if list(order[-len(RISK_ORDER):]) != [[k,"prior_risk"] for k in RISK_ORDER]:
+            return queue, order
+    elif risk:
         count, last, study = 203, [CONTROL_ORDER[-1], "state_control"], "prior_risk"
         folder, priority, digest, cases = RISK_STUDY, RISK_PRIORITY, RISK_DIGEST, RISK_ORDER
         preceding = CONTROL_ORDER
@@ -1068,10 +1082,10 @@ def _decision_rate_queue(repo, queue, order, *, envelope=False, jepa=False, cont
     if (q.get("request_sha256") != digest or q.get("case_order") != cases
             or set(jobs) != set(cases) or merged.keys() & jobs.keys()):
         return queue, order
-    if (control or risk) and q.get("state") == "queued" and (
+    if (control or risk or compose) and q.get("state") == "queued" and (
             q.get("current") is not None or any(_mapping(jobs[k]).get("state")!="queued" for k in cases)):
         return queue, order
-    if (jepa or risk or q.get("state") != "queued") and any(
+    if (jepa or risk or compose or q.get("state") != "queued") and any(
             _mapping(merged.get(k)).get("state")!="complete" for k in preceding):
         return queue, order
     running = []
@@ -1087,7 +1101,7 @@ def _decision_rate_queue(repo, queue, order, *, envelope=False, jepa=False, cont
     current = q.get("current")
     if running != ([current] if q.get("state") == "trainer_running" else []):
         return queue, order
-    if risk:
+    if risk or compose:
         states = [jobs[k]["state"] for k in cases]
         cursor = next((i for i,s in enumerate(states) if s != "complete"), len(cases))
         state = q.get("state")
@@ -1104,6 +1118,30 @@ def _decision_rate_queue(repo, queue, order, *, envelope=False, jepa=False, cont
         view.update(current=current, updated_at=q.get("updated_at"),
                     state="trainer_running" if running else "case_failures")
     return view, order + [[key, study] for key in cases]
+
+
+def _apply_research_pause(repo, queue):
+    """An operator hold belongs to a specific queue and termination, never to a later restart."""
+    marker = _read_file(repo / "artifacts/operations/rsi-aqrs-20261221/pause.json")
+    if not marker or hashlib.sha256(marker).hexdigest() != "a78449c24e7722fcc3feaf76a7ce7437a28812aeab6044ef171d66f86b4001c1":
+        return queue
+    hold = _document(marker)
+    key = hold["case"]
+    job = _mapping(queue.get("jobs", {}).get(key))
+    if not job.get("closed_fit") or job.get("state") != "running":
+        return queue
+    recorded = _read_file(repo / WALK_FORWARD_APPEND_STUDY / "queue-progress.json")
+    if not recorded or hashlib.sha256(recorded).hexdigest() != hold["queue_sha"]:
+        return queue
+    prog = _read_json(repo / scheduled_artifact_root(key, "walk_forward_append", queue) / "progress.json")
+    if (prog.get("updated_at") != hold["run_update"] or prog.get("state") != "failed"
+            or _mapping(prog.get("failure")).get("message") != "143"
+            or _mapping(prog.get("fold")).get("id") != hold["fold"]):
+        return queue
+    result = {**queue, "jobs": {**queue["jobs"], key: {**job, "state":"paused"}}}
+    if result.get("current") == key:
+        result.update(state="paused")
+    return result
 
 
 def collect_raw(repo):
@@ -1162,6 +1200,8 @@ def collect_raw(repo):
     queue, order = _decision_rate_queue(repo, queue, order, jepa=True)
     queue, order = _decision_rate_queue(repo, queue, order, control=True)
     queue, order = _decision_rate_queue(repo, queue, order, risk=True)
+    queue = _apply_research_pause(repo, queue)
+    queue, order = _decision_rate_queue(repo, queue, order, compose=True)
     return {
         "controls": {clock: _read_run(repo / FULL / clock) for clock in CLOCKS},
         "issuer_path_speed": _issuer_path_speed(repo),
@@ -1283,11 +1323,14 @@ def project_snapshot(raw):
         risk = study == "prior_risk" and key in RISK_ORDER
         if (study == "prior_risk" or case in RISK_LABELS) and not risk:
             continue
-        rate = rate or wide or jepa or control or risk
+        compose = study == "rsi_composition" and key in COMPOSE_ORDER
+        if (study == "rsi_composition" or case == "state_compose") and not compose:
+            continue
+        rate = rate or wide or jepa or control or risk or compose
         if (study == "adaptive" or case == "adaptive") and not adaptive:
             continue
         if ((clock not in CLOCKS and not forward and not adaptive and not rate) or case not in CASE_LABELS or key in seen
-                or study not in {"architecture", "unit_mgda", "learning_diagnostics", "mgda_geometry", "decision_rate", "decision_envelope", "market_jepa", "state_control", "prior_risk",
+                or study not in {"architecture", "unit_mgda", "learning_diagnostics", "mgda_geometry", "decision_rate", "decision_envelope", "market_jepa", "state_control", "prior_risk", "rsi_composition",
                                  "market_independence", "regime_growth", "inventory_alpha", "gross_budget", "issuer_transfer", "observed_open_gap", "feature_hierarchy", "hierarchy_init", "issuer_route_geometry", "issuer_blend", "session_opportunity", "one_lot_value", "margin_price", "clock_forward", "clock_laboratory", "clock_leverage", "walk_forward_append", "causal_frontier", "adaptive", *FUNDED_STUDIES}):
             continue
         seen.add(key)
@@ -1311,6 +1354,8 @@ def project_snapshot(raw):
         if fitting:
             view.update(fit_completed_folds=view["completed_folds"], completed_folds=0, total_folds=14,
                         fit_folds=13, state=status, full_test_pending=True)
+            if status == "paused":
+                view.update(phase=None, failure_phase=None, epoch=view.get("validation_epoch"))
         replay_epoch = _integer(job.get("report_recovery_from_epoch"))
         if (replay_epoch and status in {"running","queued"} and job_state in {"running","queued"}
                 and _mapping(job.get("original_report_failure")).get("type")=="RuntimeError"):

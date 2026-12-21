@@ -2610,12 +2610,19 @@ def _us_history_pipelines(
     report = _read_json(paths.us_history_summary) or {}
     schedule = _read_json(paths.us_history_schedule) or {}
     state = report.get("state") or "awaiting_catalog"
-    if schedule.get("observed_at_utc", "") > report.get("observed_at_utc", ""):
+    from stockagent.data_sync.storage_progress import classify_us_quote_validation
+
+    validation = classify_us_quote_validation(schedule, datetime.now(UTC).timestamp())
+    if state in ("production_marketdata_permission_rejected", "production_api_key_rejected", "production_ip_rejected"):
+        state = "awaiting_catalog"
+    if validation == "production_route_not_authorized" or (
+            schedule.get("observed_at_utc", "") > report.get("observed_at_utc", "")):
         state = schedule.get("state", state)
         if state == "deferred":
             reason = schedule.get("reason")
-            if reason in {"production_marketdata_permission_rejected", "production_api_key_rejected",
-                          "production_ip_rejected", "filesystem_reserve", "physical_backing_reserve"}:
+            if validation:
+                state = validation
+            elif reason in {"filesystem_reserve", "physical_backing_reserve"}:
                 state = reason
     if service is not None and not service.get("active") and state in ("running", "connecting_readonly"):
         state = "interrupted"
@@ -2627,9 +2634,10 @@ def _us_history_pipelines(
         "higher_priority_history_waiting": "優先查詢等候連線",
         "shared_traffic_reserve": "已達歷史流量門檻",
         "us_source_unverified": "等待美股資料權限或來源實測",
-        "production_marketdata_permission_rejected": "永豐拒絕目前金鑰的正式環境行情權限",
-        "production_api_key_rejected": "目前金鑰未通過永豐正式環境驗證",
-        "production_ip_rejected": "永豐正式環境拒絕目前連線位址",
+        "production_route_not_authorized": "\u6b63\u5f0f\u8def\u5f91\u672a\u6388\u6b0a\uff0c\u672a\u57f7\u884c\u884c\u60c5\u67e5\u8a62",
+        "authentication_rejected": "\u8eab\u5206\u9a57\u8b49\u906d\u62d2\uff0c\u672a\u9a57\u8b49\u884c\u60c5\u6b0a\u9650",
+        "marketdata_query_entitlement_denied": "\u6b63\u5f0f\u552f\u8b80\u884c\u60c5\u67e5\u8a62\u660e\u78ba\u906d\u62d2",
+        "legacy_validation_unconfirmed": "\u820a\u9a57\u8b49\u7d50\u679c\u4e0d\u8db3\u4ee5\u78ba\u8a8d\u884c\u60c5\u6b0a\u9650",
         "filesystem_reserve": "工作卷寫入空間待恢復",
         "physical_backing_reserve": "實體磁碟寫入空間待恢復",
         "awaiting_catalog": "等待官方商品清單",
@@ -2641,13 +2649,6 @@ def _us_history_pipelines(
         "deferred": "等待重新檢查",
         "interrupted": "上輪中斷，等待續傳",
     }
-    access = _read_json(paths.us_history_schedule.with_name("marketdata_access.json")) or {}
-    access_label = {
-        "production_marketdata_login_succeeded": "最近一輪正式唯讀登入成功",
-        **{key: labels[key] for key in ("production_marketdata_permission_rejected",
-            "production_api_key_rejected", "production_ip_rejected")},
-    }.get(access.get("state")) if isinstance(access.get("state"), str) else None
-    access_at = _parse_datetime(access.get("observed_at_utc"))
     output = []
     for name, title, kinds in (
         ("us_stock_kbars", "美股全市場分鐘 K 與正規盤日 K", ("kbars", "regular", "extended")),
@@ -2672,9 +2673,6 @@ def _us_history_pipelines(
         ]
         if name == "us_stock_kbars":
             metrics.append(_metric("正規盤衍生日 K", sum(r.get("daily_rows", 0) for r in stores)))
-        if access.get("read_only") is True and access_label and access_at is not None:
-            metrics.extend((_metric("最近正式登入結果", access_label),
-                            _metric("正式登入觀測時間", access_at.isoformat(), value_format="datetime")))
         times = []
         for key, label, fn in (("first_ns", "最早來源時間", min), ("last_ns", "最新來源時間", max)):
             seq = [s[key] for s in stores if s.get(key) is not None]
@@ -2694,8 +2692,7 @@ def _us_history_pipelines(
                 if state == "running"
                 else "attention"
                 if state in ("failed", "interrupted", "consecutive_source_or_schema_errors",
-                             "production_marketdata_permission_rejected", "production_api_key_rejected",
-                             "production_ip_rejected")
+                             "authentication_rejected", "marketdata_query_entitlement_denied")
                 else "waiting",
                 "status_label": labels.get(state, "等待來源或下次排程"),
                 "coverage": _coverage(

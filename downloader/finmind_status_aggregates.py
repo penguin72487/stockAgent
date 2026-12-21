@@ -31,6 +31,20 @@ class _Memo:
         self.version = None
         self.temp_schema_version = None
         self.reported_modes = set()
+        self.empty_ranges = frozenset()
+        self.frontier_keys = set()
+        self.frontier_overflow = False
+
+    def frontier(self, dataset, data_id):
+        # A rolled back change only causes one redundant check. Never allow
+        # arbitrary database types to affect SQL comparisons through Python.
+        if self.all_dirty:
+            return
+        if (len(self.frontier_keys) >= MAX_GROUPS
+                or type(dataset) is not str or type(data_id) is not str):
+            self.frontier_overflow = True
+        else:
+            self.frontier_keys.add((dataset, data_id))
 
     def mark(self, dataset, state):
         # Inserts/identity changes invalidate everything, including REPLACE's
@@ -91,6 +105,20 @@ def _install(connection, memo):
     for suffix, statement in statements.items():
         connection.execute(f"DROP TRIGGER IF EXISTS temp.{PREFIX}{suffix}")
         connection.execute(f"CREATE TEMP TRIGGER {PREFIX}{suffix} {statement}")
+    # Observe both sides of an identity move, as well as cursor-only
+    # advancement. These triggers are temporary and private to the owner.
+    if connection.execute("SELECT 1 FROM main.sqlite_schema WHERE type='table' "
+                          "AND name='finmind_source_frontiers'").fetchone():
+        callback = PREFIX + "frontier"
+        connection.create_function(callback, 2, memo.frontier)
+        for event, refs in (("INSERT", ("NEW",)), ("DELETE", ("OLD",)), ("UPDATE", ("OLD", "NEW"))):
+            trigger = callback + "_" + event
+            connection.execute(f"DROP TRIGGER IF EXISTS temp.{trigger}")
+            body = " ".join(f"SELECT {callback}({r}.dataset,{r}.data_id);" for r in refs)
+            connection.execute(f"CREATE TEMP TRIGGER {trigger} AFTER {event} "
+                               f"ON main.finmind_source_frontiers BEGIN {body} END")
+    memo.empty_ranges = frozenset()
+    memo.frontier_keys.clear()
     memo.all_dirty = True
     memo.temp_schema_version = connection.execute("PRAGMA temp.schema_version").fetchone()[0]
 
@@ -157,6 +185,138 @@ def _row_deltas(connection, memo):
     return {key: tuple(row) for key, row in groups.items()}, len(fallback)
 
 
+class _StatusReader(sqlite3.Connection):
+    """An owner-pinned, read-only WAL snapshot transferred to a single thread."""
+
+    def partition_counts(self, statement, params):
+        """Return additive per-date counts. Reuse only proven *raw* empty ranges.
+
+        The SQL and all bound dates are part of the proof. A changed source,
+        a new anchor, or a previous match takes the original full path. Keys
+        are disjoint, so summing group counts from separate batches is exact.
+        """
+        signature = (statement, params)
+        group = " GROUP BY t.partition"
+        if signature not in self.base.empty_ranges:
+            rows = self.execute(statement + group, params)
+            first = rows.fetchone()
+            if first is None:
+                self.empty_ranges.add(signature)
+            else:
+                yield first
+                yield from rows
+            return
+
+        names = self.changed.get(params[0], ())
+        found = False
+        for i in range(0, len(names), 256):
+            batch = names[i:i + 256]
+            marks = ",".join("?" for _ in batch)
+            sql = statement + f" AND f.data_id IN ({marks})" + group
+            for row in self.execute(sql, (*params, *batch)):
+                found = True
+                yield row
+        if not found:
+            self.empty_ranges.add(signature)
+
+    def grouped_rows(self):
+        if self.base.groups is None:
+            rows = self.execute(AGGREGATE_SQL).fetchall()
+            groups = {(r[0], r[1]): r for r in rows}
+        else:
+            groups, _ = _row_deltas(self, self.base)
+        self.completed = groups if len(groups) <= MAX_GROUPS else None
+        return [groups[key] for key in sorted(groups)]
+
+
+def _generation(path):
+    try:
+        info = path.stat()
+        return str(path.resolve(strict=True)), info.st_dev, info.st_ino
+    except (OSError, RuntimeError):
+        return None
+
+
+def prepare_status_reader(owner, path):
+    """Pin the next background snapshot and hand off one generation of row deltas.
+
+    An unfinished SELECT can pin stale data_version even in autocommit. A
+    zero-wait WAL reservation refuses that case with BUSY_SNAPSHOT. Nothing
+    is written. Release immediately, before the background queries begin.
+    """
+    if not isinstance(owner, StatusConnection) or owner.in_transaction:
+        return None
+    reader = None
+    handed = False
+    try:
+        generation = getattr(owner, '_status_origin', None)
+        if (generation is None or _generation(path) != generation
+                or owner.execute('PRAGMA main.journal_mode').fetchone()[0] != 'wal'):
+            return None
+        memo = getattr(owner, '_finmind_status_memo', None)
+        if memo is None:
+            memo = owner._finmind_status_memo = _Memo()
+        schema = owner.execute('PRAGMA main.schema_version').fetchone()[0]
+        if (memo.temp_schema_version != owner.execute('PRAGMA temp.schema_version').fetchone()[0]
+                or memo.version is not None and schema != memo.version[1]):
+            _install(owner, memo)
+        reader = sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True,
+                                 check_same_thread=False, timeout=0, factory=_StatusReader)
+        timeout = owner.execute('PRAGMA busy_timeout').fetchone()[0]
+        owner.execute('PRAGMA busy_timeout=0')
+        try:
+            owner.execute('BEGIN IMMEDIATE')
+            try:
+                version = (owner.execute('PRAGMA main.data_version').fetchone()[0],
+                           owner.execute('PRAGMA main.schema_version').fetchone()[0])
+                reader.execute('BEGIN')
+                # BEGIN alone is deferred. Pin the same committed pages now.
+                if (version[1] != schema or reader.execute('PRAGMA main.schema_version').fetchone()[0] != version[1]
+                        or _generation(path) != generation):
+                    return None
+            finally:
+                owner.execute('ROLLBACK')
+        finally:
+            owner.execute(f'PRAGMA busy_timeout={int(timeout)}')
+        reader.base = _Memo()
+        reader.empty_ranges = set()
+        reader.changed = {}
+        if not memo.all_dirty and memo.version == version and memo.groups is not None:
+            reader.base.groups, reader.base.before = memo.groups, memo.before
+            changed = memo.frontier_keys | {key[:2] for key in memo.before}
+            if not memo.frontier_overflow and all(type(ds) is str and type(ident) is str for ds, ident in changed):
+                reader.base.empty_ranges = memo.empty_ranges
+                for ds, ident in sorted(changed):
+                    reader.changed.setdefault(ds, []).append(ident)
+        memo.frontier_keys = set()
+        memo.frontier_overflow = False
+        memo.empty_ranges = frozenset()
+        # Never share mutable groups or pending keys with the writer.
+        memo.groups, memo.before, memo.all_dirty, memo.version = None, {}, False, version
+        reader.ticket = memo.ticket = object()
+        reader.completed = None
+        handed = True
+        return reader
+    except (OSError, sqlite3.Error, RuntimeError):
+        # No generation proof. Use the original background full snapshot.
+        if owner.in_transaction:
+            raise
+        return None
+    finally:
+        if not handed and reader is not None:
+            reader.close()
+
+
+def accept_status_reader(owner, reader):
+    """Only on the owner thread, after the complete background summary succeeds."""
+    memo = getattr(owner, '_finmind_status_memo', None)
+    if (reader is not None and memo is not None and getattr(memo, 'ticket', None) is reader.ticket
+            and not memo.all_dirty and memo.groups is None):
+        memo.groups = reader.completed
+        memo.empty_ranges = frozenset(reader.empty_ranges)
+        memo.ticket = None
+
+
 def task_status_aggregates(connection, *, report_first_use=False):
     """Return exactly the canonical SQL aggregates, in dataset/state order.
 
@@ -164,6 +324,8 @@ def task_status_aggregates(connection, *, report_first_use=False):
     original full scan. The Python dirty set intentionally survives rollback;
     over-invalidation is safe, but caching uncommitted results would not be.
     """
+    if isinstance(connection, _StatusReader) and connection.in_transaction:
+        return connection.grouped_rows()
     if not isinstance(connection, StatusConnection) or connection.in_transaction:
         return connection.execute(AGGREGATE_SQL).fetchall()
     memo = getattr(connection, "_finmind_status_memo", None)
@@ -172,6 +334,10 @@ def task_status_aggregates(connection, *, report_first_use=False):
         _install(connection, memo)
     elif memo.temp_schema_version != connection.execute("PRAGMA temp.schema_version").fetchone()[0]:
         _install(connection, memo)
+    # A synchronous aggregate consumes keys independently of the background
+    # reader. It cannot advance proofs for a query that it never executed.
+    memo.empty_ranges = frozenset()
+    memo.frontier_keys.clear()
     connection.execute("SAVEPOINT finmind_status_memo_read_v1")
     try:
         version = (connection.execute("PRAGMA main.data_version").fetchone()[0],

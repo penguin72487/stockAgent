@@ -332,6 +332,8 @@ def _build_workload(root: Path, *, sdk_cache_root: Path, now: datetime,
         if key in plan_held:
             blocked = "free_plan_scope_limited"
         retry = attempt_retry_at(attempt, downloaded=valid) if failed_after_check else None
+        if key in plan.get("empty_history_resets", {}):
+            retry = timestamp(plan["empty_history_resets"][key])
         if attempted and attempted < cycle_start:
             retry = None  # collector re-admits failures after the account reset
         duration = number(receipt.get("last_fetch_elapsed_seconds"), positive=True)

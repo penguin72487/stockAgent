@@ -85,6 +85,28 @@ def remote_head(repo: Path, target: str) -> str:
     return oid
 
 
+def initial_read_hint(stderr: bytes | None) -> str:
+    """Return only fixed diagnostic labels. Never log Git's private output."""
+    if not isinstance(stderr, bytes):
+        return "unclassified"
+    tail = stderr[-8192:].lower()
+    for label, fragments in (
+        ("proxy", (b"could not resolve proxy", b"proxy connect aborted", b"proxy authentication required")),
+        ("dns", (b"could not resolve host", b"temporary failure in name resolution")),
+        ("tls", (b"ssl certificate", b"certificate verify failed", b"tls handshake", b"gnutls_handshake")),
+        ("credential_unavailable", (b"gh: not found", b"gh: command not found", b"could not read username")),
+        ("authentication", (b"authentication failed", b"invalid username or token", b"returned error: 401")),
+        ("rate_limit", (b"returned error: 429", b"rate limit exceeded")),
+        ("repository_or_access", (b"repository not found", b"returned error: 403", b"returned error: 404")),
+        ("upstream_http", (b"returned error: 5",)),
+        ("timeout", (b"timed out", b"timeout was reached")),
+        ("connection", (b"failed to connect", b"connection reset", b"network is unreachable")),
+    ):
+        if any(fragment in tail for fragment in fragments):
+            return label
+    return "unclassified"
+
+
 def refresh_tracking(repo: Path, target: str, observed: str) -> None:
     current = command(repo, "git", "rev-parse", "--verify", "-q", TRACKING_REF, check=False)
     if current.stdout.decode().strip() == observed:
@@ -352,7 +374,11 @@ def maintain(repo: Path, target: str, work: Path, result: dict, *, apply: bool,
                                                    if row["decision"] != "keep"],
                   tracked_exclusions=[row["path"] for row in audit["tracked"]
                                       if row["decision"] == "exclude"])
-    upstream = remote_head(repo, target)
+    try:
+        upstream = remote_head(repo, target)
+    except subprocess.CalledProcessError as exc:
+        result.update(failed_operation="initial_ls_remote", diagnostic_hint=initial_read_hint(exc.stderr))
+        raise
     result["remote_before"] = upstream
     ancestor = command(repo, "git", "merge-base", "--is-ancestor", upstream, head, check=False)
     if ancestor.returncode:

@@ -1,0 +1,67 @@
+{
+  "version": "inventory-20261221-v1",
+  "instance": "64811964",
+  "root": "artifacts/markets/tw_rsi_inventory_20261221_v1",
+  "parent": "9ce5c6955ae21822522f3b8d5fcf1364fc167a13a12d9f88bba93908edaf1805",
+  "previous": "artifacts/markets/tw_rsi_demand_20261221_v1",
+  "gate": {
+    "abi": "polarity_and_reference_margin_v1",
+    "layout": {
+      "kind": "gate",
+      "lot_aware": false,
+      "encoder": null
+    },
+    "parameters": [
+      -0.5345847926305562,
+      -0.07672315479930586,
+      0.24491749735444462,
+      -0.3899775816188491,
+      -0.27189247979309294,
+      -1.1918554418664438,
+      0.3188068243444991,
+      -0.4230240627574514,
+      0.513746360966681,
+      0.34349266071865325,
+      1.0394438164151745,
+      0.18304471041221568
+    ]
+  },
+  "challenge": {
+    "mapping": "interaction",
+    "memory": "recent"
+  },
+  "ownership": "sealed 2026 unused, historical reset 2024 and 2025 only after selection",
+  "fit": {
+    "seed": 620121,
+    "generations": 3,
+    "population": 8,
+    "elite": 3,
+    "workers": 24
+  },
+  "cutoff": "2018-12-28",
+  "block": 63,
+  "decisions": 1972,
+  "hypotheses": {
+    "joint": "coupled interval heads and true whole inventory versus the immutable gate and cash",
+    "dual": "separate growth weights across intervals versus coupled coefficients",
+    "regime": "cross-sectional interactions with recent discounted moments versus expanding history",
+    "interventions": [
+      "no_inventory",
+      "tied",
+      "myopic"
+    ]
+  },
+  "admit": "4 blocks above 1 log bp per day and both MDD >= -15%, all dates solvent, otherwise cash. Historical research only.",
+  "performance": {
+    "period": "diagnostic",
+    "reference": "recompute the complete 2024 previous last fold from its first 117 days, reload every winner on the 242-day tape",
+    "sequence": [
+      "reference",
+      "shared",
+      "shared",
+      "reference"
+    ],
+    "count": 24,
+    "criterion": "all daily outcomes, requests and lots match; no cross-clock state or adaptive parameters shared"
+  }
+}

@@ -2,6 +2,47 @@
 
 Use for environment, Windows supervision, test selection, or GPU job setup. Commands below are examples for the affected surface, not a requirement to run the full suite for documentation edits.
 
+## Node roles and paper admission
+
+| Owner | Work and authority |
+| --- | --- |
+| Enrolled Vast.ai instance | Main compute for RSI-AQRS, training, batch features, replay, profiling and large validation. Use the full available CPU, GPU, memory and I/O capacity of that instance within the user's study scope, runtime limits and concurrent leases. Check actual capacity under [performance](performance.md#remote-node-selection). |
+| Penguin, Windows and WSL | Authoritative downloads and receipts, control, paper execution and the separately authorized order service. Keep service inputs and inference local. Put heavy offline work on Vast. |
+
+The user initiates each new RSI-AQRS iteration by prompt. Codex with
+`gpt-6.3-astra` evolves the research system, including architecture and design
+instructions. Only numeric strategies and the account engine make trading
+decisions. Keep observations, directions, timing, exposure, abstention and
+order submission out of the language-model path. Preserve each experiment's frozen
+comparison and stopping criteria. A prior run's consumed tickets do not cap a
+new user-requested iteration. See the [research entry point](../rsi_research_2026-12-21.md).
+Available capacity does not change a pause, external API quota
+or live trading authority. No extra rentals or automatic failover to the order
+host for batch research. Keep [data ownership](storage.md#penguin-source-host-and-remote-training-ownership)
+and source licensing intact.
+
+When an independently evaluated strategy merits testing, add it to **paper
+simulation only** on Penguin under the standing test authorization. Record the
+decision with its causal input release, model identity, costs, held-out evidence,
+remaining risks and rollback target. A compute benchmark or selection-set
+score alone cannot qualify a strategy. Respect study-specific holds.
+
+Use the relevant [simulation owner](services.md). For TW day trading, use
+[`switch_tw_day_trade_strategy.py`](../../scripts/switch_tw_day_trade_strategy.py)
+with a distinct market ID and matching `--add-mode` plan and apply. Verify the
+deployed model fingerprint, account and history isolation, engine, warmup
+and readback. A missing adapter or failed check stays visible. Preserve
+existing accounts, orders, broker permissions, risk settings and rollback data.
+
+Optimize the service on Penguin. Reuse shared, versioned projections and move
+nonessential work off the execution path. Compare the same session and workload
+before and after, preserving signal, quantity, costs, fills and ledger. Measure
+cold start, warm latency, tail and missed deadlines, CPU, RAM and I/O under
+concurrent load. Separate source wait, inference, paper execution, durable
+commit and browser display. Include missing samples and errors. Require
+[execution evidence](services.md#tw-day-trade-engine-responsiveness) before
+claiming a speedup. A missed display is not a missing fill.
+
 ## Agent workflow
 
 For multi-step operations keep one resumable task with owner, objective, next
@@ -11,6 +52,12 @@ progress ID` or the original receipt. Use `status` to discover broader
 system state and `status --architecture` for configuration inventory.
 A snapshot needs a timestamp, stale or foreign-host state needs direct
 verification. A read-only answer or small text change needs no new worker.
+
+Keep reusable corrections and tested improvements in the owning skill and
+manual as they arise. Use the existing daily prompt audit for reconciliation.
+Keep run-specific identities and metrics in receipts. A [next prompt](../agent_workflow.md)
+should point to the latest evidence and one useful next step without relaying
+private logs, credentials or new authority.
 
 The launcher sources the canonical runtime. Long foreground commands may use
 its tmux/systemd supervision; GPU jobs, training acceptance, source receipts and

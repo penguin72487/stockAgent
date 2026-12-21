@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import re
+import sqlite3
 import stat
 import time
 
@@ -227,7 +228,164 @@ def catalog_baseline_coverage(operation, datasets):
     return current, daily
 
 
-def pending_requirements(repo, workspace, ordinary, *, version_state=VERSION_STATE, now):
+_US = 'us-shioaji-history'
+_US_INDEX = Path('/root/.local/share/stockagent/architecture-migration-20261212/positive-references-143/positive.sqlite')
+_US_MATERIAL = Path('/srv/stockagent-packed-materialized')
+_US_RETENTION = Path('/var/lib/stockagent-packed-retention/research-pins')
+_US_DRIVE = Path('/var/lib/stockagent/drive-migration/daily-index/current.json')
+
+
+def _catalog_key(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def _policy_only_us(repo, now):
+    from datetime import datetime
+
+    item, _ = _private_document(repo/'artifacts/data_repair/shioaji_us_history/scheduler.json')
+    proof = item.get('provenance') or {}
+    observed = datetime.fromisoformat(item['observed_at_utc'])
+    return (observed.tzinfo is not None and -120 <= now-observed.timestamp() <= 7200
+            and item.get('source') == 'shioaji_us_equity_all_sessions_v1'
+            and item.get('scheduler') == 'stockagent-shioaji-us-history.timer'
+            and item.get('state') == 'deferred' and item.get('reason') == 'production_route_not_authorized'
+            and item['next_eligible_timer_at_utc'] is None
+            and type(item['provider_calls']) is int and not item['provider_calls']
+            and item.get('market_data_response_verified') is False
+            and proof.get('stage') == 'route_admission' and proof['environment'] is None
+            and proof['simulation'] is None and proof.get('login_attempted') is False
+            and proof.get('query_attempted') is False)
+
+
+def _us_control_marker(path):
+    info = path.lstat()
+    if path.resolve(strict=True) != path or info.st_uid != 0 or info.st_mode & 0o022:
+        raise ValueError('untrusted control')
+    return [info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size]
+
+
+def _us_references_clear(repo, now):
+    """Classify a scheduling gap only. An empty reference lookup never authorizes retirement."""
+    from contextlib import closing
+
+    path = _US_INDEX
+    folder = repo/'artifacts/operations/architecture-migration-20261212/one-cut'
+    report, _ = _private_document(folder/'single-ops-143/status.json', limit=16384)
+    if (report.get('contract') != 'stockagent.references.143' or report.get('failures') != {}
+            or report.get('retirement_authority') is not False or report.get('production_cutover') is not False):
+        return False
+
+    def generation():
+        if any(os.path.lexists(str(path)+suffix) for suffix in ('-wal', '-shm', '-journal')):
+            raise ValueError('index transaction')
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError('indirect index')
+        pins = [_us_control_marker(p) for p in (_US_MATERIAL/'.training-pins', _US_MATERIAL/'research-pins',
+                                              _US_MATERIAL/'deployment_pins', _US_RETENTION)]
+        return (_us_control_marker(path),
+                _catalog_key([pins, _us_control_marker(folder/'single-edges-143/retention_adapter.py')]),
+                _catalog_key(_us_control_marker(_US_DRIVE)))
+    before = generation()
+    if (report['feeds']['pins']['signal'] != before[1] or report['feeds']['drive']['signal'] != before[2]):
+        return False
+    with closing(sqlite3.connect(path.as_uri()+'?mode=ro&immutable=1', uri=True, timeout=0)) as db:
+        db.executescript('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;')
+        if db.execute('PRAGMA application_id').fetchone() != (0x53415249,):
+            return False
+        for name in ('head','committed','pins','drive'):
+            feed = report['feeds'][name]
+            checkpoint = db.execute('SELECT token, descriptor_count, missing FROM checkpoints WHERE feed=?',
+                                    (name,)).fetchone()
+            if (not checkpoint or feed['feed'] != name or feed['retirement_authority'] is not False
+                    or not -120 <= now - feed['observed_ns']/1e9 <= 7200
+                    or (bytes.fromhex(feed['token']), feed['scopes'], feed['missing']) != checkpoint
+                    or (name in ('pins','drive') and (checkpoint[2] or feed.get('gaps') != {}))
+                    or not checkpoint[1] or checkpoint[1:] != db.execute(
+                        'SELECT count(seen),count(*)-count(seen) FROM current WHERE feed=?', (name,)).fetchone()):
+                return False
+        # A pin, backup or consumer is a positive dependency. Demand exactly
+        # the two known negative observations and keep both visible as gaps.
+        needle = '/'+_US+'/'
+        found = db.execute('SELECT c.feed,c.scope,c.last_good,f.quality,f.gaps,f.edge_count FROM current c '
+                           'JOIN frames f ON f.id=c.seen AND f.scope=c.scope WHERE instr(c.scope,?)',
+                           (needle,)).fetchall()
+        expected = {'head': ('head/unknown/', 'no_head'), 'committed': ('commit/private/', 'no_committed_version')}
+        if len(found) != 2 or {x[0] for x in found} != set(expected):
+            return False
+        for feed, scope, previous, quality, gaps, edges in found:
+            prefix, gap = expected[feed]
+            if (previous is not None or edges or quality != 'partial' or json.loads(gaps) != [gap]
+                    or not re.fullmatch(prefix+_US+'/gap-[a-f0-9]{64}', scope)):
+                return False
+        if db.execute("SELECT 1 FROM frames WHERE instr(scope,?) AND (quality!='partial' OR edge_count!=0 "
+                      "OR role NOT IN ('head','commit')) LIMIT 1", (needle,)).fetchone():
+            return False
+    return generation() == before
+
+
+def _unissued_us(repo, operation, row, *, cold, now, plan_id):
+    """Require the exact private source, no predecessor, and no actual local release."""
+    source = repo/'data_us_shioaji/parts'
+    pub = row.get('publication') or {}
+    item = pub.get('source_status') or {}
+    if (row.get('domain') != 'host_private' or row.get('state') != 'waiting_source_owner'
+            or row.get('source') != str(source) or pub.get('state') != 'waiting_source_directory'
+            or item.get('dataset') != _US or item.get('source') != str(source)
+            or item.get('publish') is not False or item.get('source_exists') is not False
+            or item.get('publish_ready') is not False or item.get('active_blockers') != []
+            or item.get('latest_cold_freshness') is not None or item.get('source_freshness') is not None
+            or set(row) - {'attempt_id','attempts','domain','owner_activity_id','publication',
+                           'retry_at_unix','source','started_at_utc','state'}
+            or not _policy_only_us(repo, now)):
+        return False
+    plan = _receipt_document(operation/'plan.json')
+    actual = _receipt_document(repo/'configs/data_sync/packed_datasets.json')
+    entries = [x for x in plan['catalog'] if x['dataset'] == _US]
+    if (plan.get('contract') != 'all_catalog_incremental_migration_v1' or plan.get('plan_sha256') != plan_id
+            or _catalog_key({'catalog':plan['catalog'], 'policy':plan['policy']}) != plan_id
+            or len(entries) != 1 or [x for x in actual['datasets'] if x['dataset'] == _US] != entries
+            or entries[0].get('publish') is not False or entries[0].get('source') != 'data_us_shioaji/parts'
+            or entries[0].get('role') != 'training-and-source-audit'):
+        return False
+    watched = [source.parent, operation, operation.parent.parent]
+    watched.extend(base/sub for base in (cold, cold/'.local-state/private-history') for sub in ('heads','manifests'))
+    def bindings():
+        times = [_us_control_marker(path) for path in watched]
+        return times + [_us_control_marker(operation/'progress.json'), _us_control_marker(operation.parent.parent/'current.json')]
+    before = bindings()
+    with os.scandir(source.parent) as items:
+        if any(it.name not in ('README.md','acquisition_capacity.json') or not it.is_file(follow_symlinks=False)
+               for it in items):
+            return False
+    for path in [*(p/_US for p in watched[3:]), operation/'migration-commits'/(_US+'.json'),
+                 operation/'sealed-installs'/(_US+'.json'), operation/'freshness-history'/_US]:
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        return False
+    return _us_references_clear(repo, now) and bindings() == before
+
+
+def catalog_work_scope(repo, operation, progress, accepted, refreshes, *, now, cold=Path('/srv/stockagent-packed')):
+    """Split eligible work from coverage. Never alter the full inventory, gaps, or release authority."""
+    rows = progress['datasets']
+    covered = len(accepted) + len(refreshes)
+    unseen = rows.keys() - accepted - refreshes
+    deferred = []
+    if _US in unseen and (progress.get('runtime_owner') or {}).get('active_dataset') != _US:
+        try:
+            if _unissued_us(repo, operation, rows[_US], cold=cold, now=now, plan_id=progress['plan_sha256']):
+                deferred = [_US]
+        except (OSError, KeyError, TypeError, ValueError, AttributeError, sqlite3.Error, OverflowError, RecursionError):
+            pass  # Missing, changing or stale evidence leaves every original blocker intact.
+    return {'covered':covered, 'total':len(rows), 'committed':len(accepted), 'refreshing':len(refreshes),
+            'deferred':deferred, 'eligible_total':len(rows)-len(deferred), 'eligible_pending':len(unseen)-len(deferred),
+            'retirement_authority':False}
+
+
+def pending_requirements(repo, workspace, ordinary, *, version_state=VERSION_STATE, now, catalog_scope=None):
     """Read the original local receipts, without scanning payloads or granting cleanup."""
     from stockagent.data_sync.offline_replay_policy import (
         ENROLLED, SDK_DATASET, completed as workset_completed, sdk_acceptance_matches,
@@ -245,6 +403,8 @@ def pending_requirements(repo, workspace, ordinary, *, version_state=VERSION_STA
                 and progress.get('plan_sha256') == current.get('plan_sha256')
                 and isinstance(datasets, dict) and 0 < len(datasets) == progress.get('source_count') <= 256):
             accepted, refreshes = catalog_baseline_coverage(operation, datasets)
+            if catalog_scope is not None:
+                catalog_scope.update(catalog_work_scope(repo, operation, progress, accepted, refreshes, now=now))
             counts['catalog'] = len(datasets) - len(accepted) - len(refreshes)
             if counts['catalog'] == 0 and not refreshes and current.get('state') not in COMMITTED_STATES:
                 counts['catalog'] = None
@@ -391,19 +551,30 @@ def reconcile(repo, workspace, ordinary, *, state, now):
     current = policy(state)
     if current['mode'] != 'continuous':
         return
-    counts = pending_requirements(repo, workspace, ordinary, now=now)
+    scope = {}
+    counts = pending_requirements(repo, workspace, ordinary, now=now, catalog_scope=scope)
     local_done = all(type(count) is int and count == 0 for count in counts.values())
-    drive_returns = _pending_drive_returns(workspace) if local_done else None
-    carrier_returns = pending_return() if local_done and state == STATE else 0
+    only_deferred = (scope.get('deferred') == [_US] and scope.get('eligible_pending') == 0
+                     and counts.get('catalog') == 1 and not scope.get('refreshing')
+                     and all(type(counts.get(k)) is int and counts[k] == 0 for k in LANES[1:]))
+    # A deferred first issue must not hide outstanding D returns. Observe
+    # them without turning off daily backups or authorizing a new retirement.
+    inspect_returns = local_done or only_deferred
+    drive_returns = _pending_drive_returns(workspace) if inspect_returns else None
+    carrier_returns = pending_return() if inspect_returns and state == STATE else 0
     returns_done = drive_returns == 0 and carrier_returns == 0
     outcome = ('accepted' if returns_done else 'finishing_D_returns') if local_done else 'pending'
+    if only_deferred:
+        outcome = 'eligible_drained' if returns_done else 'eligible_waiting_D_returns'
     if policy(state).get('request_sha256') != current['request_sha256']:
         return
     receipt = {'contract':CONTRACT, 'request_sha256':current['request_sha256'],
                'observed_at_epoch':now, 'pending':counts, 'state':outcome}
-    if local_done:
+    if scope:
+        receipt['catalog_scope'] = scope
+    if inspect_returns:
         receipt['drive_pending_returns'] = drive_returns
         receipt['carrier_pending_returns'] = carrier_returns
     atomic_write_bytes(state/STATUS, (json.dumps(receipt, sort_keys=True)+'\n').encode(), mode=0o600, durable=True)
-    if carrier_returns:
+    if local_done and carrier_returns:
         wake_return_if_ready()

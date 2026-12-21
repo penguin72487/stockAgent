@@ -578,8 +578,56 @@ def _has_rank_refinement(directory, job, max_nodes):
     return False
 
 
+def _prepared_stamp(abi,work_key,receipts,active,nodes,implementation):
+    from .completed_inference_cache import identity_digest
+    if (not all(isinstance(k,str) and _SHA.fullmatch(k) for k in (work_key,implementation,*receipts))
+        or len(receipts)!=2 or not active or len(set(active))!=len(active)
+        or any(type(i)!=int or i<0 for i in active) or type(nodes)!=int or nodes not in _GRADIENT_NODES):
+        raise ValueError("invalid prepared gradient identity")
+    return identity_digest(["score_prepared_node_v1",abi,work_key,list(receipts),list(active),nodes,implementation])
+
+
+def _prepared_node(grid,observed,reference,shared,receipts,eligible,active):
+    # Only a role-local factory may supply the admitted, pinned device grid.
+    # No metadata read from a request can opt an ordinary packet in.
+    ids=tuple(active)
+    shared=tuple(shared)
+    versions=(observed._version,reference._version)
+    def check():
+        grid.check()
+        if (grid.pair.receipts!=receipts or tuple(grid.pair.common)!=shared
+            or tuple(grid.pair.shape)!=tuple(observed.shape) or observed.shape!=reference.shape
+            or tuple(grid.pair.eligible)!=tuple(eligible)
+            or (observed._version,reference._version)!=versions):
+            raise ValueError("prepared gradient input changed")
+    check()
+    axes=observed,reference
+    common_axis=torch.as_tensor(shared,dtype=torch.bool,device=observed.device)
+    def evaluate(theta,targets,common,*,observed,baseline):
+        check()
+        if (observed is not axes[0] or baseline is not axes[1] or tuple(targets)!=ids
+            or not torch.equal(common,common_axis)):
+            raise ValueError("prepared gradient axis changed")
+        result=grid.compute(theta,ids)
+        check()
+        return result
+    def finish():
+        check()
+        grid.pair.prove()
+    finish()
+    return evaluate,finish
+
+
+def _projection_index(job, baseline_job, expected, targets):
+    return {"contract": CONTRACT, **{k: job[k] for k in ("market", "day", "key")},
+        "input_receipt": job["receipt_id"], "reference_input_receipt": baseline_job["receipt_id"],
+        "reference_day": baseline_job.get("session_date",baseline_job["day"]),
+        "targets": {job["symbols"][i]: [i, float(expected[i])] for i in targets}}
+
+
 def _compute_packet(root, directory, job, baseline_job, *, batch, forward_factory, device, max_nodes,groups_only=False,deadline=None):
-    expected, eligible, targets = _manifest_targets(job)
+    controls = getattr(forward_factory, "prepared_controls", None)
+    expected, eligible, targets = _manifest_targets(job) if controls is None else controls.targets
     gradient_abi=_WIDE_GRADIENT_ABI if job["window"]["kind"]=="factorized_members" else _GRADIENT_ABI
     proof=read_score_proof(root,job)
     if not eligible.any():
@@ -632,7 +680,11 @@ def _compute_packet(root, directory, job, baseline_job, *, batch, forward_factor
     # Endpoint and complete original eligible score vector are proved before
     # any baseline operation. Equal rounded display scores are insufficient.
     admit("original_input_admission")
-    observed = load_window(root, job, storage_device)
+    packet_input = getattr(forward, "input_for_packet", None)
+    if packet_input is not None and (deadline is None or groups_only or storage_device.type != "cpu"):
+        raise ValueError("prepared inputs require the bounded gradient owner")
+    observed = (load_window(root, job, storage_device) if packet_input is None
+                else packet_input(job, 0))
     reproduced, max_error, exact = reproduce_scores(forward, observed, mask, expected)
     commit_score_proof(root,job,eligible=eligible,expected=expected,got=reproduced,maximum_error=max_error,exact=exact,
                        evaluated_code_sha256=getattr(forward,"evaluated_code_sha256",None))
@@ -653,12 +705,15 @@ def _compute_packet(root, directory, job, baseline_job, *, batch, forward_factor
                          original_score_verified=True, maximum_score_error=max_error)
         return 0
     fixed = _bound_reference(root, directory, job)
+    if controls is not None and fixed != baseline_job:
+        raise StudyDeferred("original_changed")
     if fixed is not None:
         baseline_job = fixed
     elif not _comparable_reference(baseline_job, job):
         raise StudyDeferred("waiting_baseline")
     admit("reference_input_admission")
-    reference = load_window(root, baseline_job, storage_device)
+    reference = (load_window(root, baseline_job, storage_device) if packet_input is None
+                 else packet_input(baseline_job, 1))
     if fixed is None:
         oracle = {}
         if baseline_job.get("_anchor"):
@@ -687,7 +742,7 @@ def _compute_packet(root, directory, job, baseline_job, *, batch, forward_factor
         write_private_json(directory / "reference.json", {"input_receipt": job["receipt_id"],
             **oracle,
             **{k: baseline_job[k] for k in ("day", "key", "receipt_id")}})
-    labels, columns, by_feature, shared = _groups(job)
+    labels, columns, by_feature, shared = _groups(job) if controls is None else controls.groups
     axes = {"groups": labels, "features": job["features"], "feature_group": by_feature, "window_dates": job["window_dates"]}
     cache=None
     work_key=_study_math_identity(job,baseline_job,reproduced,eligible) if deadline is not None else None
@@ -700,7 +755,11 @@ def _compute_packet(root, directory, job, baseline_job, *, batch, forward_factor
             key=identity_digest(["group_score_cache_v2",work_key,columns])
             cache=CoalitionProgress(path,key,eligible,len(columns),deadline,lambda:outside_priority_window(datetime.now(TAIPEI)))
         return group_attribution(forward,observed,reference,columns,expected=reproduced,eligible=eligible,scenario_cache=cache)
-    group = _group_projection(directory,job,baseline_job,build_groups,shape=(len(labels),len(expected)),axes=axes)
+    if controls is None:
+        group = _group_projection(directory,job,baseline_job,build_groups,shape=(len(labels),len(expected)),axes=axes)
+    else:
+        controls.check()
+        group = controls.projection
     if cache is not None:
         if job.get("retention"):
             cache.flush()  # one rolling numeric slot; no superseded signal is retained here
@@ -709,16 +768,14 @@ def _compute_packet(root, directory, job, baseline_job, *, batch, forward_factor
     # All targets can inspect both shared group methods immediately, without
     # waiting for a symbol-level gradient or thousands of per-symbol fsyncs.
     index_path = directory / "group_index.json"
-    index = {"contract": CONTRACT, **{k: job[k] for k in ("market", "day", "key")},
-        "input_receipt": job["receipt_id"], "reference_input_receipt": baseline_job["receipt_id"],
-        "reference_day": baseline_job.get("session_date",baseline_job["day"]),
-        "targets": {job["symbols"][i]: [i, float(expected[i])] for i in targets}}
-    try:
-        previous = read_object(index_path, 192 * 1024)
-    except (OSError, ValueError):
-        previous = None
-    if previous != index:
-        write_private_json(index_path, index)
+    if controls is None:
+        index = _projection_index(job, baseline_job, expected, targets)
+        try:
+            previous = read_object(index_path, 192 * 1024)
+        except (OSError, ValueError):
+            previous = None
+        if previous != index:
+            write_private_json(index_path, index)
     if groups_only:
         attached={}
         try:
@@ -761,6 +818,13 @@ def _compute_packet(root, directory, job, baseline_job, *, batch, forward_factor
                         and np.isfinite(got[eligible]).all() and np.array_equal(got[eligible],expected_vector[eligible]))
         admit("gradient_admission")
         differentiable = derivative_matches(observed,reproduced) and derivative_matches(reference,group["baseline_scores"])
+        if controls is not None and not differentiable:
+            raise ValueError("prepared gradient endpoint mismatch")
+        if differentiable and packet_input is not None:
+            admit("prepared_gradient_admission")
+            forward.admit_prepared_gradient(observed, reference)
+            if not callable(getattr(forward, "prepared_for_gradient", None)):
+                raise ValueError("prepared owner not bound")
         remaining = selected
         for nodes in (n for n in _GRADIENT_NODES if differentiable and n <= max_nodes):
             if not remaining:
@@ -769,15 +833,28 @@ def _compute_packet(root, directory, job, baseline_job, *, batch, forward_factor
             if not active:
                 continue
             stage=None
+            prepared=None
+            factory=getattr(forward,"prepared_for_gradient",None)
+            if factory is not None and deadline is None:
+                raise ValueError("prepared gradient requires the bounded cursor owner")
             if deadline is not None:
                 from .score_coalition_progress import GradientProgress
                 slot="latest_close" if job.get("retention") else job["key"]
                 path=root/"gradient_work"/job["market"]/(slot+"-"+str(nodes)+".npz")
                 stamp=identity_digest([gradient_abi,work_key,active,nodes])
+                if factory is not None:
+                    receipts=(job["receipt_id"],baseline_job["receipt_id"])
+                    stamp=_prepared_stamp(gradient_abi,work_key,receipts,active,nodes,forward.prepared_implementation)
+                    path=path.with_name(slot+"-prepared-"+stamp+".npz")
+                    grid=factory(observed,reference)
+                    prepared,finish=_prepared_node(grid,observed,reference,shared,receipts,eligible,active)
                 stage=GradientProgress(path,stamp,nodes,deadline,lambda:outside_priority_window(datetime.now(TAIPEI)))
                 ig_cursors.append(stage)
             checks = integrated_gradients(forward, observed, reference, active, shared, nodes=nodes,
-                observed_scores=reproduced, baseline_scores=group["baseline_scores"],checkpoint=stage)
+                observed_scores=reproduced, baseline_scores=group["baseline_scores"],checkpoint=stage,
+                **({"prepared_node":prepared} if prepared is not None else {}))
+            if prepared is not None:
+                finish()
             refine = []
             for i, checked in checks.items():
                 ig[i] = checked
@@ -810,6 +887,8 @@ def _compute_packet(root, directory, job, baseline_job, *, batch, forward_factor
         _public_progress(directory,job,"pending",wait_reason="gradient_device_memory",input_receipt=job["receipt_id"])
         raise StudyDeferred("pending")
     except (RuntimeError, NotImplementedError):
+        if controls is not None:
+            raise  # A lost prepared input or checkpoint never becomes an "unsupported" report.
         # Real group forward evidence remains independently useful; never
         # publish an incomplete integral as a signed decomposition.
         for idx in selected:
@@ -817,6 +896,8 @@ def _compute_packet(root, directory, job, baseline_job, *, batch, forward_factor
                 ig[idx] = {"status": "unsupported_gradient", "nodes": None}
                 rank_precision.pop(idx, None)
                 next_grid.discard(idx)
+    if controls is not None:
+        controls.check()
     for idx in selected:
         stock = job["symbols"][idx]
         current = float(expected[idx])
@@ -1049,8 +1130,32 @@ def _source_retry_wait(root,directory,job,progress,now):
         return False
 
 
+def _dispatch_packet(root, directory, job, reference, *, bound, batch, deadline, max_nodes,
+                     reserve_inputs=None):
+    """One already locked, GPU-admitted turn. Only the caller may grant additional RAM."""
+    owner = directory / "prepared_owner.json"
+    claimed = os.path.lexists(owner)
+    if (reserve_inputs is not None and bound is not None and reference is bound
+            and deadline is not None and math.isfinite(deadline) and deadline > perf_counter()+2.
+            and job["window"]["kind"] == "factorized_members"):
+        from . import score_delta_packet as packet
+        controls = packet.admit_controls(root, directory, job, bound, batch, max_nodes, claimed)
+        if controls is not None:
+            with reserve_inputs(directory, *controls.receipts) as budget:
+                if budget is None:
+                    raise StudyDeferred("pending", component="prepared_memory")
+                controls.refresh_budget = getattr(reserve_inputs, "remaining", None)
+                return packet.compute_prepared_packet(root, directory, batch=batch, deadline=deadline,
+                    input_budget_bytes=budget, max_nodes=max_nodes, controls=controls)
+    if claimed:
+        raise StudyDeferred("pending", component="prepared_owner")
+    return compute_packet(root, directory, job, reference, batch=batch, deadline=deadline,
+                          max_nodes=max_nodes,
+                          groups_only=reference is not None and not (directory/"group_index.json").exists())
+
+
 def run_one_packet(root: Path, *, batch: int, now: datetime, work=None, deferred=None, deadline=None,
-                   current_close_only=False, current_opening_only=False) -> dict:
+                   current_close_only=False, current_opening_only=False, reserve_inputs=None) -> dict:
     if not outside_priority_window(now):
         return {"status": "priority_window"}
     if work is None:
@@ -1138,8 +1243,10 @@ def run_one_packet(root: Path, *, batch: int, now: datetime, work=None, deferred
         try:
             reference_failure=None
             stage="reference"
+            bound = None
             try:
-                reference = _bound_reference(root, directory, job) or _prior_input(comparable_days,job,
+                bound = _bound_reference(root, directory, job)
+                reference = bound or _prior_input(comparable_days,job,
                                 anchors.get(market,()) if job.get("phase")=="close" else ())
             except (OSError, StudyDeferred, ValueError, KeyError, TypeError) as error:
                 state=error.state if isinstance(error,StudyDeferred) else "waiting_original_files"
@@ -1153,9 +1260,8 @@ def run_one_packet(root: Path, *, batch: int, now: datetime, work=None, deferred
                 reference = None
             write_private_json(cursor, {"revision": directory.relative_to(root).as_posix()})
             stage="rank_inputs_or_calculation"
-            count = compute_packet(root, directory, job, reference, batch=batch,
-                        deadline=deadline,max_nodes=max_nodes,
-                        groups_only=reference is not None and not (directory/"group_index.json").exists())
+            count = _dispatch_packet(root, directory, job, reference, bound=bound, batch=batch,
+                                     deadline=deadline, max_nodes=max_nodes, reserve_inputs=reserve_inputs)
             if reference_failure is not None:
                 checked=read_score_proof(root,job)
                 if checked is not None and checked["status"]=="verified":
@@ -1218,7 +1324,8 @@ def _latest_rank_turn(root, now, session):
 
 
 def run_available_packets(root: Path, *, batch: int, headers, seconds: float, clock=None,
-                          prefer_close=False, prefer_opening=False, spare_current=False) -> dict:
+                          prefer_close=False, prefer_opening=False, spare_current=False,
+                          reserve_inputs=None) -> dict:
     """Reuse the process and agenda across packets without consuming the trading window."""
     started = perf_counter()
     deadline = started + seconds
@@ -1257,14 +1364,15 @@ def run_available_packets(root: Path, *, batch: int, headers, seconds: float, cl
     while perf_counter() < deadline:
         if close_work:
             outcome=run_one_packet(root,batch=batch,now=clock(),work=close_work,deferred=deferred,
-                                   deadline=deadline,current_close_only=True)
+                                   deadline=deadline,current_close_only=True,reserve_inputs=reserve_inputs)
             if outcome["status"]=="idle":
                 close_work=None
                 work=_work_inventory(root,inventory)
                 continue
         elif opening_work is not None:
             outcome = run_one_packet(root, batch=batch, now=clock(), work=opening_work,
-                                     deferred=deferred, deadline=deadline, current_opening_only=True)
+                                     deferred=deferred, deadline=deadline, current_opening_only=True,
+                                     reserve_inputs=reserve_inputs)
             if outcome["status"] == "idle":
                 if spare_current:
                     status = "idle"
@@ -1274,7 +1382,7 @@ def run_available_packets(root: Path, *, batch: int, headers, seconds: float, cl
             opening_packets += int(outcome["status"] not in {"priority_window", "time_budget"})
         else:
             outcome = run_one_packet(root, batch=batch, now=clock(), work=work,
-                                     deferred=deferred, deadline=deadline)
+                                     deferred=deferred, deadline=deadline, reserve_inputs=reserve_inputs)
         status = outcome["status"]
         if status in {"idle", "priority_window", "time_budget"}:
             break

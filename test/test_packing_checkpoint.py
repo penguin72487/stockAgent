@@ -487,6 +487,59 @@ def test_finlab_volatile_checkpoint_reuses_source_sha_and_rejects_changed_genera
     assert packed.verify_packed_snapshot(cold, newer, reconstruct_all=True)['independently_reconstructed_files'] == 10
 
 
+@pytest.mark.parametrize('case', ('same', 'invalid', 'growth', 'shrink', 'redirect', 'replace_parquet', 'new'))
+def test_finlab_intraday_ordered_hashing_retains_observation_fences(tmp_path, case):
+    from concurrent.futures import ThreadPoolExecutor
+    root = tmp_path / 'data_finlab'
+    rows, prior = [], {}
+    for i in range(70):
+        is_json = i >= 32
+        path = root / (f'intraday/receipts/tw_tick/{i}.json' if is_json
+                       else f'intraday/objects/p-{i}.parquet')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b'{"i":1}' if is_json else b'partition')
+        rel = path.relative_to(root).as_posix()
+        rows.append(packed._SourceEntry(path=rel, kind='file', size=path.stat().st_size, mode=0o600,
+                    source_stat=packed._source_stat(path.stat()), atomic_json_control=is_json))
+        prior[rel] = dict(sha256=packed.sha256_file(path), size=path.stat().st_size)
+    summary = {'logical_bytes':sum(e.size for e in rows)}
+    initial = dict(summary)
+    if case in ('invalid', 'growth', 'shrink'):
+        other = root / 'replacement'
+        other.write_bytes(dict(invalid=b'{', growth=b'{"i":99999}', shrink=b'{}')[case])
+        other.replace(path)
+    if case == 'redirect':
+        other = root / 'target'
+        path.rename(other)
+        path.symlink_to(other)
+    if case == 'replace_parquet':
+        other = root / 'replacement'
+        other.write_bytes(b'partition')
+        other.replace(root / rows[0].path)
+    if case == 'new':
+        prior.pop(rows[-1].path)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        reader = packed._AdaptiveHashReader(pool)
+        reader.parallel_batches = 2
+        routes = packed._publication_file_routes(root, rows, None, previous=object(),
+            file_chunk_bytes=None, file_chunking='fixed-v1', loose_file_threshold_bytes=1024**2,
+            native_d_io=False, previous_hint_lookup=prior.get, local_hash_pool=reader,
+            finlab_summary=summary)
+        if case in ('invalid', 'redirect', 'replace_parquet'):
+            with pytest.raises((SnapshotError, OSError, ValueError)):
+                list(routes)
+            assert initial == summary
+            return
+        result = list(routes)
+    assert [r[0].path for r in result] == [r.path for r in rows]
+    assert all(r[4] and r[0].sha256 == packed.sha256_file(root/r[0].path) for r in result
+               if r[0].path in prior)
+    assert sum((root/r.path).stat().st_size for r in rows) == summary['logical_bytes']
+    assert reader.overlapped_members == len(prior)
+    if case == 'new':
+        assert result[-1][2] and not result[-1][4] and not rows[-1].sha256
+
+
 def test_finlab_prepared_control_sha_reuse_keeps_exact_generation(tmp_path, monkeypatch):
     stage = tmp_path/'stage'
     stage.mkdir()

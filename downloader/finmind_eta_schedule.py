@@ -13,8 +13,7 @@ def release_aware_finish(start, requests, rate, events, *, day_is_protected, eve
     Rates can differ: a JSON refresh is not a whole-market file download plus
     local aggregation. Both consume the same account; work is charged using
     its own bounded service rate, conservatively serialized rather than given
-    two full quota lanes. No capacity is charged before release. Releases arriving during the opening
-    pause wait in the queue. Each later stage starts from its predecessor's
+    two full quota lanes. No capacity is charged before release. Each later stage starts from its predecessor's
     completion, so a recurring request is never charged in two stages.
     """
     if rate <= 0 or not math.isfinite(rate) or requests < 0:
@@ -61,9 +60,7 @@ def release_aware_finish(start, requests, rate, events, *, day_is_protected, eve
             heapq.heappush(heap, (first, index))
     remaining = float(requests)
     refresh = 0
-    pause = 0.0
     calendar = {}
-    midnight = cursor
 
     def protected_day(day):
         if day not in calendar:
@@ -84,28 +81,15 @@ def release_aware_finish(start, requests, rate, events, *, day_is_protected, eve
             period = row['interval_seconds']
             if period:
                 heapq.heappush(heap, (publishing_boundary(stamp + timedelta(seconds=period), row), index))
-        # Many release events share a session. Its immutable calendar decision
-        # and UTC boundaries cost O(days), not O(release events). Event order,
-        # capacity arithmetic and refresh counts stay exactly unchanged.
-        if cursor >= midnight:
-            day = cursor.astimezone(TAIPEI).date()
-            protected = protected_day(day)
-            opening = datetime.combine(day, time(8, 20), TAIPEI).astimezone(UTC)
-            resume = datetime.combine(day, time(9, 10), TAIPEI).astimezone(UTC)
-            midnight = datetime.combine(day + timedelta(days=1), time(), TAIPEI).astimezone(UTC)
-        paused = protected and opening <= cursor < resume
-        boundary = resume if paused else opening if protected and cursor < opening else midnight
-        if heap:
-            boundary = min(boundary, heap[0][0])
-        elapsed = (boundary - cursor).total_seconds()
-        if paused:
-            pause += elapsed
-        else:
-            capacity = elapsed * rate / 3600
-            if remaining <= capacity:
-                cursor += timedelta(seconds=remaining * 3600 / rate)
-                remaining = 0
-                break
-            remaining -= capacity
+        # No opening blackout. The next change in load is the next
+        # release. Only session-scoped releases need a calendar lookup.
+        seconds = remaining * 3600 / rate
+        if not heap or seconds <= (heap[0][0] - cursor).total_seconds():
+            cursor += timedelta(seconds=seconds)
+            if cursor > horizon:
+                raise ValueError('timed_projection_horizon')
+            break
+        boundary = heap[0][0]
+        remaining -= (boundary - cursor).total_seconds() * rate / 3600
         cursor = boundary
-    return cursor, math.ceil(pause), refresh
+    return cursor, 0, refresh

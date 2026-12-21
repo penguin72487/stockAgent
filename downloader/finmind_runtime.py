@@ -18,7 +18,7 @@ from downloader.artifact_io import atomic_write_json
 from downloader.finmind_pacing import live_priority_ready, runtime_identity
 from downloader.finmind_queue_indexes import deadline_index
 from downloader.finmind_scheduling import (
-    TAIPEI, STOCK_OPENING_PROTECTION_END, Source, calendar_next_check,
+    TAIPEI, Source, calendar_next_check,
     stock_opening_protection_deadline,
 )
 from stockagent.data_sync import source_seals
@@ -156,7 +156,6 @@ def next_cycle_delay(root: Path, now: datetime, maximum: float, *,
     local = now.astimezone(TAIPEI)
     clocks = {(source.release_hour, source.release_minute) for source in sources}
     clocks.update((hour, 0) for hour in snapshot_hours)
-    clocks.add((STOCK_OPENING_PROTECTION_END.hour, STOCK_OPENING_PROTECTION_END.minute))
     for hour, minute in clocks:
         release = datetime.combine(local.date(), wall_time(hour, minute), TAIPEI)
         if release <= local:

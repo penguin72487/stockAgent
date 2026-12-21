@@ -1,0 +1,94 @@
+{
+  "version": "demand-20261221-v1",
+  "instance": "64811964",
+  "release": "dea733a24465873e548d8b170f5d889fd3ac6ad805e8b8b10dc96890c98fbf11",
+  "root": "artifacts/markets/tw_rsi_demand_20261221_v1",
+  "source": "data_tw_index_futures/training_cache/dated_futures_prior_capacity_cap10m_20261130_v1",
+  "panel": "b04f095c7a181653b4e5bf5005fc37083a660b3bcf7bcce3ab91edd19c913162",
+  "symbols": "d10f6bff98beebabbbcf82f3d0abb129064c2d004da7d8f1f908b9822539420e",
+  "clocks": {
+    "0845": "cc9f31961f1a50ea0d71f4001577ccacc340f14ac5555ba3dbf4c4c852a26874",
+    "0900": "e06d2267049f3291285536ada02760dc74f77b1415a892a1674e94f299a50060"
+  },
+  "encoders": {
+    "first": {
+      "context": "dispersion",
+      "memory": "dual",
+      "odd_map": "tanh"
+    },
+    "second": {
+      "context": "disagreement",
+      "memory": "fast",
+      "odd_map": "softsign"
+    }
+  },
+  "periods": {
+    "fit": [
+      "2011-01-03",
+      "2018-12-28",
+      1972
+    ],
+    "validation": [
+      "2011-01-03",
+      "2023-12-29",
+      3188
+    ],
+    "diagnostic": [
+      "2024-01-02",
+      "2024-12-31",
+      242
+    ],
+    "review": [
+      "2025-01-02",
+      "2025-12-31",
+      243
+    ],
+    "timing": [
+      "2024-01-02",
+      "2024-06-28",
+      117
+    ]
+  },
+  "evaluation": {
+    "capital": 10000000,
+    "margin_cap": 0.2,
+    "spread_estimate": "prior announced initial margin at reference capital, no current marks",
+    "start_validation": "2019-01-02",
+    "windows": [
+      "2015-01-01",
+      "2021-01-01"
+    ],
+    "primary": "min over both clocks and two non-overlapping calendar blocks of mean daily net log bp; tie by whole-period worst clock then digest",
+    "max_mdd": 0.15,
+    "min_bp": 1,
+    "stop": "cash if no validation survivor. Review every family under a separate annual reset, no 2026 samples. Never use review in controller.",
+    "armed": false
+  },
+  "fit": {
+    "seed": 620121,
+    "generations": 3,
+    "population": 8,
+    "elite": 3,
+    "dimensions": 12,
+    "workers": 20
+  },
+  "profile": {
+    "date_scope": "last available prior study fold, 2024 historical validation only",
+    "sequence": [
+      "serial",
+      "original12",
+      "shared20",
+      "shared20",
+      "original12",
+      "serial"
+    ],
+    "candidate_count": 24,
+    "criterion": "require matching account and action evidence for every arm, time end to end. Speed is not financial utility."
+  },
+  "forbidden": [
+    "LLM prediction or actions",
+    "released daily outcomes in feature generation",
+    "study outcome changing budget, model or selection",
+    "paper or live orders"
+  ]
+}

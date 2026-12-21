@@ -256,6 +256,97 @@ def test_busy_original_operation_never_adopts_or_replaces_its_current_pointer(tr
     assert migration.advance_catalog_versions(repo, configuration, now=300)['state'] == 'verified'
 
 
+@pytest.fixture
+def us_gap(transition):
+    repo, _, entries, _, configuration, root = transition
+    us = dict(entries[1], dataset='us-shioaji-history', source='data_us_shioaji/parts',
+              role='training-and-source-audit')
+    entries.append(us)
+    (repo / 'data_us_shioaji').mkdir()
+    for tick in range(4):
+        migration.advance_catalog_versions(repo, configuration, now=100+tick)
+    _, operation, progress = state(root)
+    row = progress['datasets'][us['dataset']]
+    assert row['publication']['state'] == 'waiting_source_directory'
+    assert row['attempts'] == 1
+    row['retry_at_unix'] = 1
+    path = operation / 'progress.json'
+    migration.atomic_write_json(path, progress)
+    return repo, entries, configuration, root, path, us, row
+
+
+def test_us_gap_idle_no_writes_or_attempts_then_first_page_wakes(us_gap, monkeypatch):
+    repo, _, configuration, root, path, us, row = us_gap
+    pointer = root / 'current.json'
+    files = (pointer, path)
+    original = [f.read_bytes() for f in files]
+    calls = []
+    write = migration.atomic_write_json
+    def counting(target, payload, **kwargs):
+        calls.append(target)
+        return write(target, payload, **kwargs)
+    monkeypatch.setattr(migration, 'atomic_write_json', counting)
+    parts = repo / us['source']
+    for tick in range(5):
+        if tick == 2:
+            parts.mkdir()
+        step = migration.advance_catalog_versions(repo, configuration, now=150+tick)
+        assert step['state'] == 'processing' and step['verified_datasets'] == 2
+        assert step['next_poll_seconds'] > 0
+        assert [f.read_bytes() for f in files] == original
+    assert not calls
+    assert state(root)[2]['datasets'][us['dataset']] == row
+    (parts / 'page.txt').write_text('synthetic first page')
+    assert migration.advance_catalog_versions(repo, configuration, now=156)['state'] == 'verified'
+    adopted = state(root)[2]['datasets'][us['dataset']]
+    assert adopted['attempts'] == 2 and adopted['snapshot_id']
+
+
+def test_us_gap_does_not_delay_new_source(us_gap):
+    repo, entries, configuration, root, path, us, row = us_gap
+    for name in ('tw-shioaji-history', 'us-yahoo-test'):
+        (repo / name).mkdir()
+        (repo / name / 'data').write_bytes(name.encode())
+        entries.append(dict(entries[1], dataset=name, source=name))
+    step = migration.advance_catalog_versions(repo, configuration, now=201)
+    assert step['next_poll_seconds'] == 0
+    step = migration.advance_catalog_versions(repo, configuration, now=202)
+    assert step['next_poll_seconds'] > 0 and step['verified_datasets'] == 4
+    rows = state(root)[2]['datasets']
+    assert rows[us['dataset']] == row
+    assert rows['tw-shioaji-history']['state'] == rows['us-yahoo-test']['state'] == 'verified'
+
+
+def test_us_gap_keeps_due_refresh_and_previous_evidence(us_gap, monkeypatch):
+    repo, _, configuration, root, _, us, row = us_gap
+    monkeypatch.setattr(migration, '_daily_service_roots', lambda entries: {'private'})
+    prior = state(root)[2]['datasets']['private']
+    (repo/'private'/'raw.txt').write_text('new local contents')
+    observed = migration.time.time() + 86401
+    migration.advance_catalog_versions(repo, configuration, now=observed)
+    rows = state(root)[2]['datasets']
+    assert rows[us['dataset']] == row
+    current = rows['private']
+    assert current['state'] == 'verified' and current['manifest_sha256'] != prior['manifest_sha256']
+    assert json.loads(Path(current['freshness_refresh']['previous_receipt']).read_bytes())['previous'] == prior
+
+
+def test_us_gap_excludes_existing_versions_blockers_and_other_feeds(us_gap):
+    repo, entries, _, _, _, us, row = us_gap
+    check = migration._unissued_us_history
+    assert check(us, row)
+    for k in ('snapshot_id', 'manifest_sha256', 'freshness_refresh', 'migration_commit_receipt', 'installed_D_seal'):
+        assert not check(us, {**row, k: 'retained'})
+    for changed in (dict(dataset='tw-shioaji-history'), dict(dataset='local-us-shioaji'), dict(publish=True),
+                    dict(source='other'), dict(role='unreviewed')):
+        assert not check({**us, **changed}, row)
+    status = row['publication']['source_status']
+    for changed in (dict(active_blockers=['owner']), dict(source_exists=True), dict(latest_cold_freshness=1)):
+        assert not check(us, {**row, 'publication': {**row['publication'], 'source_status': {**status, **changed}}})
+    (repo / us['source']).symlink_to(entries[1]['source'])
+    assert not check(us, row)
+
+
 def test_missing_source_poll_wakes_on_first_directory_without_another_failed_attempt(tmp_path):
     source = tmp_path / 'data_market' / 'parts'
     entry = {'dataset': 'source', 'source': str(source)}

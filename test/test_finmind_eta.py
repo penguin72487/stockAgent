@@ -143,17 +143,17 @@ def test_fresh_snapshot_past_deadline_is_overdue_not_one_minute_or_complete(tmp_
     assert result['scenarios']['central']['estimated_complete_at_utc'] is None
 
 
-def test_opening_break_and_official_holiday():
+def test_continuous_service_and_official_holiday():
     start = datetime(2026, 9, 28, 0, tzinfo=UTC)  # Taipei 08:00
     finish, pause = scheduled_finish(start, 3600, day_is_protected=lambda _: True)
-    assert finish == start + timedelta(seconds=6600) and pause == 3000
+    assert finish == start + timedelta(seconds=3600) and pause == 0
     finish, pause = scheduled_finish(start, 3600, day_is_protected=lambda _: False)
     assert finish == start + timedelta(hours=1) and pause == 0
 
 
 def test_long_horizon_converges_and_naive_datetime_rejected():
     finish, pause = scheduled_finish(NOW, 300 * 86400, day_is_protected=lambda _: True)
-    assert finish > NOW + timedelta(days=300) and pause > 0
+    assert finish == NOW + timedelta(days=300) and pause == 0
     with pytest.raises(ValueError):
         scheduled_finish(NOW.replace(tzinfo=None), 1, day_is_protected=lambda _: False)
     finish, _ = scheduled_finish(NOW, 800 * 86400, day_is_protected=lambda _: False)

@@ -53,7 +53,6 @@ def test_futures_priority_runs_under_existing_minute_owner_gates(tmp_path, monke
     monkeypatch.setattr(module, '_general_work_admission', lambda *a, **kw:
         {'minute_residual_allowed': general_allowed, 'supplemental_allowed': general_allowed})
     monkeypatch.setattr(module, 'quota_room_mb', lambda: (1000, 5000))
-    monkeypatch.setattr(module, 'opening_admission', lambda *a, **kw: {'allowed': True})
     monkeypatch.setattr(module, '_supports_futures_partition', lambda key: sdk_supported)
     result = module.sync_market(root, public, start=date(2026, 8, 19), end=date(2026, 9, 24),
         limit=1, reserve_mb=50, minimum_free_gb=0, now=now, fetch=fetch, kind='tw_minute')
@@ -110,7 +109,6 @@ def test_finite_priority_pass_never_scans_unregistered_history(tmp_path, monkeyp
     monkeypatch.setattr(module, '_general_work_admission', lambda *a, **kw:
         {'minute_residual_allowed': True, 'supplemental_allowed': True})
     monkeypatch.setattr(module, 'quota_room_mb', lambda: (1000, 5000))
-    monkeypatch.setattr(module, 'opening_admission', lambda *a, **kw: {'allowed': True})
     monkeypatch.setattr(module, '_supports_futures_partition', lambda key: True)
     result = module.sync_market(root, public, start=date(2026, 8, 19), end=date(2026, 9, 24),
         limit=64, reserve_mb=50, minimum_free_gb=0, now=now, fetch=fetch, kind='tw_minute',
@@ -165,7 +163,6 @@ def test_finite_priority_stops_at_handoff_expiry_and_backing_reserve(tmp_path, m
     monkeypatch.setattr(module, '_general_work_admission', lambda *a, **kw:
         {'minute_residual_allowed': True, 'supplemental_allowed': True})
     monkeypatch.setattr(module, 'quota_room_mb', lambda: (1000, 5000))
-    monkeypatch.setattr(module, 'opening_admission', lambda *a, **kw: {'allowed': True})
     monkeypatch.setattr(module, '_supports_futures_partition', lambda key: True)
     if boundary == 'daytrade':
         monkeypatch.setattr(finlab_gap_priority, 'pending_daytrade_priority', lambda *a, **kw: True)
@@ -226,7 +223,6 @@ def test_finite_priority_refreshes_stale_catalog_only_with_account_work_due(
     monkeypatch.setattr(module, '_general_work_admission', admission)
     monkeypatch.setattr(module, 'provider_catalog', catalog)
     monkeypatch.setattr(module, 'load_catalog', lambda: {'datasets': [{'key': 'price:close'}]})
-    monkeypatch.setattr(module, 'opening_admission', lambda *a, **kw: {'allowed': True})
     monkeypatch.setattr(module, '_supports_futures_partition', lambda key: True)
     monkeypatch.setattr(finlab_gap_priority, 'pending_daytrade_priority',
                         lambda *a, **kw: catalog_outcome == 'handoff')
@@ -291,7 +287,6 @@ def test_stock_minute_handoff_runs_only_due_registered_stock_under_normal_capaci
     })
     monkeypatch.setattr(module, 'check_dispatch', lambda *args, **kwargs: capacity_checks.append(kwargs) or capacity)
     monkeypatch.setattr(module, 'quota_room_mb', lambda: (remaining, 5000))
-    monkeypatch.setattr(module, 'opening_admission', lambda *args, **kwargs: {'allowed': True})
     result = module.sync_market(root, public, start=date(2026, 8, 19), end=day, limit=4,
         reserve_mb=0, minimum_free_gb=0, now=now, fetch=fetch, kind='tw_minute',
         finite_priority_only=True, stock_minute_handoff=True)
@@ -354,7 +349,6 @@ def test_explicit_capacity_deferred_minute_is_bounded_and_retains_other_guards(
     capacity_guards = []
     monkeypatch.setattr(module, 'check_dispatch', lambda *a, **kw: capacity_guards.append(kw) or priority_guard)
     monkeypatch.setattr(module, 'quota_room_mb', lambda: quota_checks.append(True) or (quota, 5000))
-    monkeypatch.setattr(module, 'opening_admission', lambda *a, **kw: {'allowed': True})
     monkeypatch.setattr(module, '_supports_futures_partition', lambda key: True)
     result = module.sync_market(root, public, start=date(2026, 8, 19), end=date(2026, 9, 24),
         limit=4, reserve_mb=0, minimum_free_gb=0, now=now, fetch=fetch, kind='tw_minute',
@@ -411,7 +405,6 @@ def test_workspace_priority_selects_futures_and_rechecks_both_volumes(tmp_path, 
     monkeypatch.setattr(module, 'check_futures_workspace_dispatch',
                         lambda *a, **kw: guards.append(True) or (75 if guard_result == 75 else 0))
     monkeypatch.setattr(module, 'quota_room_mb', lambda: (2500, 5000))
-    monkeypatch.setattr(module, 'opening_admission', lambda *a, **kw: {'allowed': True})
     monkeypatch.setattr(module, '_supports_futures_partition',
                         lambda *a: pytest.fail('workspace must use pinned bridge'))
     monkeypatch.setattr(adapter, 'validated_overlay', lambda _: tmp_path / 'overlay')
@@ -473,7 +466,6 @@ def test_registered_workspace_futures_yield_only_verified_paused_general_owner(
                         lambda _: frozenset({'finlab'}) if next(observations) else frozenset())
     monkeypatch.setattr(module, 'check_futures_workspace_dispatch', lambda *a, **kw: checks.append(True) or 0)
     monkeypatch.setattr(module, 'quota_room_mb', lambda: (quota, 5000))
-    monkeypatch.setattr(module, 'opening_admission', lambda *a, **kw: {'allowed': True})
     monkeypatch.setattr(adapter, 'validated_overlay', lambda _: tmp_path / 'overlay')
     monkeypatch.setattr(adapter, 'fetch_with_owner_session', fetch)
     result = module.sync_market(root, public, start=date(2026, 8, 19), end=date(2026, 9, 24),
@@ -537,7 +529,6 @@ def test_registered_workspace_query_precedes_history_and_preserves_funding_guard
     monkeypatch.setattr(paused_provider_owners,'explicitly_paused',lambda _:frozenset())
     monkeypatch.setattr(module,'check_futures_workspace_dispatch',lambda *a,**kw:guard)
     monkeypatch.setattr(module,'quota_room_mb',lambda:(quota,5000))
-    monkeypatch.setattr(module,'opening_admission',lambda *a,**kw:dict(allowed=True))
     monkeypatch.setattr(adapter,'validated_overlay',lambda _:tmp_path/'overlay')
     monkeypatch.setattr(adapter,'fetch_with_owner_session',fetch)
     result=module.sync_market(root,public,start=date(2026,8,19),end=date(2026,9,24),
@@ -581,7 +572,6 @@ def test_workspace_owner_executes_the_preferred_registered_request_first(tmp_pat
     monkeypatch.setattr(module, 'acquisition_dispatch_status', lambda _: {'state':'admitted'})
     monkeypatch.setattr(module, 'check_futures_workspace_dispatch', lambda *a, **kw: 0)
     monkeypatch.setattr(module, 'quota_room_mb', lambda: (2500, 5000))
-    monkeypatch.setattr(module, 'opening_admission', lambda *a, **kw: {'allowed':True})
     monkeypatch.setattr(adapter, 'validated_overlay', lambda _: tmp_path/'overlay')
     monkeypatch.setattr(adapter, 'fetch_with_owner_session', fetch)
     result = module.sync_market(root, public, start=date(2026, 8, 19), end=date(2026, 9, 24),
@@ -639,7 +629,6 @@ def test_workspace_owner_merges_dates_across_weekends_without_pending_single_ret
     monkeypatch.setattr(module, 'acquisition_dispatch_status', lambda _: {'state': 'admitted'})
     monkeypatch.setattr(module, 'check_futures_workspace_dispatch', lambda *a, **kw: 0)
     monkeypatch.setattr(module, 'quota_room_mb', lambda: (2500, 5000))
-    monkeypatch.setattr(module, 'opening_admission', lambda *a, **kw: {'allowed': True})
     monkeypatch.setattr(adapter, 'validated_overlay', lambda _: tmp_path / 'overlay')
     monkeypatch.setattr(adapter, 'fetch_futures_range_with_owner_session', fetch_range)
     monkeypatch.setattr(adapter, 'fetch_with_owner_session', fetch_one)
@@ -692,7 +681,6 @@ def test_capacity_deferred_exception_rechecks_due_dispatch_before_each_partition
     monkeypatch.setattr(module, 'acquisition_dispatch_status', lambda _: next(capacity))
     monkeypatch.setattr(module, 'check_dispatch', lambda *a, **kw: 0)
     monkeypatch.setattr(module, 'quota_room_mb', lambda: (2500, 5000))
-    monkeypatch.setattr(module, 'opening_admission', lambda *a, **kw: {'allowed': True})
     monkeypatch.setattr(module, '_supports_futures_partition', lambda key: True)
     result = module.sync_market(root, public, start=date(2026, 8, 19), end=date(2026, 9, 24),
         limit=4, reserve_mb=0, minimum_free_gb=0, now=now, fetch=fetch, kind='tw_minute',
@@ -764,7 +752,6 @@ def test_explicit_capacity_deferred_single_tick_preserves_other_guards(
     monkeypatch.setattr(module, 'acquisition_dispatch_status', lambda _: ordinary)
     monkeypatch.setattr(module, 'check_dispatch', lambda *a, **kw: capacity_guards.append(kw) or priority_guard)
     monkeypatch.setattr(module, 'quota_room_mb', lambda: (quota, 5000))
-    monkeypatch.setattr(module, 'opening_admission', lambda *a, **kw: {'allowed': True})
     monkeypatch.setattr(finlab_gap_priority, 'pending_daytrade_priority', lambda *a, **kw: handoff)
     result = module.sync_market(root, public, start=date(2026, 8, 19), end=date(2026, 9, 24),
         limit=1, reserve_mb=0, minimum_free_gb=0, now=now, fetch=fetch, kind='tw_tick',
@@ -815,7 +802,6 @@ def test_stock_tick_priority_uses_existing_owner_and_admission(tmp_path, monkeyp
     monkeypatch.setattr(module, '_general_work_admission', lambda *a, **kw: admission)
     monkeypatch.setattr(module, '_minute_admission', lambda *a, **kw: {'tick_residual_allowed': minutes_clear})
     monkeypatch.setattr(module, 'quota_room_mb', lambda: (quota, 5000))
-    monkeypatch.setattr(module, 'opening_admission', lambda *a, **kw: {'allowed': True})
     result = module.sync_market(root, public, start=date(2026, 8, 19), end=date(2026, 9, 24),
         limit=1, reserve_mb=50, minimum_free_gb=0, now=now, fetch=fetch, kind='tw_tick',
         enforce_minute_priority=True)
@@ -852,7 +838,6 @@ def test_stock_priority_scope_does_not_create_provider_evidence_or_suppress_outs
     monkeypatch.setattr(dispatch, 'intraday_source_identity', lambda *a, **kw: 'known-source')
     monkeypatch.setattr(module, '_general_work_admission', lambda *a, **kw:
         {'supplemental_allowed': False, 'minute_residual_allowed': False, 'actionable_pending': 1})
-    monkeypatch.setattr(module, 'opening_admission', lambda *a, **kw: {'allowed': True})
     monkeypatch.setattr(module, 'quota_room_mb', lambda: pytest.fail('scope must not query provider quota'))
     module.sync_market(root, public, start=date(2026, 8, 19), end=date(2026, 9, 24),
         limit=1, reserve_mb=50, minimum_free_gb=0, now=now, kind='tw_tick')
@@ -904,7 +889,6 @@ def test_registered_etf_minute_requires_the_exact_official_trading_date(tmp_path
     monkeypatch.setattr(module, 'credential_available', lambda: True)
     monkeypatch.setattr(module, '_general_work_admission', lambda *args, **kwargs: {'minute_residual_allowed': True})
     monkeypatch.setattr(module, 'quota_room_mb', lambda: (2500, 5000))
-    monkeypatch.setattr(module, 'opening_admission', lambda *args, **kwargs: {'allowed': True})
     result = module.sync_market(root, public, start=earlier, end=observed, limit=4,
         reserve_mb=0, minimum_free_gb=0, now=now, fetch=fetch, kind='tw_minute', finite_priority_only=True)
     assert calls == [(key, observed)]
@@ -1375,7 +1359,7 @@ def test_minute_drain_under_50mb_still_stops_at_official_quota_error(tmp_path, m
     assert result["state"] == "quota_exhausted" and fetch.call_count == 1
 
 
-def test_long_lived_drain_owner_yields_before_opening_without_api_calls(tmp_path, monkeypatch):
+def test_opening_drain_observes_account_quota_without_market_fetch(tmp_path, monkeypatch):
     from scripts import download_finlab_market_intraday as module
     public = tmp_path / "public"
     public.mkdir()
@@ -1386,12 +1370,11 @@ def test_long_lived_drain_owner_yields_before_opening_without_api_calls(tmp_path
             return datetime(2026, 10, 12, 0, 11, tzinfo=UTC)  # Monday 08:11.
     monkeypatch.setattr(module, "datetime", OpeningRunway)
     monkeypatch.setattr(module, "credential_available", lambda: True)
-    monkeypatch.setattr(module, "opening_admission", lambda *a, **kw: {"allowed": False})
-    monkeypatch.setattr(module, "quota_room_mb", lambda: pytest.fail("no network within opening runway"))
+    monkeypatch.setattr(module, "quota_room_mb", lambda: None)
     result = sync_market(tmp_path / "finlab", public, start=date(2026, 8, 19), end=date(2026, 9, 24),
         limit=3, reserve_mb=50, minimum_free_gb=0, now=OpeningRunway.now(), kind="tw_minute",
         fetch=lambda *a, **kw: pytest.fail("no source request within opening runway"))
-    assert result["state"] == "opening_window_yield" and result["attempted_this_run"] == 0
+    assert result["state"] == "quota_unknown" and result["attempted_this_run"] == 0
 
 
 def test_minute_interruption_preserves_its_own_inflight_cursor(tmp_path, monkeypatch):

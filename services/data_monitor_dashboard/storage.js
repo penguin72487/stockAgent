@@ -1348,7 +1348,7 @@
     reclaim: "D 槽重複副本回收", e_reclaim: "E 工作卷累計回收（WSL）", finmind_reclaim: "D 槽 FinMind 舊件回收",
     regenerated: "D 槽重生整檔回收", pack_review: "D 槽舊封裝換版與回收", head_review: "其他現行版本的保留核對",
     export_dedup: "D 槽匯出暫存去重",
-    finmind: "FinMind 正式主版", inventory: "資料清冊", reader: "指定版本取件",
+    finmind: "FinMind 正式主版", inventory: "正式版本核對", reader: "指定版本取件",
     partition: "自然分片", drive: "Google Drive 每日備份", tw: "台股公開資料發布",
     cutover: "正式讀者切換", adopt: "主版交接", migration: "架構整合與監測",
   };
@@ -1407,6 +1407,14 @@
     const taifex = fleet.work?.jobs?.some(row => row.id === "adopt" && row.unit === "files");
     return current.filter(row => {
       if (row.complete_evidence || row.state === "completed" || row.historical_only) return false;
+      if (row.kind === "migration_publication" || row.kind === "migration") {
+        if (!scheduleOld() && fleet.automation?.activity?.archive_pause === true &&
+            ["binance","binance-public-archive","okx"].includes(row.subject) && row.state !== "running") return false;
+        const key = row.subject === "yahoo-market" ? "yahoo" : row.subject === "local-openbb" ? "openbb" : null;
+        const work = key && migrationWork(key);
+        if (work && work.state !== "unconfirmed" &&
+            Date.parse(row.observed_at_utc) <= Date.parse(work.observed || fleet.automation.observed)) return false;
+      }
       const same = row.kind === "migration_publication" && row.subject === "local-tw-public" ? "tw"
         : row.kind === "migration_publication" && row.subject === "finmind-free" ? "finmind"
         : row.kind === "migration_publication" && row.subject === "local-taifex-public-history" ? (taifex ? "adopt" : "taifex")
@@ -1522,8 +1530,8 @@
     const observer = !scheduleOld() && fleet.automation.observer?.timer;
     if (row.id === "inventory" && row.reason === "evidence") {
       const count = known(row.total) && known(row.current) && row.total > row.current
-        ? "缺 " + number(row.total - row.current) + " 份物件證據。" : "";
-      return observer ? note("自動核對", count + "須補齊原件對照，清冊更新後由排程重新核對。")
+        ? "本機索引仍有 " + number(row.total - row.current) + " 項待核。" : "";
+      return observer ? note("自動核對", count + "同版本備份及美股首發進度另列。清冊更新後會自動複檢。")
         : note("排程待核", count + "需核對觀測服務並補齊原件對照。", true);
     }
     if (row.id === "reclaim" && ["worker", "dependency"].includes(row.reason)) {
@@ -1557,7 +1565,7 @@
       bar.max = total;
       bar.value = current;
       track.append(bar, make("span", "", (100 * current / total).toFixed(1) + "%"));
-      card.append(make("p", "storage-operation-amount", number(current) + "／" + number(total) + " " + unit), track);
+      card.append(make("p", "storage-operation-amount", unit === "bytes" ? bytes(current) + "／" + bytes(total) : number(current) + "／" + number(total) + " " + unit), track);
     }
     card.append(make("p", "storage-copy", detail));
     if (trigger) card.append(make("p", "storage-operation-estimate", trigger));
@@ -1647,6 +1655,356 @@
     return automationCard("cold_verify", title, active ? "自動執行中" : "需人工處理",
       detail, next, job.observed, active ? "running" : "blocked", progress);
   }
+  const evidenceGroups = [
+    ["taifex_public", "期交所公開歷史"],
+    ["training_recipes", "訓練資料配方"],
+    ["tw_minute_source", "台股分鐘來源冷封存"],
+    ["tw_minute_training", "台股分鐘訓練資料"],
+    ["tw_public", "台股公開資料"],
+  ];
+  const evidenceUS = [["us_committed", "正式發布版本"], ["us_current", "現行版本"]];
+  function nextEvidenceCheck(job, stale) {
+    if (stale || !job) return "下次檢查時間待核";
+    if (job.active === true) return "原排程正在執行";
+    if (job.timer !== true) return "尚未確認原計時器生效";
+    return Date.parse(job.next) > Date.now() ? "下次檢查 " + date(job.next) : "原計時器已啟用，下次時間待更新";
+  }
+  function evidenceRows(card, rows, keys, stale, missingLabel, observed, archived = {}) {
+    const list = make("ul", "storage-copy");
+    for (const [key, name] of keys) {
+      const backup = archived[key];
+      const status = !stale && backup
+        ? "同版本備份已核對 " + number(backup.members) + "／" + number(backup.expected) + "，未還原"
+        : stale || !["missing", "indexed"].includes(rows?.[key]) ? "觀測待核"
+        : rows[key] === "indexed" ? "索引已核對，還原另驗" : missingLabel;
+      const line = make("li", "", name + " · ");
+      line.append(make("span", "storage-clock", status));
+      list.append(line);
+    }
+    card.append(list);
+    if (observed) card.append(make("p", "storage-clock", "索引觀測 " + sampleTime(observed)));
+  }
+  function evidenceCards(data, stale) {
+    const proof = data?.evidence_checks;
+    if (!proof) return [];
+    const rows = proof.rows;
+    const h = proof.hourly;
+    const due = !stale && h?.enabled === true && Date.parse(h.next) > Date.now() ? " · 下次 " + date(h.next) : "";
+    const cadence = stale || h?.enabled === undefined ? "每小時複檢啟用狀態待核"
+      : !h.enabled ? "每小時複檢已停用" : "沿用原每小時複檢" + due;
+    // A stale US head cannot invalidate exact archived historical versions.
+    const archived = {};
+    for (const [key] of evidenceGroups) {
+      const item = proof.archive_rows?.[key];
+      const age = Date.now() - Date.parse(item?.observed_at_utc);
+      if (!stale && item?.state === "archive_verified" && item.restore_performed === false
+          && Number.isSafeInteger(item.members) && item.members > 0 && item.members === item.expected
+          && age >= -10000 && age <= 7 * 3600000) archived[key] = item;
+    }
+    const verified = Object.values(archived);
+    const progress = verified.length
+      ? {current: verified.length, total: evidenceGroups.length, unit: "項同版本備份已核對"}
+      : null;
+    const history = automationCard("evidence-hourly", "歷史版本 · 同版本備份",
+      stale ? "收據待更新" : h?.enabled === true ? "沿用原排程" : "排程待核",
+      verified.length ? "備份已對上 " + number(verified.reduce((n, item) => n + item.members, 0))
+        + " 個引用，尚未還原。本機版本核對進度另計。" : "同版本備份證據待核。本機版本核對進度另計。",
+      cadence + "。", h?.last_check, stale || h?.enabled !== true ? "stale" : "running", progress);
+    evidenceRows(history, rows, evidenceGroups, stale, "本機缺歷史清冊，備份待核", proof.index_observed?.committed, archived);
+    if (verified.length) history.append(make("p", "storage-clock",
+      "備份核對 " + sampleTime(verified[0].observed_at_utc)));
+    const ref = automationCard("evidence-reference", "反向索引與進度更新",
+      stale ? "收據待更新" : data.reference_index?.timer && data.observer?.timer ? "沿用原計時器" : "排程待核",
+      "正式反向索引核對實際引用。進度觀測只更新頁面，不會重跑、補造或刪除資料。",
+      "反向索引：" + nextEvidenceCheck(data.reference_index, stale) + "。進度觀測：" +
+      nextEvidenceCheck(data.observer, stale) + "。", null,
+      stale || !data.reference_index?.timer || !data.observer?.timer ? "stale" : "running");
+    const access = proof.us_receipt;
+    const conditions = {
+      authentication_rejected: "身分驗證遭拒，未驗證行情權限",
+      marketdata_query_entitlement_denied: "正式唯讀行情查詢明確遭拒",
+      legacy_validation_unconfirmed: "舊驗證結果不足以確認行情權限",
+    };
+    const age = Date.now() - Date.parse(access?.observed);
+    const recent = !stale && age >= -10000 && age <= 7200000;
+    const policy = recent && access?.validation === "production_route_not_authorized" && access.policy_only === true;
+    const reason = recent && evidenceUS.some(([key]) => rows?.[key] === "missing") && access?.validation;
+    const reported = Object.hasOwn(conditions, reason) ? conditions[reason] : "";
+    const badge = policy ? "未首發，依設定暫緩" : reported || (data.us_history?.active ? "排程執行中" : "執行結果待核");
+    const us = automationCard("evidence-us-history", policy ? "美股行情 · 本機政策檢查" : "美股行情 · 排程狀態",
+      stale ? "收據待更新" : badge,
+      policy ? "測試站沒有美股資料。這次只檢查本機設定，未登入或查詢，其他來源照常更新。"
+        : "分別核對正式提交與現行版本，行情取得情況依實際收據顯示。",
+      nextEvidenceCheck(data.us_history, stale) + (policy ? "。下載啟用時間待定。" : "。完成時間待估。"),
+      access?.observed, stale || !data.us_history?.timer ? "stale" : policy ? "waiting" : reported ? "blocked" : "running");
+    for (const item of evidenceUS) {
+      const feed = item[0] === "us_current" ? "head" : "committed";
+      evidenceRows(us, rows, [item], stale, "缺對應版本", proof.index_observed?.[feed]);
+    }
+    return [history, ref, us];
+  }
+
+  function migrationWork(key) {
+    if (scheduleOld()) return null;
+    const task = fleet.automation?.activity?.[key];
+    if (!task) return null;
+    const lifetime = task.evidence === "heartbeat" ? 120000 : 300000;
+    return task.observed && outOfDate(task.observed, lifetime) ? {state: "unconfirmed"} : task;
+  }
+  function integratedSource(row) {
+    if (row.id !== "migration" || row.unit !== "files") return false;
+    return ["yahoo", "openbb", "finmind"].some(key => {
+      const task = migrationWork(key);
+      return task?.observed && Math.abs(Date.parse(task.observed) - Date.parse(row.observed)) < 90000
+        && task.sourceTotal === row.total;
+    });
+  }
+  let sqliteWindow;
+  function sqliteEstimate(task) {
+    if (task?.state !== "running" || task.unit !== "bytes" || !known(task.attempt) || !known(task.database)
+        || !known(task.current) || !known(task.total) || task.current >= task.total) {
+      sqliteWindow = undefined;
+      return "";
+    }
+    const stamp = Date.parse(task.observed);
+    if (!Number.isFinite(stamp) || Date.now() - stamp > 300000 || stamp > Date.now()+3000) return "";
+    const id = [task.attempt, task.database, task.step, task.total].join("/");
+    const prev = sqliteWindow;
+    if (!prev || prev.id !== id || stamp < prev.stamp || stamp - prev.stamp > 300000
+        || task.current < prev.current || (stamp === prev.stamp && task.current !== prev.current)) {
+      sqliteWindow = {id, stamp, current:task.current};
+      return "";
+    }
+    if (stamp > prev.stamp && stamp - prev.stamp >= 5000) {
+      const rate = (task.current-prev.current) / (stamp-prev.stamp);
+      const end = rate > 0 ? stamp + (task.total-task.current) / rate : null;
+      sqliteWindow = {id, stamp, current:task.current, end};
+    }
+    const finish = sqliteWindow.end;
+    return Number.isFinite(finish) && finish > Date.now() && finish < 8640000000000000
+      ? "依本頁最近兩筆進度，預估本階段於 " + date(finish) + " 完成。" : "";
+  }
+  const phaseSamples = new Map();
+  function sourceEstimate(key, task) {
+    const when = Date.parse(task?.observed);
+    if (task?.state !== "running" || !known(task.attempt) || !task.phase || !task.unit
+        || !known(task.current) || !known(task.total) || task.current >= task.total
+        || !Number.isFinite(when) || when < Date.now()-300000 || when > Date.now()+3000) {
+      phaseSamples.delete(key);
+      return "";
+    }
+    const run = [task.attempt, task.phase, task.unit, task.total].join("/");
+    const prev = phaseSamples.get(key);
+    const fresh = {run, when, n:task.current};
+    if (!prev || prev.run !== run || task.current < prev.n || when < prev.when
+        || when-prev.when > 300000 || (when === prev.when && task.current !== prev.n)) {
+      phaseSamples.set(key, fresh);
+      return "";
+    }
+    if (when - prev.when >= 5000) {
+      if (task.current > prev.n) fresh.finish = when+(task.total-task.current)*(when-prev.when)/(task.current-prev.n);
+      phaseSamples.set(key, fresh);
+    }
+    const finish = phaseSamples.get(key)?.finish;
+    return Number.isFinite(finish) && finish > Date.now() && finish < 8640000000000000
+      ? "依本頁最近兩筆進度，預估本階段於 " + date(finish) + " 完成。" : "";
+  }
+  function migrationCards(cards, data, stale) {
+    if (stale || !data?.activity) phaseSamples.clear();
+    if (stale || !data?.activity?.openbb) sqliteWindow = undefined;
+    if (stale || !data?.activity) return;
+    const phases = {controls:"固定本批控制檔",discover:"尋找資料庫",load:"載入前版清冊",validate:"核對前版清冊",sqlite_encode:"SQLite 差異編碼", sqlite_verify:"核對 SQLite 差異", sqlite_pages: "建立 SQLite 快照", sqlite_check: "檢查 SQLite 快照",
+      census: "來源清點", routing: "分流與摘要", packing: "差異封裝", install: "安裝新版",
+      binding:"核對封裝對應", fingerprint:"計算版本指紋", stability:"核對來源穩定性", verifying: "核對資料", inventory: "提交清冊", processing: "處理中"};
+    const states = {consumed:"上版有已使用的下載檢查點", queued: "等待原程序接手", retry: "上次未完成，待原程序重試", capacity: "工作區空間不足",
+      turn: "等待發布交接", owner: "等待來源交接", unconfirmed: "進度待核", running: "自動執行中"};
+    for (const [key, name] of [["yahoo","Yahoo 行情"],["openbb","OpenBB"],["finmind","FinMind"]]) {
+      const task = migrationWork(key);
+      const sqlEta = key === "openbb" ? sqliteEstimate(task) : "";
+      const estimate = sqlEta || sourceEstimate(key, task?.unit === "bytes" ? undefined : task);
+      if (!task) continue;
+      const running = task.state === "running";
+      const stage = Object.hasOwn(phases, task.phase) ? " · " + phases[task.phase] : "";
+      const description = task.state === "consumed" ? "需核對請求已完成及正式檔案的內容，原版本仍保留。"
+        : task.phase === "controls" && known(task.frozen) && known(task.examined)
+          ? "第 " + number(task.attempt) + " 次，已檢查 " + number(task.examined) + " 份檔案，固定 " + number(task.frozen) + " 份控制檔。原工作持有帳本，這個階段尚未提供總數。"
+        : key === "finmind" && known(task.database) && known(task.databases) ? "第 " + number(task.database) + "／" + number(task.databases) + " 個資料庫。" +
+          (task.phase === "sqlite_check" ? "正在檢查快照，尚無檢查百分比。" : "頁數進度只涵蓋本次快照。")
+        : key === "finmind" ? (known(task.examined) ? "已檢查 " + number(task.examined) + " 個檔案。尚無這一階段的確切總數。" : "由原儲存程序接續。進度限於目前階段。")
+        : key === "yahoo" ? "817 份退役檔已對到 1,634 份替換成員。檔數為整批來源進度，項數為當前階段。"
+        : task.state === "unconfirmed" ? "等待可核對的原程序收據，暫停顯示進度。"
+        : task.phase === "sqlite_pages" ? "按 SQLite 頁數估算 WAL 快照所需空間。進度只計本次快照。"
+        : task.phase === "sqlite_check" ? "正在核對快照結構，這一步未回報檢查進度。"
+        : "新版按 SQLite 頁數估算 WAL 快照所需空間。";
+      const note = running && key === "openbb" && task.evidence === "heartbeat"
+        ? "依原程序心跳顯示。 " + description : description;
+      const unit = task.unit === "files" ? "檔" : task.unit === "pages" ? "頁" : task.unit === "bytes" ? "bytes" : "項";
+      const progress = running && task.phase !== "sqlite_check" && known(task.current) && known(task.total) ?
+        {current: task.current, total: task.total, unit} : null;
+      const shared = fleet.work?.jobs?.find(row => integratedSource(row) && row.total === task.total
+        && row.current === task.current && task.unit === "files" && !row.stale);
+      const [low, high] = shared?.eta_seconds || [];
+      const since = Date.parse(shared?.observed);
+      const eta = known(low) && known(high) && high >= low && since + high*1000 > Date.now()
+        ? "本階段預估完成 " + date(since + low*1000) + " 至 " + date(since + high*1000)
+        : running ? "本階段尚無有效估時樣本。" : "待取得新的工作收據再估時。";
+      cards.push(automationCard("migration-"+key, name+stage,
+        Object.hasOwn(states, task.state) ? states[task.state] : "進度待核", note, estimate || eta, task.observed,
+        task.state === "unconfirmed" ? "stale" : ["consumed","capacity","retry"].includes(task.state) ? "blocked" : "running", progress));
+    }
+    const joinLabels = {unassigned:"尚未登記", assigned:"已由原程序接手", installing:"寫入端換版中",
+      incomplete:"有安裝意圖，尚缺完成收據", listener:"等待 Windows 端接手", grants:"等待發布與回收共用鎖",
+      locking:"兩端正在核對檔案身分", detach:"交接四份控制檔", pins:"交接兩份版本鎖",
+      index:"核對反向引用與讀者", pair:"等待雙端回收意圖", consent:"已登記意圖，等待兩端確認",
+      closing:"核對雙端結案收據", blocked:"協調程序已停止指派", preflight:"交接前檢查未通過",
+      issued:"交接中斷，需核對控制檔", intent:"已有未結意圖，須沿用原日誌",
+      native_failure:"Windows 端未完成，需核對雙端紀錄", unconfirmed:"持有人或收據待核"};
+    const joinTone = key => ["unconfirmed","unassigned"].includes(key) ? "stale" :
+      ["incomplete","blocked","issued","preflight","intent","native_failure"].includes(key) ? "blocked" : "running";
+    const producer = data.activity.finlab_source;
+    if (producer && Object.hasOwn(joinLabels, producer.stage)) {
+      cards.push(automationCard("finlab-source", "FinLab 盤中下載器 · 寫入摘要",
+        joinLabels[producer.stage], "兩個下載器腳本共用分區摘要。安裝完成後由下次原排程載入。",
+        producer.stage === "assigned" ? "等待下載器交回寫入權，暫無可靠完成時間。" :
+          "尚未取得完整安裝收據，暫不估時。", producer.observed, joinTone(producer.stage)));
+    }
+    const extra = data.activity.partial_archives;
+    if (extra?.bound === 842 && extra.verified === 606 && extra.retained === 39 && extra.provider === 3) {
+      const job = extra.handover;
+      const ready = job && Object.hasOwn(joinLabels, job.stage);
+      const stages = ["locking","detach","pins","index","pair","consent","closing"];
+      const position = stages.indexOf(job?.stage);
+      cards.push(automationCard("partial-archives", "Binance 與 OKX 歷史差異",
+        ready ? joinLabels[job.stage] : extra.wait === "forex" ? "等待外匯 584 交回舊讀者" : "待核對反向索引和雙端交易",
+        "已驗 606 項差異、842 條路由，目標由 41 包縮至 39 包。私人 Drive 已驗 3／3 份，尚未還原。",
+        "兩個舊包實占 7.093 GB，雙端閉帳後才計入釋放量。" +
+          (position >= 0 ? "各步所需時間不同，尚無可靠完成時間。" : "取得交接進度後再估時。"),
+        ready ? job.observed : extra.observed, ready ? joinTone(job.stage) : "blocked",
+        position >= 0 ? {current:position,total:stages.length,unit:"步已完成"} : null));
+    } else if (extra) {
+      const ready = extra.verified === 606;
+      const good = [4,602,606].includes(extra.verified) && known(extra.stored);
+      cards.push(automationCard("partial-archives", "Binance 與 OKX 歷史差異",
+        good ? (ready ? (extra.provider === 3 ? "差異與備份已驗，待切換正式讀者" : "差異已驗，等待讀者與備份接手") : "部分差異已驗，等待其餘收據") : "封裝身分待核",
+        good ? "以指定主版保留共同內容。已驗差異 " + number(extra.stored) + " B。舊包尚未回收。" : "需核對原封裝與指定版本。",
+        ready ? (extra.provider === 3 ? "私人 Drive 已驗 3／3 份，尚未還原。版本鎖和正式讀者仍指向舊包，回收時間待定。" : "下一步核對正式讀者、版本鎖與備份。尚無回收時間。") : "按獨立內容計數，檔案大小不同，暫不推估完成時間。",
+        extra.observed || null, good ? (ready ? "blocked" : "running") : "stale",
+        good ? {current:extra.verified,total:606,unit:"項"} : null));
+    }
+    const sql = data.activity.sql_turn;
+    const queues = {checkpoint:"已登記，等待本次交接封口", queued:"自動排隊，等待原作業交出帳本",
+      installing:"原作業已交棒，正在驗證服務與讀者", blocked:"自動換版受阻，需核對換版收據", unconfirmed:"換版心跳逾時或收據不符"};
+    if (Object.hasOwn(queues, sql)) cards.push(automationCard("sql-turn", "SQLite 差異封裝換版", queues[sql],
+      "沿用原排程及已封口的資料。新版將差異準備移出共用活動鎖。", "需等現有作業完成，無固定完成時間。", null,
+      sql === "blocked" ? "blocked" : sql === "unconfirmed" ? "stale" : "running"));
+    const holder = ["finmind", "openbb"].find(key => migrationWork(key)?.state === "running");
+    const waiting = holder ? "目前觀測到 " + (holder === "finmind" ? "FinMind" : "OpenBB") + " 執行「" + (phases[migrationWork(holder).phase] || "資料處理") + "」。外匯交棒另看雙端收據。" : "";
+    const journal = data.activity.journal_turn;
+    if (journal === "predecessor" || Object.hasOwn(queues, journal)) {
+      cards.push(automationCard("journal-turn", "FinMind 合併清點與帳本交接",
+        journal === "predecessor" ? "自動排隊，等外匯與 OpenBB 原程序結案" : queues[journal],
+        "在同一次列舉中尋找資料庫與控制檔，準備期間只讓無關資料集接手短交易。",
+        "等候前置作業，不重發。換版後由下一次自然執行量測。", null,
+        journal === "blocked" ? "blocked" : journal === "unconfirmed" ? "stale" : "running"));
+    }
+    const openbb = data.activity.openbb_turn;
+    if (Object.hasOwn(queues, openbb)) cards.push(automationCard("openbb-turn", "OpenBB 檢查點換版", queues[openbb],
+      (openbb === "queued" && waiting) || "已核對 18 筆下載紀錄與來源檔。待原作業完成後，核對服務與讀者。", "收到接手收據才確認換版。", null,
+      openbb === "blocked" ? "blocked" : openbb === "unconfirmed" ? "stale" : "running"));
+    const steps = {journal:"已自動排隊，等候帳本交棒",no_window:"自動回收受阻，交接窗口已結束",adopted:"讀者已接入，尚待切換及雙端回收",
+      offer:"已登記交接，等待切換收據", switched:"已收到切換紀錄，等待雙端回收",
+      intent:"已有回收意圖，待雙端核對", pair:"已有原生回收紀錄，待雙端閉帳",unconfirmed:"回收收據待核"};
+    const route = data.activity.forex;
+    if (Object.hasOwn(steps, route)) cards.push(automationCard("forex-584","外匯差異封裝 · 584",steps[route],
+      route === "journal" ? waiting || "已核對 1,781 個地址與備份。等原作業交棒後再取得全部保護，尚未進入回收交易。" :
+      route === "no_window" ? "原作業持有帳本，雙端未進入回收。已保留舊包，未移動控制檔。" :
+      route === "unconfirmed" ? "尚無可核對的結案收據。" : "已接入 5 個指定版本，備份已核對，尚未完整還原。",
+      route === "journal" ? "候選 199.68 MB。尚未釋放，交棒時間取決於原作業。" :
+      route === "no_window" ? "本次釋放 0 B。需由下一個有效交接窗口接手。" :
+      "尚無可核對的釋放量，完成時間待估。", null, route === "no_window" ? "blocked" : route === "unconfirmed" ? "stale" : "running"));
+    if (data.activity.archive_pause === true) {
+      const ref = cards.find(card => card.dataset.automation === "evidence-reference");
+      if (ref) ref.append(make("p","storage-copy","Binance 行情、Binance 公開歷史與 OKX 依封存政策暫停更新。"));
+    }
+  }
+  function paperInputsCard(job, stale) {
+    const valid = Number.isInteger(job.done) && job.done >= 0 && job.done <= 99;
+    const active = !stale && valid && (job.state === "source" || job.state === "running");
+    const waiting = active && job.state === "source";
+    return automationCard("paper-inputs", "當沖模擬 · 缺日訊號補算",
+      waiting ? "等來源交棒" : active ? "自動補算中" : "待核對",
+      "先補 17 個交易日，按策略與日期計數。12 月 21 日另核對，補算結果不送單。",
+      waiting ? "已有來源寫入者，釋放後自動接手。等待時間未定。" :
+      active ? "分批驗收後更新進度，完成時間待估。" : "尚未確認運行中的程序，需核對原收據。",
+      job.observed, active ? "running" : "blocked", valid ? {current:job.done, total:99, unit:"個策略日"} : null);
+  }
+  function replayCard(job, stale) {
+    const label = "當沖模擬 · 2026 年帳本重算";
+    const stamp = job.observed;
+    const valid = Number.isInteger(job.days) && job.days >= 1 && job.days <= 234 && job.total === 234 &&
+      (job.days <= 190 ? job.batch === 190 : job.batch === 234) &&
+      /^2026-\d{2}-\d{2}$/.test(job.asof) && Number.isFinite(Date.parse(stamp));
+    if (!valid) return automationCard("paper-replay", label, "待核對", "尚無可核對的收盤進度。", "", "", "stale");
+    const late = job.days >= 190;
+    const active = !stale && job.state === "running" && Date.now() - Date.parse(stamp) <= (late ? 1800000 : 300000);
+    const eta = active && Number.isInteger(job.eta_minutes) && job.eta_minutes > 0;
+    const notes = {
+      review: "收盤或獨立對帳有待確認，暫停估時。",
+      next: "前段已封口，後段等待相依核對或接續。",
+      final: "八組均待最後對帳和讀者驗收。",
+      inactive: "原重算程序已退出，需檢查最後收盤收據。",
+      audit: "獨立核帳未接上，核對後才能採用。"
+    };
+    const note = active && job.days < 17 && Number.isSafeInteger(job.segment_minutes) && job.segment_minutes > 0
+      ? "本段約再 " + number(job.segment_minutes) + " 分鐘。八組全量接續後另估。" :
+      active ? (eta ? "依續算均速，" + (late ? "後段" : "前 190 日") + "約再 " + number(job.eta_minutes) + " 分鐘。"
+                                : "樣本累積中，暫無估時。") : notes[job.state] || "進度觀測逾時，暫停估時。";
+    const issue = (job.days < 17 ? "前 17 日只補算受影響帳戶，保留 122 個策略日。" : "") +
+      "已修正 ETF 級距、6 筆過期限價及 12 組特殊日規則。後 44 日按發布時序重放。";
+    const audit = Number.isSafeInteger(job.audited) && job.audited > 0 && job.audited <= job.days &&
+      Number.isSafeInteger(job.fills) && job.fills >= 0
+      ? " 已核對收支 " + number(job.audited) + " 日、" + number(job.fills) + " 筆模擬成交。" : "";
+    return automationCard("paper-replay", label, active ? "自動重算中" : job.state === "next" ? "待接續" : "待核對",
+      "8 組策略已計算至 " + job.asof + " 收盤。穿價全平，碰價按量，當日不再進場。" + audit + " " + issue, note + " 正式帳本尚未替換。",
+      stamp, active ? "running" : "blocked", {current: job.days, total: job.total, unit: "個交易日"});
+  }
+  function inferenceCard(job, stale) {
+    const label = "本機推論 · 模擬訊號";
+    const stamp = job.observed;
+    if (!stale && job.state === "idle" && job.warmed === 0 && Number.isSafeInteger(job.total) && job.total > 0 &&
+        Number.isFinite(Date.parse(stamp)) && Math.abs(Date.now() - Date.parse(stamp)) < 90000) {
+      return automationCard("local-inference", label, "待預熱", number(job.total) + " 組策略已排程，服務目前沒有常駐模型。",
+        "下次預熱完成後顯示顯存用量。", stamp, "stale");
+    }
+    if (stale || !["ready", "warming", "review"].includes(job.state) ||
+        !Number.isFinite(Date.parse(stamp)) || Date.now() - Date.parse(stamp) > 90000 ||
+        Date.parse(stamp) - Date.now() > 10000 ||
+        ![job.warmed, job.total, job.prior, job.writer].every(x => Number.isSafeInteger(x) && x >= 0) ||
+        !job.total || job.warmed > job.total || job.writer + job.prior > job.total) {
+      return automationCard("local-inference", label, "觀測待更新",
+        "暫停判讀模型與修訂狀態。", "", stamp, "stale");
+    }
+    const progress = {current: job.warmed, total: job.total, unit: "個市場已預熱"};
+    const prior = job.prior > 0;
+    const busy = job.writer > 0;
+    const detail = [];
+    if (prior) detail.push(number(job.prior) + " 組修訂等前期執行紀錄確認");
+    if (busy) detail.push(number(job.writer) + " 組修訂等來源寫入完成");
+    if (!detail.length) detail.push("實際訊號以發布收據為準");
+    const gpu = job.gpu;
+    if (known(gpu?.allocated) && known(gpu.reserved) && gpu.allocated <= gpu.reserved) {
+      detail.push("推論程序顯存已分配 " + bytes(gpu.allocated) + "，含快取共保留 " + bytes(gpu.reserved));
+    }
+    const ready = job.state === "ready" && job.warmed === job.total;
+    const badge = job.state === "review" ? "預熱待核對" : prior ? "部分修訂受阻" :
+      busy ? "自動等候" : ready ? "預熱完成" : "自動預熱中";
+    return automationCard("local-inference", label, badge,
+      detail.join(" · "),
+      prior ? "原紀錄核對後自動再判定，完成時間待估。" :
+      busy ? "寫入結束後自動再判定，完成時間待估。" : "",
+      stamp, prior || job.state === "review" ? "blocked" : busy ? "stale" : "running", progress);
+  }
+
   function renderAutomation() {
     const target = overview("automation");
     if (!target) return;
@@ -1655,7 +2013,32 @@
     overview("automation-clock").textContent = !data ? "尚無有效排程收據。"
       : (stale ? "觀測過期或更新失敗，保留最近收據 " : "排程觀測 ") + sampleTime(data.observed) +
         " · 台北時間。下次檢查時間不代表完成時間。";
-    const cards = [];
+    const cards = evidenceCards(data, stale);
+    if (data?.inference) cards.unshift(inferenceCard(data.inference, stale));
+    if (data?.paper_replay) cards.unshift(replayCard(data.paper_replay, stale));
+    const acq = data?.continuous;
+    if (acq?.state) {
+      const live = !stale && ["draining","observing"].includes(acq.state);
+      cards.unshift(automationCard("continuous", "FinMind · 補件讀者換版",
+        live ? acq.state === "observing" ? "新版接手中" : "原批次執行中" : "交接待核對",
+        "先追新，美股分鐘線最後補歷史。沿用帳號共用額度，開盤不停。",
+        !live ? "需核對原持有者及交棒收據，暫停估時。" : acq.state === "observing"
+          ? "新版等待第一批實際收據，不重發。" : "原請求和認領清空後自動交接。時間依來源回應而定。",
+        acq.observed, live ? "running" : "blocked"));
+    }
+    if (data?.paper_last?.state) {
+      const job = data.paper_last;
+      const queued = !stale && job.state === "queued";
+      const running = !stale && job.state === "running";
+      cards.unshift(automationCard("paper-last", "當沖模擬 · 12 月 21 日 100m 補算",
+        queued ? "已排程" : running ? "自動補算中" : "待核對",
+        "上市、上櫃開盤資料已核對 2,377 筆，98 筆缺限價。只產生模擬訊號。",
+        queued ? "沿用同一批次鎖，前批釋放後自動接手。等待時間未定。" :
+        running ? "已接手，驗收後移除此項。" : "未取得結案收據，需核對補算程序。",
+        job.observed, queued || running ? "running" : "blocked"));
+    }
+    if (data?.paper_inputs && data.paper_inputs.state) cards.unshift(paperInputsCard(data.paper_inputs, stale));
+    migrationCards(cards, data, stale);
     if (data?.cold_verify) cards.push(verifyCard(data.cold_verify, stale));
     if (data?.taifex) cards.push(tickCard(data.taifex, stale));
     cards.push(recurring("drive", data?.drive, stale), recurring("git", data?.git, stale));
@@ -1722,7 +2105,7 @@
     percent.id = "migration-" + row.id + "-percent";
     if (measured) { progress.max = row.total; progress.value = row.current; }
     track.append(progress, percent);
-    const unit = historyTables ? "張表" : workUnits[row.unit];
+    const unit = historyTables ? "張表" : row.id === "inventory" ? "項版本核對" : workUnits[row.unit];
     let amountText = measured ? amount + "／" + total + " " + unit
       : amount + " " + unit + " · " + total;
     if (eWorkspace) {
@@ -1795,7 +2178,7 @@
     const at = view && Date.parse(view.observed);
     const expired = clock => !Number.isFinite(clock) || Date.now() - clock > 300000 || clock - Date.now() > 30000;
     const stale = fleet.failed || view?.stale || expired(at);
-    const jobs = (view?.jobs || []).filter(row => Object.hasOwn(workLabels, row.id));
+    const jobs = (view?.jobs || []).filter(row => Object.hasOwn(workLabels, row.id) && !integratedSource(row));
     const live = latestRows(jobs, row => row.id, row => row.observed)
       .filter(row => Object.hasOwn(workStates, row.state) ||
         (reviewRow(row) && row.state === "completed" && known(row.total) && row.total > 0 && row.current === row.total))

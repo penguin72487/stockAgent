@@ -484,8 +484,26 @@ def progress(queue):
                 f"'ids_sha256',{alias}.ids_sha256,'observed_at_utc',{alias}.observed_at_utc,"
                 f"'page',{alias}.page,'scope_url',{alias}.scope_url,'total',{alias}.total) END")
     target_evidence, source_evidence = evidence_json('pe'), evidence_json('spe')
-    rows = queue.db.execute('SELECT CASE WHEN h.observation_sha256 IS NOT p.observation_sha256 '
-        "THEN CASE WHEN r.event_key IS NOT NULL AND ev.value IS NOT NULL AND om.scope_url IS NULL "
+    # The page key and current head identify an unchanged result. Only changed
+    # heads can need expensive recovery evidence. Keep that lookup in CASE's
+    # lazy branch so every outcome still uses the same SQLite snapshot.
+    from downloader.news_fulltext_cnyes_index import PublicIndexRowsCache
+    cache = getattr(queue, '_cnyes_priority_progress_cache', None)
+    if cache is None:
+        cache = queue._cnyes_priority_progress_cache = PublicIndexRowsCache()
+    rows = cache.fetch(queue.db, 'SELECT CASE WHEN h.observation_sha256 IS NOT p.observation_sha256 '
+        "THEN CASE WHEN EXISTS(SELECT 1 FROM cnyes_history_equal_day_recovery_heads r "
+        'LEFT JOIN queue_settings ev ON ev.key=r.event_key '
+        'LEFT JOIN cnyes_history_unproven_pages om ON om.scope_url=p.scope_url AND om.page=p.page '
+        'LEFT JOIN cnyes_history_unproven_pages sm ON sm.scope_url=r.source_scope_url AND sm.page=p.page '
+        'JOIN cnyes_history_page_observations obs ON obs.observation_sha256=h.observation_sha256 '
+        'LEFT JOIN cnyes_history_page_ID_references ref ON ref.scope_url=p.scope_url AND ref.page=p.page '
+        'AND ref.observation_sha256=h.observation_sha256 AND ref.reference_scope=r.source_scope_url '
+        'LEFT JOIN bulk_page_evidence pe ON pe.scope_url=p.scope_url AND pe.page=p.page '
+        'LEFT JOIN bulk_page_evidence spe ON spe.scope_url=r.source_scope_url AND spe.page=p.page '
+        'WHERE r.scope_url=p.scope_url AND r.page=p.page AND r.old_observation_sha256=p.observation_sha256 '
+        'AND r.recovered_observation_sha256=h.observation_sha256 '
+        "AND r.event_key IS NOT NULL AND ev.value IS NOT NULL AND om.scope_url IS NULL "
         "AND sm.scope_url IS NULL AND obs.scope_url=r.source_scope_url AND obs.page=p.page "
         "AND typeof(ev.value)='text' AND ev.key='cnyes_history_equal_day_original_recovery_v1:' || "
         "cnyes_priority_event_digest(CAST(ev.value AS BLOB)) "
@@ -503,21 +521,11 @@ def progress(queue):
         "OR (json_extract(ev.value,'$.original_source_head.scope_url')=p.scope_url "
         "AND json_extract(ev.value,'$.original_source_head.page')=p.page "
         "AND json_extract(ev.value,'$.original_source_head.observation_sha256')=p.observation_sha256)) "
-        "ELSE 0 END THEN 'recovered_id' ELSE 'superseded' END ELSE p.last_result END AS outcome, count(*) "
+        "ELSE 0 END) THEN 'recovered_id' ELSE 'superseded' END ELSE p.last_result END AS outcome, count(*) "
         'FROM cnyes_history_original_priority_pages p LEFT JOIN cnyes_history_page_heads h '
         'ON h.scope_url=p.scope_url AND h.page=p.page '
-        'LEFT JOIN cnyes_history_equal_day_recovery_heads r ON r.scope_url=p.scope_url AND r.page=p.page '
-        'AND r.old_observation_sha256=p.observation_sha256 AND r.recovered_observation_sha256=h.observation_sha256 '
-        'LEFT JOIN queue_settings ev ON ev.key=r.event_key '
-        'LEFT JOIN cnyes_history_unproven_pages om ON om.scope_url=p.scope_url AND om.page=p.page '
-        'LEFT JOIN cnyes_history_unproven_pages sm ON sm.scope_url=r.source_scope_url AND sm.page=p.page '
-        'LEFT JOIN cnyes_history_page_observations obs ON obs.observation_sha256=h.observation_sha256 '
-        'LEFT JOIN cnyes_history_page_ID_references ref ON ref.scope_url=p.scope_url AND ref.page=p.page '
-        'AND ref.observation_sha256=h.observation_sha256 AND ref.reference_scope=r.source_scope_url '
-        'LEFT JOIN bulk_page_evidence pe ON pe.scope_url=p.scope_url AND pe.page=p.page '
-        'LEFT JOIN bulk_page_evidence spe ON spe.scope_url=r.source_scope_url AND spe.page=p.page '
         'WHERE p.plan_sha256=? AND p.audit_key=? '
-        'GROUP BY outcome', active).fetchall()
+        'GROUP BY outcome', active)
     for outcome, count in rows:
         if outcome not in mapping:
             return None

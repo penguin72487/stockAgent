@@ -4885,7 +4885,7 @@ def _merge_defaults(raw: dict[str, Any]) -> dict[str, Any]:
     adaptive_digest = phase_model_config.get("adaptive_market_manifest_sha256")
     rate = phase_model_config.get("decision_rate_mode", "off")
     control = isinstance(rate, str) and rate.startswith("state_")
-    if control and rate != "state_control" and trading["execution_mode"] != "tw_stock_context_futures_portfolio":
+    if control and rate not in ("state_control", "state_compose") and trading["execution_mode"] != "tw_stock_context_futures_portfolio":
         raise ValueError("prior risk budgets require the physical futures calendar")
     if control and trading["execution_mode"] == "tw_stock_context_futures_portfolio" and (
             score_mode != "off" or budget_mode != "full" or underlying_score != "off"

@@ -9,9 +9,9 @@ limits: <https://sinotrade.github.io/zh/tutor/limit/>.
 
 ## Priority and ownership
 
-美股使用正式行情連線，沿用既有歷史登入鎖、行情限速器與每日歷史流量上限。即時服務及較高優先查詢需要連線時，下載器在下一次請求前讓出。台股、期貨及選擇權的歷史服務每小時另有一次本機排程檢查。既有的收盤立即追新仍會執行。
+美股歷史行情的[計時器](../deploy/systemd/stockagent-shioaji-us-history.timer.in)在台北時間每小時第 5 分鐘及每日 05:00:20 觸發檢查。[目前入口](../scripts/run_shioaji_us_history.sh)只做離線授權檢查，不登入、不查詢行情，也不占用歷史登入名額。收據中的 `production_route_not_authorized` 表示現行政策未授權正式連線。下次檢查時間不代表可以開始回補。詳見[服務規則](agents/services.md)與[美股資料欄位與讀取方式](../data_us_shioaji/README.md)。
 
-美股計時器每小時台北時間第 5 分鐘檢查，另外在 05:00:20 檢查夜盤是否已釋放資源。美股正規盤中保留等待收據。美東收盤後可取正規盤分鐘與日 K，全部時段結束後才封存該交易日的完整逐筆。SDK 計時器每小時第 40 分鐘判斷是否可檢查 PyPI，另外在 05:30 檢查。行情回補和 SDK 更新各自留存時刻。[美股資料欄位與讀取方式](../data_us_shioaji/README.md) · [永豐美股歷史規格](https://github.com/Sinotrade/Shioaji/blob/master/plugins/shioaji/skills/shioaji/references/MARKET_DATA.md#us-market-data-美股歷史行情與快照)
+台股、期貨及選擇權的歷史服務每小時另有一次本機排程檢查。既有的收盤立即追新仍會執行。SDK 計時器每小時第 40 分鐘判斷是否可檢查 PyPI，另外在 05:30 檢查。行情回補和 SDK 更新各自留存時刻。
 
 1. Keep live stock execution/quotes and non-recoverable TAIFEX Tick/BidAsk
    capture connected; never evict them for historical backfill.

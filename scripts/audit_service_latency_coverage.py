@@ -112,7 +112,7 @@ PRODUCT_STATUS_PATHS = (
     "/openbb/api/status",
     "/data-monitor/api/summary",
 )
-PUBLIC_IPV6_HOSTNAME = "www.penguin72487.dpdns.org"
+PUBLIC_IPV6_HOSTNAME = "penguin72487.com"
 PUBLIC_IPV6_RECEIPT = (
     REPO_ROOT / "artifacts/benchmarks/dashboards/public-ipv6-audit.json"
 )

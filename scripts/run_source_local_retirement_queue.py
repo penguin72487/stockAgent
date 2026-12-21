@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT))
 from scripts.run_source_local_repack_queue import (
     PIN_HINT_MAX_AGE_SECONDS, _retirement_publication_scopes, discover_pending_retirements,
     positive_pin_hint_applies, prepared_installer_busy,
-    retirement_cooldown_active, run_one_retirement,
+    retirement_cooldown_active, retirement_receipt_turn, run_one_retirement,
 )
 from scripts import retire_staged_cold_objects, source_local_positive_hints as positive_hints
 from stockagent.data_sync import (packed_retention, packed_snapshots, repack_retirement, retirement_turn,
@@ -991,6 +991,7 @@ def prepare_batch_reference_cache(root, workspace, cold, config, *,
         os.close(owner)
 
 
+@retirement_receipt_turn()
 def main():
     config = workspace_volume.configuration()
     workspace_volume.check(c=config)

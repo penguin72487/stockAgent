@@ -18,6 +18,7 @@ from downloader.artifact_io import atomic_write_json, sha256_file
 from downloader.news_fulltext import load_config
 from downloader.news_fulltext_metrics import endpoint_workload
 from downloader.news_fulltext_queue import NewsQueue, utc_now
+from downloader.news_fulltext_status import read_heartbeat_calibration
 
 
 def audit(root, registry, providers):
@@ -48,7 +49,7 @@ def audit(root, registry, providers):
             deadline = db.execute('SELECT min(due) FROM discovery WHERE provider=? '
                 'AND superseded_by_windows_json IS NULL AND ' + clause, (provider, *params)).fetchone()[0]
             published_calibration = status.get('http_capacity', {}).get('calibration') or {}
-            calibration = published_calibration.get('providers', {}).get(provider, {})
+            calibration = read_heartbeat_calibration(published_calibration.get('providers', {}).get(provider, {}))
             history = calibration.get('history', [])[-128:]
             windows, streak = [], 0
             for sample in reversed(history):

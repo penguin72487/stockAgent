@@ -43,9 +43,6 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from downloader.artifact_io import atomic_write_text  # noqa: E402
-
-from downloader.download_tw_public_data import _validated_taiex_session_dates  # noqa: E402
 from scripts.deploy_tw_day_trade_multi_basis_22_history import (  # noqa: E402
     _atomic_json,
     _json_get,
@@ -55,35 +52,10 @@ from scripts.deploy_tw_day_trade_multi_basis_22_history import (  # noqa: E402
     _visible_history_dates,
     _wait_active,
 )
-from scripts.rebuild_tw_day_trade_open_price_replay import (  # noqa: E402
-    _latest_valid_signal,
-    _resolve_source_signal_pins,
-    _sha256,
-    _source_ledger_signal_artifacts,
-    _source_ledger_signal_ids,
-)
-from scripts.run_tw_day_trade_simulation import (  # noqa: E402
-    _mode_specs,
-    _require_supported_paper_accounting,
-)
-from scripts.reload_tw_day_trade_services_if_flat import fresh as _require_fresh_receipt  # noqa: E402
-from stockagent.config import load_config  # noqa: E402
-from stockagent.data.tw_price_rules import TW_ORDER_PRICE_CONTRACT_VERSION  # noqa: E402
 from stockagent.live.market_config import (  # noqa: E402
     load_market_config,
     resolved_live_output_dir,
 )
-from stockagent.live.market_status import short_file_fingerprint, tw_stock_day_decision  # noqa: E402
-from stockagent.live.paper_validation_hash import paper_input_sha256, validation_hash_scope  # noqa: E402
-from stockagent.live.feature_source_contract import (  # noqa: E402
-    inspect_live_feature_source,
-    require_live_feature_source,
-)
-from stockagent.live.tw_day_trade_simulation import (  # noqa: E402
-    REPLAY_FILL_CONTRACT_0901_FULL_COUNTERFACTUAL,
-    REPLAY_FILL_CONTRACT_0901_MINUTE_PRICE,
-)
-
 
 TAIPEI = ZoneInfo("Asia/Taipei")
 DEFAULT_MARKET_CONFIG = Path(
@@ -101,6 +73,146 @@ DISCORD_STATUS_PATH = Path("artifacts/discord_bot/service_status.json")
 
 def _resolved(path: Path) -> Path:
     return path if path.is_absolute() else (REPO_ROOT / path).resolve()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("plan", "apply", "verify", "status"))
+    parser.add_argument("--market-config", type=Path, default=DEFAULT_MARKET_CONFIG)
+    parser.add_argument("--start-date", default=None,
+                        help="Explicit first trading day; new-mode additions default to the first receipt-verified completed session of this Taipei calendar year.")
+    parser.add_argument("--end-date", default="latest")
+    parser.add_argument("--accepted-repair-manifest", action="append", type=Path, default=[],
+                        help="Receipt-backed original/repair signal lineage, validated before planning and replay.")
+    parser.add_argument("--history-extension", action="store_true",
+                        help="Extend the earlier missing history only; retain all existing signal decisions and strategy identities.")
+    parser.add_argument("--prepared-candidate", type=Path,
+                        help="Fully rebuilt and minute-validated isolated history candidate; requires --history-extension.")
+    parser.add_argument("--add-mode", action="store_true", help="Add an independent paper mode; retain all current accounts and execution bytes.")
+    parser.add_argument("--historical-full-fill-0901", action="store_true",
+                        help="Explicit addition-only historical scenario: a full legal NAV-funded target at sourced 09:01 prices; no liquidity or broker-fill claim. Keep this flag for verify.")
+    parser.add_argument("--staged-signal-root", type=Path, help="Reuse an isolated signal root only after full checkpoint/session validation; addition only.")
+    parser.add_argument("--prepared-addition-component", type=Path,
+                        help="Reuse one independently audited new-mode replay; requires staged signals and --add-mode.")
+    parser.add_argument("--allow-provisional-addition-history", action="store_true",
+                        help="Explicitly authorize disclosed source-incomplete research history for the new mode only; never changes live execution.")
+    parser.add_argument("--recover-retained-cash-curve-gaps", action="store_true",
+                        help="Addition only: derive proven cash-only missed-session valuations and separately verify eligible opening projections; never add a trade.")
+    parser.add_argument("--recover-retained-verified-flat-gaps", action="store_true",
+                        help="Prepared addition only: repair deficient flat-boundary valuation sessions and extend verified benchmarks without changing prior executions.")
+    parser.add_argument("--provisional-opening-cost-valuation", action="append", default=[],
+                        metavar="MARKET:YYYY-MM-DD:SYMBOL",
+                        help="Explicitly authorize named retained 09:01 cost valuations only; preserve executions and disclose missing market prices.")
+    parser.add_argument("--provisional-opening-first-bar-valuation", action="append", default=[],
+                        metavar="MARKET:YYYY-MM-DD:SYMBOL",
+                        help="Authorize named retained opening valuations using later first observed bars, with original bar clocks and unchanged executions.")
+    parser.add_argument("--resume-addition-candidate", type=Path,
+                        help="Revalidate an exact failed, unpromoted additive candidate; preserve any provably unfunded aborted activation.")
+    parser.add_argument("--rebuild-resumed-addition", action="store_true",
+                        help="Preserve the failed candidate and rebuild its independent replay/curves from fresh pinned source bytes.")
+    parser.add_argument("--expected-initial-capital", type=float, default=10_000_000.0)
+    parser.add_argument(
+        "--candidate-preflight", action="store_true",
+        help="Read-only plan for a disabled independent candidate; reports blockers and never authorizes replacement apply.",
+    )
+    parser.add_argument(
+        "--expected-artifact-root", type=Path,
+        help="Require this exact training artifact after model-selector resolution; never substitute a similarly named run.",
+    )
+    parser.add_argument(
+        "--markets-dir", type=Path, default=Path("services/discord_bot/markets")
+    )
+    parser.add_argument("--live-dir", type=Path, default=DEFAULT_LIVE_DIR)
+    parser.add_argument("--tw-public-dir", type=Path, default=DEFAULT_TW_PUBLIC_DIR)
+    parser.add_argument("--operations-root", type=Path, default=DEFAULT_OPERATIONS_ROOT)
+    return parser
+
+
+def _checked_args() -> argparse.Namespace:
+    args = build_parser().parse_args()
+    if args.historical_full_fill_0901 and not args.add_mode:
+        raise ValueError("--historical-full-fill-0901 requires --add-mode; never changes live execution")
+    if args.prepared_candidate and not args.history_extension:
+        raise ValueError("--prepared-candidate requires --history-extension")
+    if args.history_extension and (args.add_mode or args.candidate_preflight or args.staged_signal_root
+                                   or args.resume_addition_candidate or args.rebuild_resumed_addition
+                                   or args.prepared_addition_component or args.allow_provisional_addition_history):
+        raise ValueError("history extension cannot be combined with strategy addition/replacement inputs")
+    if args.staged_signal_root and not args.add_mode:
+        raise ValueError("--staged-signal-root requires --add-mode")
+    if args.recover_retained_cash_curve_gaps and (not args.add_mode or args.action not in {"plan", "apply"}):
+        raise ValueError("--recover-retained-cash-curve-gaps requires additive plan/apply")
+    if args.recover_retained_verified_flat_gaps and (not args.add_mode or not args.prepared_addition_component
+            or args.recover_retained_cash_curve_gaps or args.action not in {"plan", "apply"}):
+        raise ValueError("--recover-retained-verified-flat-gaps requires prepared additive plan/apply and excludes alternate curve recovery")
+    if args.provisional_opening_cost_valuation and not (
+            args.add_mode and args.recover_retained_cash_curve_gaps and args.action in {"plan", "apply"}):
+        raise ValueError("provisional retained cost valuation requires additive cash/curve recovery plan/apply")
+    if args.provisional_opening_first_bar_valuation and not (
+            args.add_mode and args.recover_retained_cash_curve_gaps and args.action in {"plan", "apply"}):
+        raise ValueError("provisional first-bar valuation requires additive cash/curve recovery plan/apply")
+    if args.provisional_opening_cost_valuation and args.provisional_opening_first_bar_valuation:
+        raise ValueError("first-bar and cost valuation policies cannot be mixed")
+    if args.prepared_addition_component and (
+        not args.add_mode or not args.staged_signal_root or args.resume_addition_candidate
+        or args.historical_full_fill_0901 or args.action not in {"plan", "apply"}
+    ):
+        raise ValueError("--prepared-addition-component requires --add-mode and --staged-signal-root, without resume or alternate replay")
+    if args.allow_provisional_addition_history and not (args.prepared_addition_component or args.resume_addition_candidate):
+        raise ValueError("--allow-provisional-addition-history requires --prepared-addition-component or --resume-addition-candidate")
+    if args.resume_addition_candidate and (not args.add_mode or args.action not in {"plan", "apply"}):
+        raise ValueError("--resume-addition-candidate requires additive plan/apply")
+    if args.rebuild_resumed_addition and not args.resume_addition_candidate:
+        raise ValueError("--rebuild-resumed-addition requires --resume-addition-candidate")
+    if args.candidate_preflight and args.action != "plan":
+        raise ValueError("--candidate-preflight is read-only and supports plan only")
+    return args
+
+
+def _prepare_action() -> argparse.Namespace | None:
+    args = _checked_args()
+    if args.action != "status":
+        return args
+    market = load_market_config(_resolved(args.market_config)).market
+    status_path = _resolved(args.operations_root) / market / "status.json"
+    print(json.dumps(_object(status_path), ensure_ascii=False, indent=2, sort_keys=True))
+    return None
+
+
+# A durable status receipt needs only the selector and snapshot reader. Keep
+# one argument validator for all actions, before importing replay and feeds.
+_cli_args = _prepare_action() if __name__ == "__main__" else None
+if __name__ == "__main__" and _cli_args is None:
+    raise SystemExit(0)
+
+
+from downloader.artifact_io import atomic_write_text  # noqa: E402
+
+from downloader.download_tw_public_data import _validated_taiex_session_dates  # noqa: E402
+from scripts.rebuild_tw_day_trade_open_price_replay import (  # noqa: E402
+    _latest_valid_signal,
+    _resolve_source_signal_pins,
+    _sha256,
+    _source_ledger_signal_artifacts,
+    _source_ledger_signal_ids,
+)
+from scripts.run_tw_day_trade_simulation import (  # noqa: E402
+    _mode_specs,
+    _require_supported_paper_accounting,
+)
+from scripts.reload_tw_day_trade_services_if_flat import fresh as _require_fresh_receipt  # noqa: E402
+from stockagent.config import load_config  # noqa: E402
+from stockagent.data.tw_price_rules import TW_ORDER_PRICE_CONTRACT_VERSION  # noqa: E402
+from stockagent.live.market_status import short_file_fingerprint, tw_stock_day_decision  # noqa: E402
+from stockagent.live.paper_validation_hash import paper_input_sha256, validation_hash_scope  # noqa: E402
+from stockagent.live.feature_source_contract import (  # noqa: E402
+    inspect_live_feature_source,
+    require_live_feature_source,
+)
+from stockagent.live.tw_day_trade_simulation import (  # noqa: E402
+    REPLAY_FILL_CONTRACT_0901_FULL_COUNTERFACTUAL,
+    REPLAY_FILL_CONTRACT_0901_MINUTE_PRICE,
+)
 
 
 def _require_requested_artifact(
@@ -2344,59 +2456,6 @@ def _verify_current(
     }
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("plan", "apply", "verify", "status"))
-    parser.add_argument("--market-config", type=Path, default=DEFAULT_MARKET_CONFIG)
-    parser.add_argument("--start-date", default=None,
-                        help="Explicit first trading day; new-mode additions default to the first receipt-verified completed session of this Taipei calendar year.")
-    parser.add_argument("--end-date", default="latest")
-    parser.add_argument("--accepted-repair-manifest", action="append", type=Path, default=[],
-                        help="Receipt-backed original/repair signal lineage, validated before planning and replay.")
-    parser.add_argument("--history-extension", action="store_true",
-                        help="Extend the earlier missing history only; retain all existing signal decisions and strategy identities.")
-    parser.add_argument("--prepared-candidate", type=Path,
-                        help="Fully rebuilt and minute-validated isolated history candidate; requires --history-extension.")
-    parser.add_argument("--add-mode", action="store_true", help="Add an independent paper mode; retain all current accounts and execution bytes.")
-    parser.add_argument("--historical-full-fill-0901", action="store_true",
-                        help="Explicit addition-only historical scenario: a full legal NAV-funded target at sourced 09:01 prices; no liquidity or broker-fill claim. Keep this flag for verify.")
-    parser.add_argument("--staged-signal-root", type=Path, help="Reuse an isolated signal root only after full checkpoint/session validation; addition only.")
-    parser.add_argument("--prepared-addition-component", type=Path,
-                        help="Reuse one independently audited new-mode replay; requires staged signals and --add-mode.")
-    parser.add_argument("--allow-provisional-addition-history", action="store_true",
-                        help="Explicitly authorize disclosed source-incomplete research history for the new mode only; never changes live execution.")
-    parser.add_argument("--recover-retained-cash-curve-gaps", action="store_true",
-                        help="Addition only: derive proven cash-only missed-session valuations and separately verify eligible opening projections; never add a trade.")
-    parser.add_argument("--recover-retained-verified-flat-gaps", action="store_true",
-                        help="Prepared addition only: repair deficient flat-boundary valuation sessions and extend verified benchmarks without changing prior executions.")
-    parser.add_argument("--provisional-opening-cost-valuation", action="append", default=[],
-                        metavar="MARKET:YYYY-MM-DD:SYMBOL",
-                        help="Explicitly authorize named retained 09:01 cost valuations only; preserve executions and disclose missing market prices.")
-    parser.add_argument("--provisional-opening-first-bar-valuation", action="append", default=[],
-                        metavar="MARKET:YYYY-MM-DD:SYMBOL",
-                        help="Authorize named retained opening valuations using later first observed bars, with original bar clocks and unchanged executions.")
-    parser.add_argument("--resume-addition-candidate", type=Path,
-                        help="Revalidate an exact failed, unpromoted additive candidate; preserve any provably unfunded aborted activation.")
-    parser.add_argument("--rebuild-resumed-addition", action="store_true",
-                        help="Preserve the failed candidate and rebuild its independent replay/curves from fresh pinned source bytes.")
-    parser.add_argument("--expected-initial-capital", type=float, default=10_000_000.0)
-    parser.add_argument(
-        "--candidate-preflight", action="store_true",
-        help="Read-only plan for a disabled independent candidate; reports blockers and never authorizes replacement apply.",
-    )
-    parser.add_argument(
-        "--expected-artifact-root", type=Path,
-        help="Require this exact training artifact after model-selector resolution; never substitute a similarly named run.",
-    )
-    parser.add_argument(
-        "--markets-dir", type=Path, default=Path("services/discord_bot/markets")
-    )
-    parser.add_argument("--live-dir", type=Path, default=DEFAULT_LIVE_DIR)
-    parser.add_argument("--tw-public-dir", type=Path, default=DEFAULT_TW_PUBLIC_DIR)
-    parser.add_argument("--operations-root", type=Path, default=DEFAULT_OPERATIONS_ROOT)
-    return parser
-
-
 def _recover_promoted_consumers(args, plan, previous_operation):
     """Finish consumers after an accepted exchange; never replay/promote twice."""
     from stockagent.live.day_trade_maintenance import control_lease
@@ -2526,51 +2585,8 @@ def _recover_promoted_consumers(args, plan, previous_operation):
 
 
 def main() -> None:
-    args = build_parser().parse_args()
-    if args.historical_full_fill_0901 and not args.add_mode:
-        raise ValueError("--historical-full-fill-0901 requires --add-mode; never changes live execution")
-    if args.prepared_candidate and not args.history_extension:
-        raise ValueError("--prepared-candidate requires --history-extension")
-    if args.history_extension and (args.add_mode or args.candidate_preflight or args.staged_signal_root
-                                   or args.resume_addition_candidate or args.rebuild_resumed_addition
-                                   or args.prepared_addition_component or args.allow_provisional_addition_history):
-        raise ValueError("history extension cannot be combined with strategy addition/replacement inputs")
-    if args.staged_signal_root and not args.add_mode:
-        raise ValueError("--staged-signal-root requires --add-mode")
-    if args.recover_retained_cash_curve_gaps and (not args.add_mode or args.action not in {"plan", "apply"}):
-        raise ValueError("--recover-retained-cash-curve-gaps requires additive plan/apply")
-    if args.recover_retained_verified_flat_gaps and (not args.add_mode or not args.prepared_addition_component
-            or args.recover_retained_cash_curve_gaps or args.action not in {"plan", "apply"}):
-        raise ValueError("--recover-retained-verified-flat-gaps requires prepared additive plan/apply and excludes alternate curve recovery")
-    if args.provisional_opening_cost_valuation and not (
-            args.add_mode and args.recover_retained_cash_curve_gaps and args.action in {"plan", "apply"}):
-        raise ValueError("provisional retained cost valuation requires additive cash/curve recovery plan/apply")
-    if args.provisional_opening_first_bar_valuation and not (
-            args.add_mode and args.recover_retained_cash_curve_gaps and args.action in {"plan", "apply"}):
-        raise ValueError("provisional first-bar valuation requires additive cash/curve recovery plan/apply")
-    if args.provisional_opening_cost_valuation and args.provisional_opening_first_bar_valuation:
-        raise ValueError("first-bar and cost valuation policies cannot be mixed")
-    if args.prepared_addition_component and (
-        not args.add_mode or not args.staged_signal_root or args.resume_addition_candidate
-        or args.historical_full_fill_0901 or args.action not in {"plan", "apply"}
-    ):
-        raise ValueError("--prepared-addition-component requires --add-mode and --staged-signal-root, without resume or alternate replay")
-    if args.allow_provisional_addition_history and not (args.prepared_addition_component or args.resume_addition_candidate):
-        raise ValueError("--allow-provisional-addition-history requires --prepared-addition-component or --resume-addition-candidate")
-    if args.resume_addition_candidate and (not args.add_mode or args.action not in {"plan", "apply"}):
-        raise ValueError("--resume-addition-candidate requires additive plan/apply")
-    if args.rebuild_resumed_addition and not args.resume_addition_candidate:
-        raise ValueError("--rebuild-resumed-addition requires --resume-addition-candidate")
-    if args.candidate_preflight and args.action != "plan":
-        raise ValueError("--candidate-preflight is read-only and supports plan only")
-    if args.action == "status":
-        market = load_market_config(_resolved(args.market_config)).market
-        status_path = _resolved(args.operations_root) / market / "status.json"
-        print(
-            json.dumps(
-                _object(status_path), ensure_ascii=False, indent=2, sort_keys=True
-            )
-        )
+    args = _cli_args or _prepare_action()
+    if args is None:
         return
     plan = _build_plan(args)
     if args.action == "plan":

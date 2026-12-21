@@ -518,13 +518,9 @@ run_fintech_python() {{
     assert 'remaining work and timer state are unchanged' in result.stdout
 
 
-@pytest.mark.parametrize(('calendar', 'short_runway', 'reset_ok'), [
-    ('session', False, True), ('session', False, False), ('session', True, True),
-    ('holiday', False, True), ('failed', False, True),
-])
-def test_preopen_started_before_reset_uses_session_runway_and_confirms_midpass(
-        tmp_path, calendar, short_runway, reset_ok):
-    """A 07:59 timer pass cannot silently ignore the opening or the 08:00 reset."""
+@pytest.mark.parametrize(("short_runway","reset_ok"), [(False,True),(False,False),(True,True),(True,False)])
+def test_finlab_reset_remains_required_without_opening_delay(tmp_path,short_runway,reset_ok):
+    """Check mid-batch reset and initial startup within the old protected interval."""
     import subprocess
     import sys
 
@@ -553,12 +549,6 @@ run_fintech_python() {{
   esac
 }}
 ''')
-    calendar_results = {
-        'session': 'print(\'{"stock_session":true}\')\n',
-        'holiday': 'import sys\nprint(\'{"stock_session":false}\')\nsys.exit(1)\n',
-        'failed': 'import sys\nprint("unexpected error", file=sys.stderr)\nsys.exit(1)\n',
-    }
-    (scripts / 'check_outside_tw_opening_resource_window.py').write_text(calendar_results[calendar])
     (scripts / 'download_finlab_history.py').write_text('''
 import sys
 from pathlib import Path
@@ -577,19 +567,12 @@ sys.exit(RESULT)
            'FINLAB_SYNC_MAX_BATCHES': '2', 'FINLAB_SYNC_BATCH_SIZE': '4'}
     result = subprocess.run(['bash', str(root / 'scripts/run_finlab_refresh.sh')], cwd=tmp_path,
                             env=env, capture_output=True, text=True, timeout=20)
-    assert result.returncode == (75 if calendar == 'failed' else 0), result.stdout + result.stderr
+    assert result.returncode == 0, result.stdout + result.stderr
     order = (tmp_path / 'work-order').read_text().splitlines()
-    if calendar == 'session' and short_runway:
-        assert order == ['capacity']
-        assert 'pre-open runway ended' in result.stdout
-    elif calendar == 'session':
-        assert order == (['capacity', 'general:1', 'reset', 'general:1'] if reset_ok
-                         else ['capacity', 'general:1', 'reset'])
-    elif calendar == 'holiday':
-        assert order == ['capacity', 'general:4', 'reset', 'general:4']
+    if short_runway:
+        assert order == (['capacity', 'reset', 'general:4', 'general:4'] if reset_ok else ['capacity', 'reset'])
     else:
-        assert order == ['capacity']
-        assert 'session calendar check failed' in result.stderr
+        assert order == (['capacity', 'general:4', 'reset', 'general:4'] if reset_ok else ['capacity', 'general:4', 'reset'])
 
 
 @pytest.mark.parametrize(('batches', 'batch_size'), [('9', '1'), ('1', '17'), ('0', '1')])

@@ -175,6 +175,7 @@ REPLAY_FULL_COUNTERFACTUAL_CONTRACTS: Final[frozenset[str]] = frozenset({
     LEGACY_REPLAY_FILL_CONTRACT_0901_FULL_COUNTERFACTUAL,
     REPLAY_FILL_CONTRACT_0901_FULL_COUNTERFACTUAL,
 })
+PAPER_DAY_BRACKET: Final[str] = "paper_one_tick_lmt_touch_depth_strict_cross_full_no_reentry_v1"
 HISTORICAL_BRACKET_FULL_CROSS_CONTRACT: Final[str] = (
     "historical_bracket_full_on_strict_observed_cross_paper_assumption_v1"
 )
@@ -304,6 +305,21 @@ INTERRUPTED_TARGETS_REPLAY_CONTRACT = "post_interruption_committed_targets_minut
 INTERRUPTED_MINUTE_REPLAY_CONTRACTS = frozenset({
     "post_interruption_retained_inventory_minute_replay_v1", INTERRUPTED_TARGETS_REPLAY_CONTRACT,
 })
+
+
+def _unbounded_paper_etf(mode: Mapping[str, Any], position: Mapping[str, Any]) -> bool:
+    """Skip synthetic limits only for replay positions with affirmative instrument evidence."""
+    sym = str(position.get("symbol") or "")
+    return bool(
+        mode.get("paper_day_bracket") == PAPER_DAY_BRACKET
+        and mode.get("simulation_replay") and mode.get("counterfactual_open_replay")
+        and mode.get("historical_minute_valuation")
+        and ((len(sym) == 6 and sym.startswith("00") and sym.endswith("U")
+              and sym[:5].isascii() and sym[:5].isdigit())
+             or (sym in mode.get("replay_foreign_etf_listings", {})
+                 and mode["replay_foreign_etf_listings"][sym] <= str(mode.get("session_date") or "")))
+        and (position.get("security_type") or classify_tw_stock_or_etf(sym)) == "etf"
+    )
 
 
 def _completed_minute_replay_quote(
@@ -5637,7 +5653,15 @@ class TwDayTradeSimulationEngine:
             self._event("signal_commit_started", recorded_at=observed,
                 market=spec.market, session_date=observed.date().isoformat(), signal_id=signal_id)
 
+        if mode.get("session_date") != observed.date().isoformat():
+            for field in ("bracket_exit_locks", "bracket_depth_used", "paper_strict_cross_count"):
+                mode.pop(field, None)
         mode["session_date"] = observed.date().isoformat()
+        if spec.price_limit_offset_ticks == 1 and (
+                spec.signal_update_policy == SIGNAL_UPDATE_PROGRESSIVE or getattr(self, "_paper_year_replay", False)):
+            mode["paper_day_bracket"] = PAPER_DAY_BRACKET
+        else:
+            mode.pop("paper_day_bracket", None)
         if spec.research_short_limit_up_close_penalty_rate or "research_short_limit_up_close_penalty_rate" in mode:
             mode["research_short_limit_up_close_penalty_rate"] = float(spec.research_short_limit_up_close_penalty_rate)
         if replay_continuation_origin is not None:
@@ -5854,6 +5878,18 @@ class TwDayTradeSimulationEngine:
             for row in signal_rows
             if str(row.get("symbol") or "")
         ]
+        if mode.get("paper_day_bracket") == PAPER_DAY_BRACKET:
+            if progressive_revision:
+                for held in mode["positions"].values():
+                    symbol = held["symbol"]
+                    if int(held.get("signed_shares") or 0):
+                        self._paper_bracket(held, mode, quotes.get(symbol) or {}, observed,
+                                            ledger_rows=(order_records, fill_records))
+                    elif (str(held.get("last_exit_at") or "")[:10] == mode["session_date"]
+                          and str(held.get("exit_reason") or "").startswith(("take_profit", "stop_loss"))):
+                        self._session_lock(mode, symbol, observed, held["exit_reason"])
+            for plan in plans:
+                self._guard_paper_entry(mode, plan, plan["quote"], observed)
         if margin_rebalance or progressive_revision:
             plans = self._reconcile_margin_targets(
                 mode, plans, quotes=quotes, spec=spec, signal_at=signal_at,
@@ -7986,6 +8022,11 @@ class TwDayTradeSimulationEngine:
                 if mode.get("ledger_state_divergence"):
                     continue
                 self._convert_residual_to_carry(market, mode, quotes, observed)
+            if mode.get("paper_day_bracket") == PAPER_DAY_BRACKET:
+                for symbol, pending in (mode.get("pending_entry_orders") or {}).items():
+                    if pending.get("status") in ("working", "waiting_source"):
+                        self._guard_paper_entry(mode, dict(pending.get("position") or {}, symbol=symbol),
+                                                quotes.get(symbol) or {}, observed)
             self._retry_revision_reduction_orders(mode, quotes, observed)
             self._retry_entry_orders(mode, quotes, observed)
             self._mark_mode(
@@ -8002,6 +8043,163 @@ class TwDayTradeSimulationEngine:
         if persist:
             self._persist(observed)
 
+    @staticmethod
+    def _session_lock(mode, symbol, now, reason):
+        locks = mode.setdefault("bracket_exit_locks", {})
+        locks.setdefault(symbol, {"at": now.isoformat(), "reason": reason})
+        mode.setdefault("signal_inventory_targets", {})[symbol] = 0
+        for key in ("pending_entry_orders", "pending_reduction_orders"):
+            order = (mode.get(key) or {}).get(symbol)
+            if order and order.get("status") in ("working", "waiting_source"):
+                order.update(status="cancelled", reason="session_bracket_exit_locked",
+                             cancelled_at=now.isoformat())
+        mode["pending_entry_source_count"] = sum(
+            order.get("status") == "waiting_source" for order in (mode.get("pending_entry_orders") or {}).values())
+        mode["pending_reduction_shares"] = sum(
+            int(order.get("remaining_shares") or 0)
+            for order in (mode.get("pending_reduction_orders") or {}).values() if order.get("status") == "working")
+        mode["pending_entry_shares"] = sum(
+            int(order.get("remaining_shares") or 0)
+            for order in (mode.get("pending_entry_orders") or {}).values()
+            if order.get("status") == "working")
+
+    @staticmethod
+    def _paper_last(quote, now, opened=None):
+        # Bid or ask movement alone never proves a trade through a resting order.
+        if quote.get("trade_simtrade") is True or quote.get("simtrade") is not False:
+            return None
+        at = _parse_timestamp(quote.get("exchange_match_at") or quote.get("trade_quote_at")
+                              or quote.get("exchange_quote_at") or quote.get("book_exchange_at")
+                              or quote.get("quote_at"))
+        if (at is None or at.date() != now.date() or not 0 <= (now - at).total_seconds() <= 10
+                or (opened and at <= opened) or at.time() < LIVE_ENTRY_GATE):
+            return None
+        last = _finite(quote.get("last"))
+        return last if last and last > 0 else None
+
+    def _paper_bracket(self, position, mode, quote, now, *, historical=False,
+                       allow_take_profit=True, ledger_rows=None):
+        """A paper crossing is an explicit assumption. A touch must share capacity."""
+        signed = int(position.get("signed_shares") or 0)
+        symbol = str(position["symbol"])
+        if (not signed or mode.get("session_date") != now.date().isoformat()
+                or mode.get("paper_day_bracket") != PAPER_DAY_BRACKET
+                or position.get("bracket_prices_current") is False
+                or str(position.get("share_replacement_halted_until") or "") > now.date().isoformat()
+                or quote.get("symbol") not in (None, symbol)):
+            return
+        opened = _parse_timestamp(position.get("entry_at"))
+        if (opened and now <= opened) or not (
+            _completed_minute_replay_quote(mode, quote, now) if historical
+            else self._fresh_regular_quote(quote, now)
+        ):
+            position["exit_quote_status"] = "waiting_fresh_non_trial_quote"
+            return
+        if historical and _unbounded_paper_etf(mode, position):
+            position["bracket_policy"] = "foreign_etf_no_daily_limit"
+            return
+        long = signed > 0
+        low_limit, high_limit = _finite(position.get("lower_limit")), _finite(position.get("upper_limit"))
+        take, stop = _finite(position.get("take_profit_price")), _finite(position.get("stop_trigger_price"))
+        if not (low_limit and high_limit and stop and take and
+                low_limit < (stop if long else take) < (take if long else stop) < high_limit):
+            position["exit_quote_status"] = "invalid_execution_price_limits"
+            return
+        executable = _finite(quote.get("bid" if long else "ask"))
+        if historical:
+            low, high = float(quote["historical_bar_low"]), float(quote["historical_bar_high"])
+            if opened and opened > now - timedelta(minutes=1):
+                return  # Unordered high/low may predate this position.
+        else:
+            low = high = self._paper_last(quote, now, opened)
+        if low is not None and not low_limit <= low <= high <= high_limit:
+            return
+        if executable is not None and not low_limit <= executable <= high_limit:
+            executable = None
+        adverse = (low if long else high)
+        favorable = (high if long else low)
+        stopping = bool(position.get("stop_triggered_at") or
+            (adverse is not None and (adverse <= stop if long else adverse >= stop)) or
+            (executable is not None and (executable <= stop if long else executable >= stop)))
+        if not stopping and not (allow_take_profit and (
+            (favorable is not None and (favorable >= take if long else favorable <= take)) or
+            (executable is not None and (executable >= take if long else executable <= take)))):
+            return
+        kind = "stop_loss" if stopping else "take_profit"
+        price = stop if stopping else take
+        through = ((adverse is not None and (adverse < stop if long else adverse > stop))
+                   if stopping else (favorable is not None and (favorable > take if long else favorable < take)))
+        self._session_lock(mode, symbol, now, kind)
+        if stopping:
+            position.setdefault("stop_triggered_at", now.isoformat())
+            position["stop_order_status"] = "triggered_waiting_liquidity"
+        lot = int(position.get("lot_size") or 1000)
+        remaining = abs(signed)
+        if through:
+            quantity = remaining
+        else:
+            # A stop can stay pending. A book below a sell limit cannot fill it.
+            if historical:
+                if not low <= price <= high:
+                    return
+                available = dict(quote, minute_volume_lots=quote["observed_minute_volume_lots"])
+                capacity = _minute_kbar_capacity_shares(available, lot_size=lot)
+                displayed = capacity
+            else:
+                if executable is None or (executable < price if long else executable > price):
+                    return
+                displayed = _top_book_capacity_shares(quote, transaction_side="sell" if long else "buy", lot_size=lot)
+                capacity = _minute_kbar_capacity_shares(quote, lot_size=lot)
+            received = _parse_timestamp(quote.get("quote_at"))
+            if received is None:
+                return
+            key = str(quote.get("capacity_bucket") or f"{now.date()}:{received.strftime('%H:%M')}:{symbol}")
+            if now.time() < FIRST_MINUTE_EXECUTION_TIME:
+                key += received.isoformat()
+                capacity = displayed
+            used = mode.setdefault("margin_exit_capacity_used", {})
+            depth = mode.setdefault("bracket_depth_used", {})
+            clock = str(quote.get("book_exchange_at") or quote.get("exchange_quote_at") or quote["quote_at"])
+            previous = depth.get(symbol, {})
+            taken = int(previous.get("shares", 0)) if previous.get("at") == clock else 0
+            quantity = min(remaining, displayed - taken, capacity - int(used.get(key, 0)))
+            if quantity <= 0:
+                return
+            depth[symbol] = {"at": clock, "shares": taken + quantity}
+            used[key] = int(used.get(key, 0)) + quantity
+        evidence = dict(contract=PAPER_DAY_BRACKET, symbol=symbol, bracket=kind,
+                        strict_cross=through, trigger_price=price, trade_low=low, trade_high=high,
+                        historical=historical, simulation_only=True, exchange_fill=False, broker_fill=False)
+        proof = dict(quote, fill_contract=PAPER_DAY_BRACKET, bracket_cross_evidence=evidence,
+                     depth_assumption=("strict_cross_full_residual_simulation_only" if through else
+                                       "touch_observed_minute_participation" if historical else "touch_limited_by_executable_depth"))
+        if self._broker_first_active(mode, now):
+            # The existing simulation owner alone can settle board lots. Never
+            # write a local assumed fill on top of an unresolved simulator order.
+            if quantity % 1000 == 0:
+                self._stage_broker_first_order(mode, position, phase=kind, quantity=quantity,
+                    now=now, reason=kind + "_inside_daily_limit_1_tick", price_type="LMT",
+                    order_type="IOC", limit=price, local_price=price,
+                    source=PAPER_DAY_BRACKET + ("_cross" if through else "_touch"))
+                return
+        self._book_position_close(position, mode, price=price, quote=proof, now=now,
+            reason=kind + "_inside_daily_limit_1_tick", order_type="LMT",
+            quantity=quantity, ledger_rows=ledger_rows)
+        position["bracket_cross_evidence"] = evidence
+        if through:
+            mode["paper_strict_cross_count"] = int(mode.get("paper_strict_cross_count") or 0) + 1
+
+    def _guard_paper_entry(self, mode, plan, quote, now):
+        symbol = str(plan["symbol"])
+        if self._fresh_regular_quote(quote, now):
+            last = self._paper_last(quote, now)
+            lower, upper = _finite(plan.get("lower") or plan.get("lower_limit")), _finite(plan.get("upper") or plan.get("upper_limit"))
+            if last is not None and lower and upper and lower < upper and last in (upper, lower):
+                self._session_lock(mode, symbol, now, "daily_limit")
+        if symbol in mode.get("bracket_exit_locks", {}):
+            plan.update(status="blocked", reason="session_bracket_exit_locked", requested_shares=0,
+                        filled_shares=0, target_signed_shares=0)
+
     def _apply_bracket(
         self,
         position: dict[str, Any],
@@ -8013,6 +8211,10 @@ class TwDayTradeSimulationEngine:
         if position.get("bracket_prices_current") is False:
             return
         if signed == 0:
+            return
+        if mode.get("paper_day_bracket") == PAPER_DAY_BRACKET:
+            self._paper_bracket(position, mode, quote, now, historical=bool(quote.get("historical_minute_valuation")),
+                                allow_take_profit=now.time() < EXIT_LIMIT_TIME)
             return
         strict = mode.get("intraday_contract") == STRICT_INTRADAY_CONTRACT
         if strict and not (self._fresh_regular_quote(quote, now) or _completed_minute_replay_quote(mode, quote, now)):
@@ -9895,6 +10097,8 @@ class TwDayTradeSimulationEngine:
                 holdings.setdefault(p["symbol"], []).append(p)
         nav = float(mode["session_sizing_nav_twd"])
         for symbol, lots in holdings.items():
+            if mode.get("paper_day_bracket") == PAPER_DAY_BRACKET and symbol in mode.get("bracket_exit_locks", {}):
+                continue
             quote = quotes.get(symbol) or {}
             plan = by_symbol.get(symbol)
             if plan is None:
@@ -10195,7 +10399,8 @@ class TwDayTradeSimulationEngine:
                 position["exit_quote_status"] = "waiting_fresh_non_trial_quote"
                 return
             lower, upper = _finite(position.get("lower_limit")), _finite(position.get("upper_limit"))
-            if lower is None or upper is None or not lower <= price <= upper:
+            uncapped_bar = replay_quote and _unbounded_paper_etf(mode, position)
+            if not (price > 0 and (uncapped_bar or (lower is not None and upper is not None and lower <= price <= upper))):
                 position["exit_quote_status"] = "invalid_execution_price_limits"
                 return
             if replay_quote and not float(quote["historical_bar_low"]) <= price <= float(quote["historical_bar_high"]):
@@ -10412,6 +10617,9 @@ class TwDayTradeSimulationEngine:
             common.update(recorded_at=_iso(self._publication_clock() if self._publication_clock else _now_taipei()),
                 effective_at=ledger_stamp, historical_execution_continuation=dict(continuation),
                 simulation_replay=True, broker_fill=False, exchange_fill=False)
+        if quote.get("fill_contract") == PAPER_DAY_BRACKET:
+            common.update(bracket_cross_evidence=dict(quote["bracket_cross_evidence"]),
+                          broker_fill=False, exchange_fill=False)
         append_order = self._order if ledger_rows is None else ledger_rows[0].append
         append_fill = self._fill if ledger_rows is None else ledger_rows[1].append
         append_order(

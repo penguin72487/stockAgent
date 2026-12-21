@@ -555,6 +555,15 @@ def _insert(connection: sqlite3.Connection, dataset: str, identifier: str, day: 
     return bool(inserted)
 
 
+def _partition_counts(connection, statement, params):
+    # The scheduled WAL reader can prove known-empty ranges and return
+    # counts in disjoint identifier batches. Ordinary readers use one query.
+    grouped = getattr(connection, 'partition_counts', None)
+    if grouped is not None:
+        return grouped(statement, params)
+    return connection.execute(statement + ' GROUP BY t.partition', params)
+
+
 def frontier_status(connection: sqlite3.Connection, now: datetime | None = None) -> dict[str, dict[str, Any]]:
     if not connection.execute("SELECT 1 FROM sqlite_master WHERE name='finmind_source_frontiers'").fetchone():
         return {}
@@ -625,24 +634,24 @@ def frontier_status(connection: sqlite3.Connection, now: datetime | None = None)
             # Targeted/legacy downloads can precede the lazy cursor. They are
             # queue work already, not another unseeded request. Group by date
             # to apply the same compact closure set without an ID x day grid.
-            for partition, queued in connection.execute(
-                "SELECT t.partition,COUNT(*) FROM tasks t JOIN finmind_source_frontiers f "
+            for partition, queued in _partition_counts(connection,
+                "SELECT t.partition,COUNT(*) FROM finmind_source_frontiers f CROSS JOIN tasks t "
                 'ON f.dataset=t.dataset AND f.data_id=t.data_id '
                 # Both bounds must depend on the outer frontier row. Using
                 # t.data_id here prevents SQLite from seeking the lower date
                 # bound of the existing (dataset,data_id,partition) index.
                 "WHERE f.dataset=? AND f.older_than IS NOT NULL "
                 "AND t.partition BETWEEN CASE WHEN f.dataset='TaiwanStockKBar' "
-                f"AND f.data_id='TAIEX' THEN '2005-01-03' ELSE ? END AND f.older_than{task_identity_clause} GROUP BY t.partition",
+                f"AND f.data_id='TAIEX' THEN '2005-01-03' ELSE ? END AND f.older_than{task_identity_clause}",
                 (dataset, spec.first.isoformat())):
                 day = date.fromisoformat(partition)
                 if not closures.count(dataset, day, day):
                     materialized_history += queued
             if now is not None:
-                for partition, queued in connection.execute(
-                    'SELECT t.partition,COUNT(*) FROM tasks t JOIN finmind_source_frontiers f '
+                for partition, queued in _partition_counts(connection,
+                    'SELECT t.partition,COUNT(*) FROM finmind_source_frontiers f CROSS JOIN tasks t '
                     'ON f.dataset=t.dataset AND f.data_id=t.data_id '
-                    f'WHERE t.dataset=?{task_forward_filter} AND t.partition>f.newer_than AND t.partition<=? GROUP BY t.partition',
+                    f'WHERE f.dataset=?{task_forward_filter} AND t.partition>f.newer_than AND t.partition<=?',
                     (dataset, anchor.isoformat())):
                     day = date.fromisoformat(partition)
                     if not closures.count(dataset, day, day):

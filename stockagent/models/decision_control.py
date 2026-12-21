@@ -28,12 +28,40 @@ RISK_CONTRACT = dict(abi="state_rms_reachable_v2", gross_rms_budget=.02, floor=.
                      unobserved=.10, tilt=.5, units="prior_log_rms_per_margin",
                      pressure="eligible_prior_mean_tanh_v1")
 DIRECTIONS = {"state_risk": 0, "state_trend": 1, "state_reversal": -1}
+COMPOSITION = dict(abi="state_compose_v2", components=["mean", "residual", "interaction", "zero_target"],
+                   router="per_instrument_softmax_shared_across_horizons", allocation="single_account_prox",
+                   normalization="eligible_conditional_rms_before_abstention", rms_floor=.05)
 
 
 def control_contract(mode):
+    if mode == "state_compose":
+        return dict(CONTRACT, **COMPOSITION)
     if mode == "state_control":
         return dict(CONTRACT)
     return dict(CONTRACT, allocation={**RISK_CONTRACT, "direction": DIRECTIONS[mode]})
+
+
+def compose_signals(values, logits, mask):
+    """Mix signed proposals before the one risk and inventory solve.
+
+    The first and second halves are separate learned coordinates. Only today's
+    eligible instruments enter a reduction. A zero target can reduce existing
+    exposure, so it is deliberately distinct from a hold instruction.
+    """
+    valid = mask.unsqueeze(-1)
+    z = values.masked_fill(~valid, 0.)
+    mean = z.sum(1, keepdim=True) / valid.sum(1, keepdim=True).clamp_min(1)
+    level, regime = mean.chunk(2, dim=-1)
+    relative, sensitivity = (z - mean).chunk(2, dim=-1)
+    weights = logits.masked_fill(~valid, 0.).softmax(-1)
+    mixed = (weights[..., :1] * level + weights[..., 1:2] * relative
+             + weights[..., 2:3] * sensitivity * regime.tanh())
+    # Solve for direction on the active simplex first. Scaling a mixture
+    # containing the zero vote would cancel the learned decision to abstain.
+    active = weights[..., :3].sum(-1, keepdim=True)
+    conditional = mixed.masked_fill(~valid, 0.) / active.clamp_min(1.e-7)
+    energy = conditional.square().sum(1, keepdim=True) / valid.sum(1, keepdim=True).clamp_min(1)
+    return active * (conditional * torch.rsqrt(energy + COMPOSITION["rms_floor"]**2)).tanh()
 
 
 def risk_limits(shares, center, band, budget, features, mask, direction):
@@ -122,7 +150,7 @@ class DecisionControl(nn.Module):
     """A shared stock state and a dated, permutation-equivariant contract readout."""
     def __init__(self, width, *, futures, references=False, mode="state_control"):
         super().__init__()
-        if mode != "state_control" and (not futures or mode not in DIRECTIONS):
+        if mode not in ("state_control", "state_compose") and (not futures or mode not in DIRECTIONS):
             raise ValueError("risk allocation requires the futures controller")
         self.allocation = mode
         self.futures = futures
@@ -132,8 +160,12 @@ class DecisionControl(nn.Module):
         if futures:
             # prior market fields except product ID, log margin terms, RMS, fraction, references
             self.contract = nn.Linear(NATIVE-1+5+self.extra, width, bias=False)
+        outputs = 6 if futures else 4
+        if mode == "state_compose":
+            # Cash uses three planning outputs, futures four including inertia.
+            outputs = 12 if futures else 9
         self.readout = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, width),
-                                     nn.SiLU(), nn.Linear(width, 6 if futures else 4))
+                                     nn.SiLU(), nn.Linear(width, outputs))
         with torch.no_grad():
             self.budget.bias.fill_(-math.log(3.) if futures else math.log(4.))
 
@@ -167,8 +199,15 @@ class DecisionControl(nn.Module):
             if self.futures:
                 x, mask, im, cost = self._contracts(x, mask, context)
             raw = self.readout(x + self.context(market)[:, None])
-            strength, loading, bias, width = raw[..., :4].unbind(-1)
-            signals = raw[..., 4:6] if self.futures else strength.unsqueeze(-1)
+            if self.allocation == "state_compose":
+                signals = compose_signals(raw[..., 4 if self.futures else 3:-4], raw[..., -4:], mask)
+                if self.futures:
+                    strength, loading, bias, width = raw[..., :4].unbind(-1)
+                else:
+                    loading, bias, width = raw[..., :3].unbind(-1)
+            else:
+                strength, loading, bias, width = raw[..., :4].unbind(-1)
+                signals = raw[..., 4:6] if self.futures else strength.unsqueeze(-1)
             # One latent common risk. Separate signal direction and concentration.
             scale = 1. if temperature is None else temperature
             target = risk_targets(signals, loading, mask) / scale
@@ -186,7 +225,7 @@ class DecisionControl(nn.Module):
                 # by the ledger. It and inertia use no realized fill information.
                 center, band = plan(target[..., 0], target[..., 1],
                                     F.softplus(strength), F.softplus(width) * cost * 10.)
-                if self.allocation == "state_control":
+                if self.allocation in ("state_control", "state_compose"):
                     cap = shares.masked_fill(~mask, 0.) * budget
                     center, band = center * cap, band * cap
                 else:

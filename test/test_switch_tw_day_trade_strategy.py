@@ -3,11 +3,33 @@ from __future__ import annotations
 import json
 from datetime import date, datetime
 from pathlib import Path
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
 
 from scripts import switch_tw_day_trade_strategy as strategy_switch
+
+
+def test_status_cli_reads_original_receipt_without_loading_replay(tmp_path):
+    config = tmp_path / "alias.yaml"
+    config.write_text("market: independent_paper\nlabel: Paper\nconfig_path: test.yaml\n")
+    operation = tmp_path / "independent_paper"
+    operation.mkdir()
+    status = operation / "status.json"
+    payload = {"status": "complete_with_data_gaps", "text": "有缺口", "promotion_completed": True}
+    status.write_text(json.dumps(payload))
+    args = [sys.executable, "-X", "importtime", strategy_switch.__file__, "status",
+            "--market-config", str(config), "--operations-root", str(tmp_path)]
+    child = subprocess.run(args, capture_output=True, text=True, check=True)
+    assert child.stdout == json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    for module in ("download_tw_public_data", "run_tw_day_trade_simulation",
+                   "rebuild_tw_day_trade_open_price_replay", "tw_day_trade_simulation"):
+        assert module not in child.stderr
+    invalid = subprocess.run([*args, "--candidate-preflight"], capture_output=True, text=True)
+    assert invalid.returncode and not invalid.stdout and "supports plan only" in invalid.stderr
+    assert list(operation.iterdir()) == [status] and json.loads(status.read_text()) == payload
 
 
 @pytest.mark.parametrize("version,expected", [
