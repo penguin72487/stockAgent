@@ -16,6 +16,9 @@ from stockagent.data_sync.desync_snapshots import SnapshotError
 SOURCE = Path(__file__).with_name('workspace_identity_probe.cs')
 DESCRIPTOR = Path('/var/lib/stockagent/workspace-volume/native-identity-probe.json')
 CONTRACT = 'stockagent_readonly_native_workspace_probe_v1'
+STREAM_SOURCE = SOURCE.with_name('workspace_identity_stream.cs')
+STREAM_DESCRIPTOR = DESCRIPTOR.with_name('native-identity-stream.json')
+STREAM_CONTRACT = 'stockagent_readonly_native_workspace_stream_v1'
 _SUCCESSFUL_BRIDGE = None
 
 
@@ -37,6 +40,20 @@ def _signature(path):
 
 
 def read_identity(configuration, *, descriptor=DESCRIPTOR):
+    from stockagent.data_sync import workspace_identity_session as session
+    if descriptor == DESCRIPTOR and getattr(session, 'stream_enabled', lambda: False)():
+        try:
+            result = _checked_identity(configuration, STREAM_DESCRIPTOR, stream=True)
+            if result is not None:
+                return result
+        except (OSError, ValueError, KeyError, TypeError, SnapshotError, subprocess.SubprocessError):
+            # Optional transport failure cannot replace a fresh measurement.
+            # Re-enter the independent v1 binding, never use a cached answer.
+            pass
+    return _checked_identity(configuration, descriptor, stream=False)
+
+
+def _checked_identity(configuration, descriptor, *, stream):
     global _SUCCESSFUL_BRIDGE
     if not descriptor.exists() and not descriptor.is_symlink():
         return None  # Original fixed PowerShell probe remains the default.
@@ -45,7 +62,9 @@ def read_identity(configuration, *, descriptor=DESCRIPTOR):
     if info.st_uid != os.geteuid() or info.st_mode & 0o077 or info.st_size > 8192:
         raise SnapshotError('native probe descriptor ownership/mode differs')
     value = json.loads(descriptor.read_bytes())
-    if value.get('contract') != CONTRACT or value.get('source_sha256') != _sha(SOURCE):
+    source = STREAM_SOURCE if stream else SOURCE
+    expected = STREAM_CONTRACT if stream else CONTRACT
+    if not isinstance(value, dict) or value.get('contract') != expected or value.get('source_sha256') != _sha(source):
         raise SnapshotError('native probe source identity differs')
     executable = Path(value['executable'])
     if (not executable.is_absolute() or not re.fullmatch(r'probe-[0-9a-f]{32}\.exe', executable.name)
@@ -58,12 +77,15 @@ def read_identity(configuration, *, descriptor=DESCRIPTOR):
     from stockagent.data_sync import workspace_identity_session
     from stockagent.data_sync.windows_cold_io import _interop_socket
 
-    observed = workspace_identity_session.sample(executable, generation, configuration.get('distribution'))
+    observed = workspace_identity_session.sample(executable, generation, configuration.get('distribution'),
+                                                 **({'stream': True} if stream else {}))
     signature = None
+    if observed is None and stream:
+        return None  # v1 owns the one-shot fallback and its own descriptor.
     if observed is None:
         observed, signature = _read_one_shot(executable, configuration['distribution'])
     if (_signature(executable) != generation or _sha(executable) != value['executable_sha256']
-            or _signature(descriptor) != before):
+            or _signature(descriptor) != before or (stream and _sha(source) != value['source_sha256'])):
         raise SnapshotError('native probe changed during execution')
     if signature is not None and _interop_socket(signature[0]) == signature:
         _SUCCESSFUL_BRIDGE = signature, time.monotonic()

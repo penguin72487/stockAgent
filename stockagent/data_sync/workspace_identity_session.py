@@ -20,6 +20,7 @@ _MAX_FRAME = 64 * 1024
 _TIMEOUT = 12
 _LOCK = threading.Lock()
 _enabled = False
+_stream_enabled = False
 _session = None
 _retry_at = 0.0
 
@@ -41,7 +42,7 @@ while ($null -ne ($line=[Console]::ReadLine())) {
 
 
 class _Session:
-    def __init__(self, executable: Path, generation: tuple):
+    def __init__(self, executable: Path, generation: tuple, *, stream=False):
         from stockagent.data_sync.windows_cold_io import (
             POWERSHELL, _interop_socket, _windows_process_environment,
         )
@@ -54,8 +55,9 @@ class _Session:
         self.bridge = _interop_socket((environment or {}).get('WSL_INTEROP'))
         if not native or self.bridge is None:
             raise SnapshotError('workspace_capacity_session_unqualified')
-        command = [POWERSHELL, '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand',
-                   base64.b64encode(_SCRIPT.encode('utf-16le')).decode('ascii')]
+        command = ([str(executable), '--session'] if stream else [
+            POWERSHELL, '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand',
+            base64.b64encode(_SCRIPT.encode('utf-16le')).decode('ascii')])
         self.process = subprocess.Popen(command, env=environment, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
         try:
@@ -116,10 +118,21 @@ def enable():
     _enabled = True
 
 
-def sample(executable, generation, distribution):
+def enable_stream():
+    """Only an opted-in owner can use the separately enrolled streaming probe."""
+    global _stream_enabled
+    enable()
+    _stream_enabled = True
+
+
+def stream_enabled():
+    return _enabled and _stream_enabled
+
+
+def sample(executable, generation, distribution, *, stream=False):
     """Return a new nonce-bound observation, or yield to the original probe."""
     global _session, _retry_at
-    if not _enabled:
+    if not _enabled or (stream and not _stream_enabled):
         return None
     with _LOCK:
         if time.monotonic() < _retry_at:
@@ -128,7 +141,8 @@ def sample(executable, generation, distribution):
             if _session is not None and _session.identity != (executable, generation):
                 _close()
             if _session is None:
-                _session = _Session(executable, generation)
+                _session = (_Session(executable, generation, stream=True) if stream
+                            else _Session(executable, generation))
             return _session.sample(distribution)
         except (OSError, ValueError, SnapshotError, subprocess.SubprocessError):
             _close()
@@ -157,6 +171,7 @@ def close():
 
 
 def disable():
-    global _enabled
+    global _enabled, _stream_enabled
+    _stream_enabled = False
     _enabled = False
     close()
