@@ -1949,6 +1949,14 @@
     const active = !stale && job.state === "running" && Date.now() - Date.parse(stamp) <= (late ? 1800000 : 300000);
     const eta = active && Number.isInteger(job.eta_minutes) && job.eta_minutes > 0;
     const notes = {
+      restoring: "新訊號封存已讀回。原帳復原驗證中，尚待正式讀者接手。",
+      handover: "原帳獨立復原已過。待核對切換前新增事件、正式服務與讀者。",
+      recovery_review: "原帳復原程序已退出或進度逾時，須核對最後收據。暫停估時。",
+      blocked_delta: "收盤驗收已完成，440 筆原持倉或期間新增紀錄仍待核對。",
+      stopped: "自動續算或獨立核帳中止。保留最後封口，待核對。",
+      price_wait: "等待 12 月官方限價證據。補件核可後由原程序接續，等待時間另計。",
+
+      checking: "44 日已封口，正在核對八組帳戶從年初至期末的收支。",
       review: "收盤或獨立對帳有待確認，暫停估時。",
       next: "前段已封口，後段等待相依核對或接續。",
       final: "八組均待最後對帳和讀者驗收。",
@@ -1956,16 +1964,21 @@
       inactive: "原重算程序已退出，需檢查最後收盤收據。",
       audit: "獨立核帳未接上，核對後才能採用。"
     };
-    const note = active ? (eta ? "依續算均速，" + (late ? "後段" : "前 190 日") + "約再 " + number(job.eta_minutes) + " 分鐘。"
+    const note = active ? (eta ? "依剩餘訊號量和每日固定耗時估計，" + (late ? "後段" : "前 190 日") + "約再 " + number(job.eta_minutes) + " 分鐘。"
                                 : "樣本累積中，暫無估時。") : notes[job.state] || "進度觀測逾時，暫停估時。";
-    const issue = "沿用前 100 日對帳。已修正 ETF 級距、6 筆過期限價及無漲跌幅限制 ETF 的收盤核對。後 44 日按發布時序重放。";
+    const rebuilding = !stale && job.state === "restoring";
+    const step = {verify_fixed_live_signal:"核對原帳訊號", packing:"封裝復原檔", independent_readback:"還原核對", independent_signal_restore:"驗證還原訊號", publish_fixed_carrier_to_D:"寫入 D 槽", copy_captured_member:"建立原帳副本", copy_captured_members:"建立原帳副本", waiting_for_D_sealed_object_capacity:"等待 D 槽容量"}[job.recovery_step];
+    const recovery = rebuilding && step ? step + (Number.isFinite(job.phase_pct) ? " " + job.phase_pct.toFixed(1) + "%" : "") + (Number.isInteger(job.phase_minutes) ? "，本步估計尚需 " + number(job.phase_minutes) + " 分鐘。" : "，本步完成時間待估。") : "";
+    const issue = job.year_closed ? "已核對舊帳 440 筆委託。12/22 訊號產生失敗，僅以現金推導 2,160 個估值點，未計交易日。" : job.delta ? "沿用前 221 日。分批穿價全平已核實。成交和收盤費用共用同版限價。已補 12 月的 2,256 筆價格規則。舊帳的 440 筆委託已初核，仍待全年對帳及 12/22 估值。" : "沿用前 100 日對帳。已修正 ETF 級距、6 筆過期限價及無漲跌幅限制 ETF 的收盤核對。後 44 日按發布時序重放。";
     const audit = Number.isSafeInteger(job.audited) && job.audited > 0 && job.audited <= job.days &&
       Number.isSafeInteger(job.fills) && job.fills >= 0
-      ? " 已核對收支 " + number(job.audited) + " 日、" + number(job.fills) + " 筆模擬成交。" : "";
-    return automationCard("paper-replay", label, active ? "自動重算中" : job.state === "next" ? "待接續" : job.state === "reconciled" ? "待讀者切換" : "待核對",
-      "8 組策略已計算至 " + job.asof + " 收盤。穿價全平，碰價按量，當日不再進場。" + audit + " " + issue, note + " 正式帳本尚未替換。",
-      stamp, active ? "running" : "blocked", {current: job.days, total: job.total, unit: "個交易日"});
+      ? job.delta ? " 已封口 " + number(job.fills) + " 筆模擬成交，獨立核帳至第 " + number(job.audited) + (job.audited === 196 ? " 日。第 203、215、216、219、222 日另已獨立核帳。" : " 日。") + "" :
+        " 已核對收支 " + number(job.audited) + " 日、" + number(job.fills) + " 筆模擬成交。" : "";
+    return automationCard("paper-replay", label, job.year_closed ? (rebuilding ? "自動驗證原帳" : job.state === "handover" ? "待正式交接" : "驗證待核對") : active ? "自動重算中" : job.state === "checking" ? "獨立核帳中" : ["stopped","blocked_delta","price_wait"].includes(job.state) ? "自動化受阻" : job.state === "next" ? "待接續" : job.state === "reconciled" ? "待讀者切換" : "待核對",
+      "8 組策略已計算至 " + job.asof + " 收盤。穿價全平，碰價按量，當日不再進場。" + audit + " " + issue, recovery + note + " 正式帳本尚未替換。",
+      stamp, rebuilding || active || job.state === "checking" ? "running" : "blocked", {current: job.days, total: job.total, unit: "個交易日"});
   }
+
   function inferenceCard(job, stale) {
     const label = "本機推論 · 模擬訊號";
     const stamp = job.observed;
@@ -1984,23 +1997,30 @@
     }
     const progress = {current: job.warmed, total: job.total, unit: "個市場已預熱"};
     const prior = job.prior > 0;
+    const closeHeld = Number.isFinite(Date.parse(job.close_deferred_at))
+      && Math.abs(Date.now() - Date.parse(job.close_deferred_at)) <= 86400000;
     const busy = job.writer > 0;
     const detail = [];
+    if (Number.isSafeInteger(job.capacity_shortfall) && job.capacity_shortfall > 0)
+      detail.push("當沖資格發布上次容量檢查仍缺 " + bytes(job.capacity_shortfall));
+    if (closeHeld) detail.push("上次收盤發布因 C 槽實體餘量低於 64 GiB 延後，預熱不代表已有訊號");
     if (prior) detail.push(number(job.prior) + " 組修訂等前期執行紀錄確認");
     if (busy) detail.push(number(job.writer) + " 組修訂等來源寫入完成");
+    if (Number.isFinite(Date.parse(job.close_pending_at)) && Math.abs(Date.now()-Date.parse(job.close_pending_at)) <= 3600000)
+      detail.push("收盤待上游發布，原排程自動接續");
     if (!detail.length) detail.push("實際訊號以發布收據為準");
     const gpu = job.gpu;
     if (known(gpu?.allocated) && known(gpu.reserved) && gpu.allocated <= gpu.reserved) {
       detail.push("推論程序顯存已分配 " + bytes(gpu.allocated) + "，含快取共保留 " + bytes(gpu.reserved));
     }
     const ready = job.state === "ready" && job.warmed === job.total;
-    const badge = job.state === "review" ? "預熱待核對" : prior ? "部分修訂受阻" :
+    const badge = closeHeld ? "收盤資料受阻" : job.state === "review" ? "預熱待核對" : prior ? "部分修訂受阻" :
       busy ? "自動等候" : ready ? "預熱完成" : "自動預熱中";
     return automationCard("local-inference", label, badge,
       detail.join(" · "),
-      prior ? "原紀錄核對後自動再判定，完成時間待估。" :
+      closeHeld ? "待主機空間及公司行動資料通過檢查，時間待估。" : prior ? "原紀錄核對後自動再判定，完成時間待估。" :
       busy ? "寫入結束後自動再判定，完成時間待估。" : "",
-      stamp, prior || job.state === "review" ? "blocked" : busy ? "stale" : "running", progress);
+      stamp, closeHeld || prior || job.state === "review" ? "blocked" : busy ? "stale" : "running", progress);
   }
 
   function renderAutomation() {
@@ -2019,9 +2039,31 @@
         Number.isSafeInteger(acq.rows) && Number.isFinite(Date.parse(acq.batch_observed))) {
       const quota = Number.isSafeInteger(acq.usage) && Number.isSafeInteger(acq.capacity) &&
                     acq.capacity > 0 && acq.usage <= acq.capacity && Math.abs(Date.now() - Date.parse(acq.quota_at)) <= 300000;
-      cards.unshift(automationCard("continuous", "FinMind · 持續補件", "自動執行中",
-        "上批於 " + date(acq.batch_observed) + " 完成 " + number(acq.accepted) + " 項，共 " + number(acq.rows) + " 列。",
-        "優先追新，美股分鐘線最後補歷史。開盤不停。" + (quota ? "進度條顯示全帳號近一小時用量。" : "用量待更新。"),
+      const summary = Number.isSafeInteger(acq.group_commits) && Number.isSafeInteger(acq.grouped_results)
+        ? "上批 " + number(acq.grouped_results) + " 件分組結算，含領取工作共提交 " + number(acq.group_commits) + " 次。" : "";
+      const fix = Number.isSafeInteger(acq.wakeup_turns) && acq.wakeup_turns >= 0
+        ? "回應喚醒修正已接手，上批有 " + number(acq.wakeup_turns) + " 次在等待前發現新回應。" : "";
+      const reused = Number.isSafeInteger(acq.reused_reads) ? "上批重用連線核額 " + number(acq.reused_reads) + " 次。" + (Number.isFinite(acq.preflight_ms) ? "送前登記 P95 " + acq.preflight_ms.toFixed(1) + " 毫秒。" : "") : "";
+      const phase = acq.transition === "staging" ? " · 原批次結清後自動換版" : acq.transition === "staged" ? " · 等待完整小時收據與原作業清空" :
+        acq.transition === "switching" ? " · 喚醒修正接手中" :
+        acq.transition === "draining" ? " · 交接封裝後由原批次自動換版" :
+        acq.transition === "review" ? " · 換版待核對" : "";
+      const pace = Number.isSafeInteger(acq.recent_starts) && Number.isSafeInteger(acq.five_minute_starts)
+        && acq.recent_starts >= 0 && acq.recent_starts <= acq.five_minute_starts ?
+        "本機全帳號近 1 分／5 分每秒登記 " + (acq.recent_starts / 60).toFixed(2) + "／" +
+        (acq.five_minute_starts / 300).toFixed(2) + " 次。" +
+        (acq.dispatch_ms === 180 ? "帳號每 180 毫秒一個名額，目標每秒 5.56 次。" : "") : "";
+      const hour = Number.isSafeInteger(acq.account_hour_starts) && acq.account_hour_starts >= 0
+        ? "近 60 分登記 " + number(acq.account_hour_starts) + " 次，平均每秒 " + (acq.account_hour_starts / 3600).toFixed(3) + " 次。" : "";
+      const rate = Number.isFinite(acq.batch_rps) && acq.batch_rps >= 0 ?
+        "補件上批每秒驗收 " + acq.batch_rps.toFixed(2) + " 次。" : "";
+      const report = [acq.report_starts,acq.report_refills,acq.report_peak].every(n => Number.isSafeInteger(n) && n >= 0)
+        && acq.report_peak > 0 && acq.report_peak <= 8 && acq.report_refills <= acq.report_starts
+        && Math.abs(Date.now() - Date.parse(acq.report_at)) <= 900000
+        ? "財報上批 " + number(acq.report_starts) + " 次，補位 " + number(acq.report_refills) + " 次，最多 " + number(acq.report_peak) + " 件同時在途。" : "";
+      cards.unshift(automationCard("continuous", "FinMind · 持續補件", "自動執行中" + phase,
+        "補件 v" + number(acq.worker_version) + " 上批於 " + date(acq.batch_observed) + " 完成 " + number(acq.accepted) + " 項，共 " + number(acq.rows) + " 列。",
+        pace + hour + rate + report + summary + fix + reused + "優先追新，美股分鐘線最後補歷史。開盤不停。" + (quota ? "進度條顯示供應商本期帳戶用量。" : "用量待更新。"),
         acq.observed, "running", quota ? {current: acq.usage, total: acq.capacity, unit: "次請求"} : null));
     } else if (acq?.state) {
       const live = !stale && ["draining","observing"].includes(acq.state);

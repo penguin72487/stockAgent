@@ -13040,12 +13040,15 @@ def build_dashboard_event_page(
     source_rows_scanned = {"orders": 0, "fills": 0}
     source_projection_complete = {"orders": False, "fills": False}
 
-    def consider(event: dict[str, Any], event_kind: str) -> None:
+    def consider(event: dict[str, Any], event_kind: str, order_id: Any) -> None:
         nonlocal sequence, total_rows, order_total, fill_total
         if not included(event):
             return
         identity = (
             str(event.get("event_kind") or ""),
+            # Different lots can fill at an identical clock, price and quantity.
+            # Order identity remains private and is never copied to safe_event.
+            str(order_id or ""),
             str(event.get("recorded_at") or ""),
             str(event.get("fill_at") or ""),
             str(event.get("market") or ""),
@@ -13081,7 +13084,7 @@ def build_dashboard_event_page(
             event_kind = fixed_event_kind or str(source.get("event_kind") or "order")
             if not recognized_event(recognition.get("fills.jsonl" if event_kind == "fill" else "orders.jsonl", {}), source):
                 continue
-            consider(safe_event(source, event_kind), event_kind)
+            consider(safe_event(source, event_kind), event_kind, source.get("order_id"))
 
     def consume_batches(batches: Any, event_kind: str) -> None:
         """Aggregate Arrow scalars and materialize only heap candidates."""
@@ -13151,6 +13154,7 @@ def build_dashboard_event_page(
                 )
                 identity = (
                     event_kind,
+                    str(order_id_value or ""),
                     str(recorded_at_value or ""),
                     str(fill_at_value or ""),
                     str(market_value or ""),
@@ -13235,7 +13239,7 @@ def build_dashboard_event_page(
         if frame.is_empty():
             return None
         identity_names = (
-            "recorded_at", "fill_at", "market", "symbol", "purpose",
+            "order_id", "recorded_at", "fill_at", "market", "symbol", "purpose",
             "status", "quantity", "price",
         )
         identity_columns = []
