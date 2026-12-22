@@ -29,14 +29,8 @@ from downloader.finmind_pacing import CancellableFinMindLimiter
 from stockagent.data_sync.completed_forward_capacity import CapacityDeferred
 
 CONFIG = Path(__file__).resolve().parents[1] / 'configs/finmind_json_pipeline.json'
-CONTRACT_VERSION = 36  # Overlap authenticated receipt reads with unrelated publications.
+CONTRACT_VERSION = 40  # Share same-owner claim and result commits; no HTTP inside a transaction.
 LOCAL_PREFLIGHT_ERRORS = frozenset({'local_traffic_busy', 'local_traffic_unavailable'})
-# A fully occupied 180 ms clock already consumes an entire SponsorPro hour.
-# Allow up to six starts/s only with at least one minute of verified slack
-# after reservation and in-flight deductions. Retain the standard pace near
-# either ceiling and the provider's own cooldown for every lane.
-CATCHUP_INTERVAL = 1 / 6
-CATCHUP_MIN_HEADROOM = 360
 
 
 def settings(path=CONFIG, *, max_requests_per_cycle=None):
@@ -70,28 +64,10 @@ class Sessions:
         self.sessions = []
         self.lock = threading.Lock()
         self.traffic_root, self.traffic_anchor = traffic_root, None
+        self.traffic_ticket = None
         self.reservation_reads = None
         self.publication_executor = None
         self.publication_workers = None
-        self._hourly_window_probe = None
-
-    def window_has_slack(self, now, limit):
-        if self.traffic_anchor is None:
-            return False
-        checked = self._hourly_window_probe
-        if checked is None or checked[0] != limit or not 0 <= (now - checked[1]).total_seconds() < 1:
-            try:
-                cutoff = (now - timedelta(hours=1)).isoformat()
-                # Only a bound is needed. Keep one extra second of slack for
-                # starts between checks; never infer slack from a failed read.
-                full = self.traffic_anchor.execute(
-                    'SELECT 1 FROM requests WHERE started_at_utc>? AND started_at_utc<=? LIMIT 1 OFFSET ?',
-                    (cutoff, now.isoformat(), limit - CATCHUP_MIN_HEADROOM - 6),
-                ).fetchone() is not None
-            except sqlite3.Error:
-                full = True
-            self._hourly_window_probe = checked = (limit, now, not full)
-        return checked[2]
 
     def publisher(self, workers):
         """Owner-thread admission only; drain before releasing this account."""
@@ -127,6 +103,8 @@ class Sessions:
                     self.traffic_anchor = sqlite3.connect(path.as_uri()+'?mode=rw', uri=True, timeout=5)
                     self.traffic_anchor.execute('PRAGMA query_only=ON')
                     self.traffic_anchor.execute('SELECT 1 FROM requests LIMIT 1').fetchone()
+                    from downloader.download_finmind_free import _traffic_cycle_open
+                    self.traffic_ticket = _traffic_cycle_open(self.traffic_root)
                 except sqlite3.Error:
                     if self.traffic_anchor is not None:
                         self.traffic_anchor.close()
@@ -146,9 +124,15 @@ class Sessions:
                     session.close()
             finally:
                 try:
-                    if self.traffic_anchor is not None:
-                        self.traffic_anchor.close()
-                        self.traffic_anchor = None
+                    try:
+                        if self.traffic_ticket is not None:
+                            from downloader.download_finmind_free import _traffic_cycle_close
+                            _traffic_cycle_close(self.traffic_ticket)
+                            self.traffic_ticket = None
+                    finally:
+                        if self.traffic_anchor is not None:
+                            self.traffic_anchor.close()
+                            self.traffic_anchor = None
                 finally:
                     if self.reservation_reads is not None:
                         self.reservation_reads.__exit__(*args)
@@ -268,17 +252,118 @@ def _publish(store, root, task, rows, now, *, capacity_sampler, options):
         return store(root, task, rows, now, **options)
 
 
-def _can_recover_idle_slots(account, available, sessions, now, *, scheduled):
-    from downloader.finmind_account import ACCOUNT_CACHE_SECONDS, USER_INFO_URL
+def _minute(task):
+    return (task.dataset == 'USStockPriceMinute' and task.kind == 'id_day'
+            and task.priority > 0 and task.state == 'pending')
 
-    if (not scheduled or available < CATCHUP_MIN_HEADROOM or account.get('tier') != 'SponsorPro'
-            or account.get('source') != USER_INFO_URL or account.get('official_requests_per_hour') != 20_000):
-        return False
-    try:
-        age = (now - datetime.fromisoformat(account['observed_at_utc'])).total_seconds()
-    except (ValueError, TypeError, KeyError):
-        return False
-    return 0 <= age < ACCOUNT_CACHE_SECONDS and sessions.window_has_slack(now, account['official_requests_per_hour'])
+
+def _small_reply_bytes(value, ceiling):
+    """Charge the entire retained Python tree, even repeated aliases.
+
+    Only a materialized JSON tree earns credit. Unknown owners, deep or
+    oversize data retain the original worst-case slot. Publication scratch
+    is separately reserved at full size on every publisher.
+    """
+    import sys
+    size = 64 * 1024
+    def visit(item, depth):
+        nonlocal size
+        t = type(item)
+        if depth > 5 or t not in (list, tuple, dict, str, int, bool, float, bytes, type(None)):
+            return False
+        size += sys.getsizeof(item) + 32
+        if size >= ceiling:
+            return False
+        if t is dict:
+            return all(visit(k, depth+1) and visit(v, depth+1) for k, v in item.items())
+        if t in (tuple, list):
+            return all(visit(x, depth+1) for x in item)
+        return True
+    return size if visit(value, 0) else ceiling
+
+
+class _Inbox:
+    """Independent socket and reply limits, with no extra quota or owner."""
+    def __init__(self, enabled, workers, publishers, maximum, limit):
+        self.workers = workers
+        self.publishers = publishers
+        self.enabled = bool(enabled and publishers > 1 and workers >= publishers * 2)
+        self.maximum = maximum
+        self.limit = limit
+        self.cost = {}
+        self.peak_ready = self.peak_charge = self.peak_fetch = 0
+        self.admissions = self.settlements = self.claimed = self.settled = 0
+        self.shared_commits = 0
+        self.ready_before_wait_turns = 0
+
+    def slots(self, jobs, publishing):
+        if not self.enabled:
+            return self.workers - len(jobs)
+        self.cost = {k: v for k, v in self.cost.items() if k in jobs and k not in publishing}
+        pending = 0
+        for f, task in jobs.items():
+            if f in publishing or f in self.cost:
+                continue
+            if not f.done():
+                pending += 1
+            elif f.cancelled() or f.exception() is not None:
+                # Surface the hold/error before admitting another background key.
+                return 0
+            else:
+                self.cost[f] = (_small_reply_bytes(f.result(), self.maximum)
+                                if _minute(task) else self.maximum)
+        # Reserve full publisher capacity even before an input moves to it.
+        occupied = (pending + self.publishers) * self.maximum + sum(self.cost.values())
+        self.start_charge, self.start_pending = occupied, pending
+        self.peak_ready = max(self.peak_ready, len(self.cost))
+        self.peak_charge = max(self.peak_charge, occupied)
+        self.peak_fetch = max(self.peak_fetch, pending)
+        # Build up a group only when an entire wave is still waiting on
+        # the account clock or network. Never sleep to form a transaction.
+        # When a slot is scarce, drain already received replies first.
+        free = (self.limit - occupied) // self.maximum
+        if pending >= self.publishers and free < self.publishers:
+            return 0
+        return max(0, min(self.workers - pending, free,
+                          self.workers * self.publishers - len(jobs)))
+
+    def observe(self, admitted):
+        if self.enabled:
+            self.peak_charge = max(self.peak_charge, self.start_charge + admitted * self.maximum)
+            self.peak_fetch = max(self.peak_fetch, self.start_pending + admitted)
+
+    def report(self):
+        return dict(enabled=self.enabled, peak_waiting_responses=self.peak_ready,
+                    peak_reserved_bytes=self.peak_charge, peak_fetch_slots=self.peak_fetch,
+                    admission_commits=self.admissions, grouped_claims=self.claimed,
+                    shared_commits=self.shared_commits,
+                    ready_before_wait_turns=self.ready_before_wait_turns,
+                    settlement_commits=self.settlements, grouped_results=self.settled)
+
+
+class _FrontierMisses:
+    """Carry version-bound negative proof for in-flight peers across refills.
+
+    The latest plan for a name owns it, including a failed probe or a hit.
+    Never reuse an older miss for that name or alter the set of claimed jobs.
+    """
+    def __init__(self, plans):
+        self.plans = tuple(reversed(plans))
+
+    def select(self, history, generation, paths):
+        remaining = dict.fromkeys(paths)
+        confirmed = []
+        for plan in self.plans:
+            assigned = tuple(p for p in remaining
+                             if 'complement/' + p.relative_to(plan.root).as_posix() in plan.names)
+            if not assigned:
+                continue
+            confirmed.extend(plan.select(history, generation, assigned))
+            for p in assigned:
+                del remaining[p]
+            if not remaining:
+                break
+        return tuple(confirmed)
 
 
 def _ready_turn(done, jobs, publishing, receipt_windows):
@@ -306,7 +391,7 @@ def _ready_turn(done, jobs, publishing, receipt_windows):
 
 
 def _queue_receipt_waiters(done, jobs, publishing, parked, receipt_windows,
-                            worker, root, selected, pool, report):
+                            worker, root, selected, pool, report, baseline=None):
     """Group completed misses without revisiting account/queue admission per peer.
 
     Only the original fetch may open a window. A new same-lane miss can
@@ -329,6 +414,7 @@ def _queue_receipt_waiters(done, jobs, publishing, parked, receipt_windows,
                  if job not in publishing and job not in receipt_windows
                  and pending.dataset == task.dataset}
         window = worker._ClaimedReceipts(root, peers.values(), report)
+        window.baseline = baseline
         receipt_windows.update(dict.fromkeys(peers, window))
     if pool is None:
         return 0
@@ -346,7 +432,7 @@ def _queue_receipt_waiters(done, jobs, publishing, parked, receipt_windows,
     return added
 
 
-def _completed_turn(jobs, publishing, parked, publication_workers):
+def _completed_turn(jobs, publishing, parked, publication_workers, *, credit=None, observer=None):
     """Keep fetched bodies in their original slots while one reader does I/O.
 
     No response is acknowledged or published by the reader. Wake on the
@@ -360,7 +446,32 @@ def _completed_turn(jobs, publishing, parked, publication_workers):
     tickets = set(parked.values())
     saturated = len(publishing) + len(tickets) >= publication_workers
     waiting = publishing | tickets if saturated else (jobs.keys() - parked.keys()) | tickets
-    done, _ = wait(waiting, timeout=1, return_when=FIRST_COMPLETED)
+    if saturated and credit is not None:
+        # Wake on a new reply to release its unused byte reservation.
+        # It may join a writer only after a publication slot becomes free.
+        # A fetch can finish after the owner's slots() census but before wait.
+        # Already completed successes have no future edge to wake this turn.
+        # Return to the normal guards once so slots() can price the reply.
+        # A failed/cancelled reply makes slots() stop early: never spin past it.
+        downloads = set()
+        fresh = failed = False
+        for f in jobs:
+            if f in publishing or f in credit:
+                continue
+            if not f.done():
+                downloads.add(f)
+            elif f.cancelled() or f.exception() is not None:
+                failed = True
+            else:
+                fresh = True
+        if fresh and not failed and not any(f.done() for f in waiting):
+            if observer is not None:
+                observer.ready_before_wait_turns += 1
+            return set()
+        wake, _ = wait(waiting | downloads, timeout=1, return_when=FIRST_COMPLETED)
+        done = wake & waiting
+    else:
+        done, _ = wait(waiting, timeout=1, return_when=FIRST_COMPLETED)
     if not tickets:
         return done
     ready = done - tickets
@@ -398,14 +509,17 @@ def run_batch(connection, executor, sessions, root, current, account, budget, re
     limit = min(config['max_batch_requests'], max_calls, max(0, budget.get('remaining', 0) - reserve))
     if limit <= 0 or current.dataset in worker.DAILY_EQUITY and limit < 2:
         return None
-    # A worst-case response is 64 MiB. Bound admitted responses, not just
-    # sockets: completed futures may retain their body until the owner stores it.
+    # Unknown responses each reserve 64 MiB. Only completed small minute
+    # responses can return unused byte credit before their durable commit.
     workers = min(config['download_workers'], config['max_buffered_response_bytes'] // worker.BULK_MAX_RESPONSE_BYTES)
     publication_workers = min(workers, config.get('publication_workers', 1))
     started = time.monotonic()
     jobs = {}
     publishing = set()
     receipt_windows = {}
+    baseline = (worker._BaselineMisses.plan(connection, root, current, now, limit)
+                if overlap_options and required_keys is None and publication_workers > 1 else None)
+    plans = [baseline] if baseline is not None else []
     parked = {}
     parked_total = 0
     receipt_lock = threading.Lock()
@@ -434,8 +548,44 @@ def run_batch(connection, executor, sessions, root, current, account, budget, re
     last = pause = None
     initial = current
     next_heartbeat = started + worker.STATUS_INTERVAL_SECONDS
-    used_catchup = False
+    inbox = _Inbox(overlap_options and not due and required_keys is None and _minute(current),
+                   workers, publication_workers, worker.BULK_MAX_RESPONSE_BYTES,
+                   config['max_buffered_response_bytes'])
+    # Only finished, independently durable, low-priority minute receipts may
+    # be pending here. No DB transaction is kept open between turns. Existing
+    # inflight claims exclude these keys from selectors until the FULL commit.
+    finished = []
+
+    def settle(*, admitting=False):
+        nonlocal accepted, nonempty, rows_total, last
+        if not finished and not admitting:
+            return
+        try:
+            for item, result, completed, _ in finished:
+                worker._save_result(connection, item, result, completed, commit=False)
+                _release(connection, item, commit=False)
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+        if not finished:
+            return
+        for item, result, completed, _ in finished:
+            accepted += 1
+            accepted_by_dataset[item.dataset] = accepted_by_dataset.get(item.dataset, 0) + 1
+            nonempty += int(result['rows'] > 0)
+            rows_total += result['rows']
+        last = dict(dataset=item.dataset, data_id=item.data_id, partition=item.partition,
+                    status=result['status'], rows=result['rows'], observed_at_utc=worker._iso(completed))
+        inbox.settlements += 1
+        inbox.shared_commits += int(admitting)
+        inbox.settled += len(finished)
+        finished.clear()
+
     while True:
+        if finished and (not jobs or pause or len(finished) >= publication_workers
+                         or time.monotonic() >= min(next_heartbeat, finished[0][3] + 1)):
+            settle()
         if pause == 'disk_guard_pending':
             pause = None
         stamp = worker._now()
@@ -468,13 +618,13 @@ def run_batch(connection, executor, sessions, root, current, account, budget, re
             available = max(0, admission['remaining'] - reserve - inflight_cost)
         else:
             available = 0
-        catching_up = _can_recover_idle_slots(account, available, sessions, stamp,
-                                             scheduled=overlap_options and required_keys is None and not pause)
-        interval = CATCHUP_INTERVAL if catching_up else pacing_interval(account)
+        # Every owner consumes the same absolute process-shared clock.
+        # No credit for a missed tick and no post-completion sleep.
+        interval = pacing_interval(account)
         if limiter.interval_seconds != interval:
             limiter.interval_seconds = interval
-        used_catchup |= catching_up
-        while not pause and available > 0 and reserved_calls < limit and len(jobs) < workers:
+        slots = initial_slots = inbox.slots(jobs, publishing)
+        while not pause and available > 0 and reserved_calls < limit and slots > 0:
             capacity_status = capacity_sampler.sample()
             if capacity_status.get('state') not in {'admitted', 'not_enrolled'}:
                 pause = 'disk_guard_pending' if worker._capacity_probe_pending(capacity_status) else 'disk_guard'
@@ -488,6 +638,15 @@ def run_batch(connection, executor, sessions, root, current, account, budget, re
                                                                     delegated=delegated, datasets=datasets):
                 candidate = worker._next_task(connection, stamp, delegated=delegated,
                                                datasets=datasets)
+                # Refill creates another physical frontier. Earlier windows
+                # retain their own fixed, version-checked proof to completion.
+                if overlap_options and required_keys is None and publication_workers > 1 and candidate:
+                    baseline = worker._BaselineMisses.plan(
+                        connection, root, candidate, stamp, limit - reserved_calls)
+                    if baseline is not None:
+                        plans.append(baseline)
+                        if len(plans) > 1:
+                            baseline = _FrontierMisses(plans)
             mode = transport(connection, root, candidate) if overlap_options and candidate else None
             if mode and option_jobs:
                 # The one large-response decoder or writer is occupied. Work
@@ -521,6 +680,53 @@ def run_batch(connection, executor, sessions, root, current, account, budget, re
             if mode:
                 # Retain the original retry transport before the durable claim.
                 mode = transport(connection, root, candidate, mark_at=stamp)
+            if (inbox.enabled and _minute(candidate) and mode is None
+                    and history_options is None and cost == 1):
+                # Adjacent independent keys share one FULL commit. No worker
+                # can see a new key until the claim and cursor are durable.
+                window = min(slots, available, limit - reserved_calls)
+                batch = []
+                selected = candidate
+                try:
+                    for rank in range(window):
+                        if rank:
+                            selected = worker._next_task(connection, stamp, delegated=delegated,
+                                datasets=datasets, incremental_only=False,
+                                source_verification_priority=plan.get('source_verification_priority', False),
+                                finite_query_priority=plan.get('finite_query_priority', False))
+                            if (selected is None or not _minute(selected)
+                                    or selected.priority != candidate.priority
+                                    or not compatible(connection, current, selected, interrupt_for_due=True)
+                                    or permits(connection, (selected.dataset, selected.data_id, selected.partition))
+                                    or capacity_sampler.sample().get('state') not in {'admitted', 'not_enrolled'}):
+                                break
+                        _claim(connection, selected, advance_cursor=True, commit=False)
+                        batch.append(selected)
+                    settle(admitting=True)
+                except BaseException:
+                    connection.rollback()
+                    raise
+                inbox.admissions += 1
+                inbox.claimed += len(batch)
+                from downloader.provider_priority import finmind_request_limiter
+                for pos, selected in enumerate(batch):
+                    try:
+                        request_limiter = finmind_request_limiter(connection, cancellable, selected, stamp)
+                        future = executor.submit(_fetch, sessions, request_limiter, root, selected, token,
+                                                 stamp.astimezone(worker.TAIPEI).date())
+                    except BaseException:
+                        for unissued in batch[pos:]:
+                            _release(connection, unissued)
+                        raise
+                    jobs[future] = selected
+                peak_inflight = max(peak_inflight, len(jobs))
+                attempts += len(batch)
+                reserved_calls += len(batch)
+                attempted_datasets.add(candidate.dataset)
+                available -= len(batch)
+                slots -= len(batch)
+                continue
+            settle()
             _claim(connection, candidate, advance_cursor=True)
             try:
                 from downloader.provider_priority import finmind_request_limiter
@@ -540,10 +746,14 @@ def run_batch(connection, executor, sessions, root, current, account, budget, re
                 reserved_calls += cost
                 attempted_datasets.add(candidate.dataset)
                 available -= cost
+                slots -= 1
             except BaseException:
                 _release(connection, candidate)
                 raise
+        if initial_slots > slots:
+            inbox.observe(initial_slots - slots)
         if not jobs:
+            settle()
             if pause == 'disk_guard_pending' and reserved_calls < limit and not stop.is_set():
                 # No provider work is admitted from stale evidence. Await only
                 # the same physical probe, retaining the prepared owner and
@@ -551,9 +761,19 @@ def run_batch(connection, executor, sessions, root, current, account, budget, re
                 capacity_sampler.wait_for_refresh(timeout_seconds=1)
                 continue
             break
-        # Publishing retains its original response slot. When the publication
-        # pool is full, wait on it rather than spinning on finished downloads.
-        done = _completed_turn(jobs, publishing, parked, publication_workers)
+        done = _completed_turn(jobs, publishing, parked, publication_workers,
+                               credit=inbox.cost if inbox.enabled else None, observer=inbox)
+        if inbox.enabled:
+            # Never wait to assemble a group. Pull already published minute
+            # receipts into a bounded owner buffer. A new claim can share the
+            # same commit. Errors, priority work and the tail force a flush.
+            if all(_minute(jobs[f]) and not f.cancelled() and f.exception() is None for f in done):
+                for f in tuple(done & publishing):
+                    finished.append((jobs.pop(f), f.result(), worker._now(), time.monotonic()))
+                    publishing.remove(f)
+                    done.remove(f)
+            else:
+                settle()
         for future in _ready_turn(done, jobs, publishing, receipt_windows):
             task = jobs[future]
             if (future not in publishing and task.dataset == 'USStockPriceMinute'
@@ -561,7 +781,7 @@ def run_batch(connection, executor, sessions, root, current, account, budget, re
                 staged = _queue_receipt_waiters(
                     done, jobs, publishing, parked, receipt_windows, worker, root, future,
                     sessions.publisher(publication_workers) if publication_workers > 1 else None,
-                    report_receipt_window)
+                    report_receipt_window, baseline)
                 if staged:
                     parked_total += staged
                     break
@@ -668,6 +888,10 @@ def run_batch(connection, executor, sessions, root, current, account, budget, re
         'download_workers': workers, 'claimed_attempts': attempts, 'cancelled_before_request': cancelled,
         'publication_workers': publication_workers, 'peak_publications': peak_publications,
         'retained_receipt_windows': receipt_stats,
+        'account_interval_seconds': limiter.interval_seconds,
+        'response_queue': inbox.report(),
+        'fixed_index_misses': ({key: sum(p.stats[key] for p in plans)
+                                for key in plans[0].stats} if plans else None),
         'receipt_waiters_off_publishers': parked_total,
         'peak_inflight_responses': peak_inflight,
         'calls': calls, 'accepted_requests': accepted_requests, 'accepted_tasks': accepted,
@@ -677,7 +901,7 @@ def run_batch(connection, executor, sessions, root, current, account, budget, re
         'failed_request_count_is_lower_bound': failures > 0,
         'local_preflight_holds': preflight_holds,
         'rows': rows_total, 'failed_tasks': failures, 'state': pause, 'elapsed_seconds': elapsed,
-        'failure_codes': failure_codes, 'used_verified_catchup_pacing': used_catchup,
+        'failure_codes': failure_codes,
         'batch_capacity_candidate': calibratable, 'whole_cycle_cost_verified': False,
     })
     if calibratable:

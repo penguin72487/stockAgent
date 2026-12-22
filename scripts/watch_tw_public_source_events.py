@@ -1275,6 +1275,18 @@ def _refresh_pending(
     specs_by_name: Mapping[str, DatasetSpec],
     args: argparse.Namespace,
 ) -> dict[str, Any]:
+    # Do not turn a physical volume rejection into an exclusive market lock.
+    # Keep publishing source events, including every observed/unapplied
+    # version. The existing retry clock wakes the same pending apply.
+    from stockagent.data.working_parquet import admit_registered_source
+    capacity = admit_registered_source(live_root, 0, wait_for_sample=bool(getattr(args, "once", True)))
+    if capacity.get("state") not in {"admitted", "not_enrolled"}:
+        pending = _deferred_source_lease(names, "publication_capacity")
+        pending["capacity"] = {key: capacity[key] for key in (
+            "state", "reason", "available_bytes", "minimum_free_bytes",
+            "required_bytes", "physical_free_bytes", "error_type",
+        ) if key in capacity}
+        return pending
     gate_path = opening_revision_gate_path(live_root)
     gate_path.parent.mkdir(parents=True, exist_ok=True)
     with gate_path.open("a+", encoding="utf-8") as gate_handle:

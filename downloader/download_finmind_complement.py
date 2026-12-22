@@ -1446,6 +1446,96 @@ def _task_receipt_path(root: Path, task: Task, *, writing=False) -> Path:
     return current if writing or current.exists() or current.is_symlink() else root / relative
 
 
+# SQLite has one writer. Keep schema setup, observation and next-check
+# updates mutually exclusive. Networking and Parquet publication stay parallel.
+_observation_writer = threading.Lock()
+
+
+class _BaselineMisses:
+    """Batch exact negative probes against the immutable US receipt inventory.
+
+    This is a read hint for one scheduled quantum, never a source of tasks.
+    Unclaimed keys cannot open a ZIP or dispatch a request. A local receipt
+    always wins. Positive hits and unresolved keys use the ordinary reader.
+    """
+    def __init__(self, root, names):
+        self.root = root
+        self.names = names
+        self.lock = threading.Lock()
+        self.proofs = None
+        self.stats = dict(planned=len(names), lookups=0, negatives=0, reused=0, fallback=0)
+
+    @classmethod
+    def plan(cls, connection, root, first, stamp, count):
+        from downloader import finmind_queue_indexes as q
+        if (first.dataset != 'USStockPriceMinute' or first.kind != 'id_day'
+                or first.priority <= 0 or first.state != 'pending' or count < 2):
+            return None
+        # The queue owner snapshots names only. Force the covering range
+        # seek. A legacy queue without this index keeps scalar semantics.
+        query = (f"SELECT data_id,partition FROM tasks INDEXED BY {q.BACKGROUND_INDEX} "
+                 f"WHERE {q.BACKGROUND_PREDICATE} AND priority=? AND dataset=? "
+                 f"AND ({q.INTEGRITY_ORDER})=1 AND ({q.STATE_ORDER})=1 "
+                 "AND COALESCE(next_attempt_at_utc,'')<=? "
+                 "ORDER BY COALESCE(next_attempt_at_utc,''),data_id,partition DESC LIMIT ?")
+        def name(symbol, day):
+            bucket = hashlib.sha256(symbol.encode()).hexdigest()[:12]
+            return 'complement/receipts/USStockPriceMinute/' + bucket + '/' + day + '.json'
+        try:
+            rows = connection.execute(query, (first.priority, first.dataset, _iso(stamp), count))
+            names = frozenset(name(symbol, day) for symbol, day in rows
+                              if isinstance(symbol, str) and symbol and isinstance(day, str)
+                              and len(day) == 10 and '/' not in day and '\x00' not in day)
+        except (sqlite3.Error, ValueError, UnicodeError):
+            return None
+        return cls(root, names) if names else None
+
+    def _probe(self, history, generation):
+        from downloader.finmind_integrity import _index
+        self.stats['lookups'] += 1
+        # Same publication lease, mount, manifest and SQLite generation as
+        # the integrity owner. Only exact, absent primary keys are retained.
+        with _index(self.root) as (reader, db, _, _, fixed, document):
+            if reader is not history or fixed.generation != generation:
+                return None
+            with history._decode_capacity.reserve(len(self.names) * 4096):
+                found = reader._indexed_files(db, tuple(self.names), missing_ok=True)
+                missing = self.names.difference(row['path'] for row in found)
+            controls = tuple((p, history._signature(p)) for p in
+                             (document, document.with_suffix('.sqlite')))
+        return generation, controls, missing
+
+    def select(self, history, generation, paths):
+        keys = {p: 'complement/' + p.relative_to(self.root).as_posix() for p in paths}
+        if self.names.isdisjoint(keys.values()):
+            return ()
+        with self.lock:
+            if self.proofs is None:
+                self.proofs = False
+                try:
+                    self.proofs = self._probe(history, generation) or False
+                except (OSError, ValueError, RuntimeError, sqlite3.Error, history.SnapshotError,
+                        KeyError, TypeError):
+                    self.stats['fallback'] += 1
+            if not self.proofs:
+                return ()
+            pin, controls, absent = self.proofs
+            try:
+                if (generation != pin or history._signature(history.reader_pin()) != pin or
+                        any(history._signature(p) != sig for p, sig in controls)):
+                    self.proofs = False
+                    self.stats['fallback'] += 1
+                    return ()
+            except (OSError, history.SnapshotError):
+                self.proofs = False
+                self.stats['fallback'] += 1
+                return ()
+            selected = tuple(p for p, name in keys.items() if name in absent)
+            self.stats['negatives'] = len(absent)
+            self.stats['reused'] += len(selected)
+            return selected
+
+
 class _ClaimedReceipts:
     """Lazy, one-window cold read for already claimed US minute requests.
 
@@ -1455,6 +1545,7 @@ class _ClaimedReceipts:
     bytes against visible RAM before opening any pack.
     """
     def __init__(self, root, tasks, report=None):
+        self.baseline = None
         self.root = root
         self.tasks = tuple(tasks)
         self.lock = threading.Lock()
@@ -1478,6 +1569,13 @@ class _ClaimedReceipts:
             if not os.path.lexists(candidate):
                 paths[candidate] = None
         try:
+            if self.baseline is not None:
+                negatives = self.baseline.select(history, self.generation, paths)
+                for missing in negatives:
+                    self.values[missing] = None
+                    del paths[missing]
+                if not paths:
+                    return
             data = history.retained_receipts(self.root, tuple(paths))
         except PackedPublicationBusy:
             # The reader has already waited for this publication once. All
@@ -1494,7 +1592,7 @@ class _ClaimedReceipts:
             if len(paths) == 1:
                 raise
             return
-        self.values = dict(zip(paths, data, strict=True))
+        self.values.update(zip(paths, data, strict=True))
         if self.report:
             self.report(len(paths), 'verified')
     def _run(self, path, result):
@@ -1773,7 +1871,11 @@ def _publish_receipt(root: Path, task: Task, rows, receipt: dict, now: datetime,
         else:
             atomic_write_bytes(archived, previous, durable=True)
         archived_members = ((archived, previous_digest),)
-    observation = record_success(root, task, rows, receipt, now, transport=transport,
+    from downloader.finmind_updates import monitored
+    observation = None
+    if monitored(task, now):
+        with _observation_writer:
+            observation = record_success(root, task, rows, receipt, now, transport=transport,
                                  **({'fingerprint': fingerprint,
                                      'fingerprint_basis': fingerprint_basis}
                                     if fingerprint else {}))
@@ -2199,7 +2301,8 @@ def _save_result(connection: sqlite3.Connection, task: Task, receipt: dict[str, 
             (0 if publication_watch is not None else supplemental.SOURCES[task.dataset].priority,
              task.dataset, task.data_id, task.partition))
     if queue_path:
-        set_next_check(Path(queue_path).parent, task, next_at)
+        with _observation_writer:
+            set_next_check(Path(queue_path).parent, task, next_at)
     if task.dataset in {*PRODUCT_HISTORY_STARTS, *DAILY_EQUITY} and receipt["status"] == "complete" and receipt["rows"] > 0:
         connection.execute("UPDATE tasks SET priority=0 WHERE dataset=? AND data_id=? AND partition=?",
                            (task.dataset, task.data_id, task.partition))
@@ -2232,7 +2335,8 @@ def _save_failure(connection: sqlite3.Connection, task: Task, error: SourceError
             (task.dataset, task.data_id, task.partition, _iso(now), json.dumps(diagnostic, sort_keys=True)))
     queue_path = connection.execute('PRAGMA database_list').fetchone()[2]
     if queue_path:
-        record_failure(Path(queue_path).parent, task, error.code, now)
+        with _observation_writer:
+            record_failure(Path(queue_path).parent, task, error.code, now)
     if error.code == "not_entitled":
         # A dataset denial applies to its queued retries too. Preserve the old
         # failure evidence, rather than repeatedly sending already denied 4xx.
@@ -2467,6 +2571,8 @@ class _ScheduledStatus:
         self.pending = None
         self.snapshot = None
         self.next_snapshot = 0.0
+        from downloader.finmind_integrity import ColdOwner
+        self.cold = ColdOwner(root)
 
     def _read(self, delegated, snapshot=None, stamp=None):
         if snapshot is not None:
@@ -2513,6 +2619,7 @@ class _ScheduledStatus:
     def close(self):
         self.stop.set()
         self.pool.shutdown(wait=False, cancel_futures=True)
+        self.cold.close()
 
 
 def _finite_status(connection: sqlite3.Connection, root: Path, *, state: str,
@@ -2674,7 +2781,7 @@ def run_once(root: Path, *, max_requests: int = 0,
         from downloader.finmind_scheduling import protected_stock_opening
 
         if required_keys is None and not protected_stock_opening(_now()):
-            audit_completed_batch(connection, root)
+            audit_completed_batch(connection, root, getattr(scheduled_status, 'cold', None))
             reconcile_worker_corrections(connection, root, 'complement', _now(), max_receipts=8)
         correction_summary = apply_worker_corrections(connection, root, 'complement', _now())
         connection.commit()

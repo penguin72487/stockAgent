@@ -5,7 +5,7 @@ and revision receipts stay private; source missing files remain incomplete.
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import atexit
 import fcntl
 from datetime import UTC, date, datetime, timedelta
@@ -415,94 +415,131 @@ def run_batch(con, root, token, account, limiter, capacity, *, maximum=32, worke
     from downloader.download_finmind_complement import _snapshot_ids, _official_delisted_ids
     from downloader.finmind_account import backfill_budget, pacing_interval, refresh_dispatch_account
     from downloader.finmind_scheduling import incremental_reservation, protected_stock_opening
-    from downloader.finmind_pacing import live_priority_ready, work_conserving
+    from downloader.common import RateLimitWaitCancelled
+    from downloader.finmind_pacing import CancellableFinMindLimiter, live_priority_ready, work_conserving
     started=time.monotonic()
     now = datetime.now(UTC)
     stocks = _snapshot_ids(root.parent/'complement', 'TaiwanStockInfo', 'stock_id')
     stocks += list(_official_delisted_ids(root.parent/'complement'))
     seed(con, stocks, now)
-    accepted = calls = reused = 0
-    stopped = False
-    pause_reason = 'batch_complete'
-    capacity_pause = None
     if account.get('tier') != 'SponsorPro':
         return {**status(con), 'state': 'not_entitled'}
     workers = max(1, min(8, workers))
-    for _ in range((maximum+workers-1)//workers):
-        now = datetime.now(UTC)
+    accepted = calls = reused = cancelled = refills = peak = 0
+    pause_reason = 'batch_complete'
+    capacity_pause = None
+    stop = threading.Event()
+    dispatch = CancellableFinMindLimiter(limiter, stop) if work_conserving(limiter) else limiter
+    jobs = {}
+
+    def acquire(row):
+        if stop.is_set():
+            return None
+        try:
+            return fetch(root, row, token, dispatch, session=_session())
+        except RateLimitWaitCancelled:
+            # A reserved local slot never entered the request ledger.
+            return None
+        except SourceError as error:
+            terminal = error.code in {'rate_limited', 'invalid_token', 'report_api_forbidden'}
+            if terminal:
+                stop.set()
+            return {'state': 'failed', 'error_code': error.code, 'stop_dispatch': terminal,
+                    'next_check_at_utc': (datetime.now(UTC)+timedelta(seconds=error.retry_after)).isoformat()}
+        except Exception as error:
+            return {'state': 'failed', 'error_code': type(error).__name__,
+                    'next_check_at_utc': (datetime.now(UTC)+timedelta(minutes=5)).isoformat()}
+
+    def admission(now, slots):
+        nonlocal account, capacity_pause
         if protected_stock_opening(now):
-            pause_reason='protected_opening'
-            break
-        # The parent owns JSON releases too. Yield between file groups when
-        # its own work becomes due; another owner's backlog may use the shared
-        # priority bucket without stranding this owner's spare API capacity.
+            return 0, 'protected_opening'
         if primary_ready is not None and primary_ready(now):
-            pause_reason='primary_ready'
-            break
-        admission=capacity.sample()
-        if admission.get('state') not in {'admitted','not_enrolled'}:
-            pause_reason='disk_guard';capacity_pause=admission
-            break
+            return 0, 'primary_ready'
+        sample = capacity.sample()
+        if sample.get('state') not in {'admitted', 'not_enrolled'}:
+            capacity_pause = sample
+            return 0, 'disk_guard'
         account = refresh_dispatch_account(account, token, root.parent, now)
         if account.get('tier') != 'SponsorPro':
-            pause_reason = 'not_entitled'
-            break
+            return 0, 'not_entitled'
         limiter.interval_seconds = pacing_interval(account)
         reservation = incremental_reservation(root.parent, now)
         budget = backfill_budget(account, root.parent, fixed_incremental_requests=reservation['reserve_requests'],
-                                 now=now, prioritize_due=True, reservation_plan=reservation,
+                                 now=now, prioritize_due=True, reservation_plan=reservation, in_flight=len(jobs),
                                  priority_pacing_verified=(work_conserving(limiter)
                                      and live_priority_ready(root.parent, now)))
-        if not budget['allowed']:
-            pause_reason='incremental_reserve'
-            break
-        limit = min(workers, maximum-calls, max(0,budget['remaining']-budget['reserve']))
-        if not limit:
-            pause_reason='incremental_reserve'
-            break
-        rows = _next_rows(con,now,limit)
-        if not rows:
-            pause_reason='current_queue'
-            break
-        pending = []
-        # Bind every result before reuse or parallel acquisition. A changed
-        # head invalidates the observation, even when the file size is equal.
-        pending_heads = []
-        for row in rows:
-            head = _report_stamp(_receipt(root, row))
-            retained = _accepted(root, row) if row['state'] == 'pending' else None
-            receipt = retained[0] if retained else None
-            if receipt and (receipt.get('next_check_at_utc') is None or receipt['next_check_at_utc'] > now.isoformat()):
-                _commit(con, root, row, receipt, expected=head)
-                reused += 1
-            else:
-                pending.append(row)
-                pending_heads.append(head)
-        con.commit()
-        if not pending:
-            continue
-        def acquire(row):
-            try:
-                return fetch(root, row, token, limiter,session=_session())
-            except SourceError as error:
-                return {'state':'failed', 'error_code':error.code,
-                        'stop_dispatch':error.code in {'rate_limited','invalid_token','report_api_forbidden'},
-                        'next_check_at_utc':(datetime.now(UTC)+timedelta(seconds=error.retry_after)).isoformat()}
-            except Exception as error:
-                return {'state':'failed', 'error_code':type(error).__name__,
-                        'next_check_at_utc':(datetime.now(UTC)+timedelta(minutes=5)).isoformat()}
-        for row, head, result in zip(pending, pending_heads, _pool().map(acquire, pending), strict=True):
-            calls += 1
-            if result['state'] == 'complete':
-                accepted += 1
-            stopped |= result.get('stop_dispatch', False)
-            _commit(con, root, row, result, expected=head)
-        con.commit()
-        if stopped:
-            break
-    result = {**status(con), 'observed_at_utc':datetime.now(UTC).isoformat(),
-              'attempted_this_run':calls, 'downloaded_this_run':accepted, 'reused_this_run':reused,
-              'elapsed_seconds':round(time.monotonic()-started,3), 'file_workers':workers,
-              'pause_reason':pause_reason, 'capacity_admission':capacity_pause}
+        free = budget['remaining'] - budget['reserve'] - len(jobs)
+        if not budget['allowed'] or free <= 0:
+            return 0, 'incremental_reserve'
+        return min(slots, free), 'batch_complete'
+
+    def key(row):
+        return row['stock_id'], row['year'], row['quarter'], row['category']
+
+    try:
+        while True:
+            # The Sponsor lock and this thread own SQLite. Rows stay in their
+            # original state until the corresponding receipt has settled.
+            remaining = maximum - calls - reused - len(jobs)
+            if remaining > 0 and len(jobs) < workers and not stop.is_set() and pause_reason == 'batch_complete':
+                now = datetime.now(UTC)
+                limit, pause_reason = admission(now, min(workers - len(jobs), remaining))
+                if pause_reason in {'not_entitled', 'disk_guard', 'protected_opening'}:
+                    stop.set()
+                if limit and not stop.is_set():
+                    # Both indexed frontiers may still include in-flight rows.
+                    # Read at most one window, keeping refreshes ahead of history.
+                    active = {key(row) for row, _ in jobs.values()}
+                    rows = [r for r in _next_rows(con, now, limit + len(active))
+                            if key(r) not in active][:limit]
+                    if not rows:
+                        pause_reason = 'current_queue'
+                    pending = []
+                    for row in rows:
+                        head = _report_stamp(_receipt(root, row))
+                        retained = _accepted(root, row) if row['state'] == 'pending' else None
+                        receipt = retained[0] if retained else None
+                        if receipt and (receipt.get('next_check_at_utc') is None
+                                        or receipt['next_check_at_utc'] > now.isoformat()):
+                            _commit(con, root, row, receipt, expected=head)
+                            reused += 1
+                        else:
+                            pending.append((row, head))
+                    con.commit()
+                    overlap = bool(jobs)
+                    for row, head in pending:
+                        if stop.is_set():
+                            break
+                        jobs[_pool().submit(acquire, row)] = row, head
+                        refills += int(overlap)
+                    peak = max(peak, len(jobs))
+                    if len(rows) > len(pending):
+                        continue  # Local reuse left room. No network wait required.
+            if not jobs:
+                break
+            done, _ = wait(jobs, return_when=FIRST_COMPLETED)
+            for future in done:
+                row, head = jobs.pop(future)
+                result = future.result()
+                if result is None:
+                    cancelled += 1
+                    continue
+                calls += 1
+                accepted += int(result['state'] == 'complete')
+                _commit(con, root, row, result, expected=head)
+            con.commit()
+    finally:
+        # Do not let the shared pool outlive this queue turn on a failed
+        # receipt CAS, admission exception or interrupted owner.
+        stop.set()
+        if jobs:
+            wait(jobs)
+    result = {**status(con), 'observed_at_utc': datetime.now(UTC).isoformat(),
+              'attempted_this_run': calls, 'downloaded_this_run': accepted, 'reused_this_run': reused,
+              'elapsed_seconds': round(time.monotonic()-started, 3), 'file_workers': workers,
+              'pause_reason': pause_reason, 'capacity_admission': capacity_pause,
+              'dispatch_version': 2, 'peak_in_flight': peak, 'rolling_refills': refills,
+              'cancelled_before_request': cancelled}
     atomic_write_json(root/'report_files/status.json', result)
     return result

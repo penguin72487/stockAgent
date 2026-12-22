@@ -540,9 +540,16 @@ def _primary_unfinished(conn: sqlite3.Connection) -> bool:
 def _primary_ready(conn: sqlite3.Connection, now: datetime) -> bool:
     """Read the same eligible primary frontier without advancing its cursor."""
     due, values = _due_query(now)
+    # The original OR across pending and refresh selected a full task scan
+    # even when no release was due. Keep the canonical predicate intact, but
+    # expose its two disjoint partial-index ranges within one read snapshot.
+    eligible = f'SELECT 1 FROM tasks WHERE priority<? AND {due}'
+    params = (SECONDARY_VALIDATION_PRIORITY, *values)
     return conn.execute(
-        f'SELECT 1 FROM tasks WHERE priority<? AND {due} LIMIT 1',
-        (SECONDARY_VALIDATION_PRIORITY, *values),
+        f"{eligible} AND state IN ('pending','failed') UNION ALL "
+        f"{eligible} AND state IN ('complete','observed_empty') "
+        "AND next_attempt_at_utc IS NOT NULL AND next_attempt_at_utc<=? LIMIT 1",
+        (*params, *params, now.isoformat()),
     ).fetchone() is not None
 
 

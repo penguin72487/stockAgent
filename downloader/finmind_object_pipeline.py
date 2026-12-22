@@ -59,7 +59,7 @@ def recover_claims(connection):
                        'configuration_sha256 TEXT,observed_at_utc TEXT)')
 
 
-def _claim(connection, task, *, advance_cursor=False):
+def _claim(connection, task, *, advance_cursor=False, commit=True):
     key = (task.dataset, task.data_id, task.partition)
     connection.execute('INSERT INTO finmind_object_prefetch_claims VALUES (?,?,?,?)', (*key, task.state))
     changed = connection.execute("UPDATE tasks SET state='inflight' WHERE dataset=? AND data_id=? AND partition=? AND state=?",
@@ -74,16 +74,18 @@ def _claim(connection, task, *, advance_cursor=False):
                            '(priority INTEGER PRIMARY KEY,last_dataset TEXT NOT NULL)')
         connection.execute('INSERT OR REPLACE INTO dispatch_cursor VALUES (?,?)',
                            (task.priority, task.dataset))
-    connection.commit()  # Crash recovery precedes HTTP/CPU work.
+    if commit:
+        connection.commit()  # Grouped callers must commit before HTTP/CPU work.
 
 
-def _release(connection, task):
+def _release(connection, task, *, commit=True):
     key = (task.dataset, task.data_id, task.partition)
     connection.execute('UPDATE tasks SET state=(SELECT prior_state FROM finmind_object_prefetch_claims c '
                        'WHERE c.dataset=tasks.dataset AND c.data_id=tasks.data_id AND c.partition=tasks.partition) '
                        "WHERE dataset=? AND data_id=? AND partition=? AND state='inflight'", key)
     connection.execute('DELETE FROM finmind_object_prefetch_claims WHERE dataset=? AND data_id=? AND partition=?', key)
-    connection.commit()
+    if commit:
+        connection.commit()
 
 
 def _fetch(limiter, root, task, token):

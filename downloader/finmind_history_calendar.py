@@ -99,6 +99,24 @@ def arrival_density(closures: HistoryClosures, dataset: str, now: datetime) -> d
             'receipt_sha256': closures.receipt_sha256}
 
 
+def _mark_closed_sql(connection: sqlite3.Connection) -> str:
+    """Prefer narrow date seeks over visiting every empty result to fetch its date."""
+    statement = ("UPDATE tasks{access} SET state='non_session',next_attempt_at_utc=NULL "
+                 "WHERE dataset=? AND rows=0 AND state IN ('pending','failed','observed_empty') "
+                 "AND partition IN (SELECT day FROM finmind_history_closed_days)")
+    # A queue without statistics may scan the entire priority index. Only use
+    # the hint when SQLite plans a date lookup. The predicates stay identical.
+    name = 'idx_finmind_priority_dataset_partition'
+    if connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND tbl_name='tasks' AND name=?", (name,)
+    ).fetchone():
+        hinted = statement.format(access=' INDEXED BY ' + name)
+        plan = connection.execute("EXPLAIN QUERY PLAN " + hinted, ('',))
+        if any(name in row[3] and 'partition=?' in row[3] for row in plan):
+            return hinted
+    return statement.format(access='')
+
+
 def reconcile_closures(connection: sqlite3.Connection, sources: Mapping[str, Any],
                        official_sessions: Any, now: datetime, *, day_decision=None,
                        additional_calendars: Mapping[str, HistoryClosures] | None = None) -> HistoryClosures:
@@ -152,6 +170,7 @@ def reconcile_closures(connection: sqlite3.Connection, sources: Mapping[str, Any
                 or any(not scope.first <= day <= scope.last for day in scope.days)):
             raise ValueError('invalid_additional_cash_calendar_scope')
     connection.execute('CREATE TEMP TABLE IF NOT EXISTS finmind_history_closed_days (day TEXT PRIMARY KEY)')
+    mark_closed = _mark_closed_sql(connection)
     conflicts: set[str] = set()
     active = set()
     scoped_metadata = {}
@@ -192,10 +211,7 @@ def reconcile_closures(connection: sqlite3.Connection, sources: Mapping[str, Any
                     (replay_from, dataset, min(removed), replay_from, replay_from,
                      source.first.isoformat(), replay_from))
         if dataset in active:
-            connection.execute(
-                "UPDATE tasks SET state='non_session',next_attempt_at_utc=NULL WHERE dataset=? AND rows=0 "
-                "AND state IN ('pending','failed','observed_empty') AND partition IN (SELECT day FROM finmind_history_closed_days)",
-                (dataset,))
+            connection.execute(mark_closed, (dataset,))
             connection.execute(
                 "UPDATE tasks SET state='pending',next_attempt_at_utc=NULL WHERE dataset=? AND state='non_session' "
                 'AND partition NOT IN (SELECT day FROM finmind_history_closed_days)', (dataset,))

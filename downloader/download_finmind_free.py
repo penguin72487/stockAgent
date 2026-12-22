@@ -65,7 +65,8 @@ _TRAFFIC_WRITE_LOCK = threading.Lock()
 
 def _reset_traffic_write_lock() -> None:
     # A child must not inherit a lock held by a parent thread at fork time.
-    global _TRAFFIC_WRITE_LOCK
+    global _TRAFFIC_WRITE_LOCK, _traffic_cycles
+    _traffic_cycles = {}
     _TRAFFIC_WRITE_LOCK = threading.Lock()
 
 
@@ -220,40 +221,98 @@ def _record_request_start(root: Path, dataset: str) -> None:
         _TRAFFIC_WRITE_LOCK.release()
 
 
+# A worker cycle may reuse its own WAL writer. Unscoped requests still close
+# on return. No open read transaction, buffered registration or shared cursor.
+_traffic_cycles = {}
+
+
+def _traffic_cycle_open(root: Path):
+    path = (root / "request_traffic.sqlite3").resolve()
+    with _TRAFFIC_WRITE_LOCK:
+        entry = _traffic_cycles.setdefault(path, [0, None, None])
+        entry[0] += 1
+        return path, os.getpid()
+
+
+def _traffic_cycle_close(ticket):
+    path, owner = ticket
+    if os.getpid() != owner:
+        return
+    with _TRAFFIC_WRITE_LOCK:
+        entry = _traffic_cycles[path]
+        entry[0] -= 1
+        if not entry[0]:
+            del _traffic_cycles[path]
+            if entry[1] is not None:
+                entry[1].close()
+
+
+def _traffic_files(path):
+    # Detect a replaced DB or a detached WAL before the next admission.
+    files = (path, path.with_name(path.name + "-wal"), path.with_name(path.name + "-shm"))
+    return tuple((st.st_dev, st.st_ino) for st in (p.stat() for p in files))
+
+
 def _write_request_start(root: Path, dataset: str, *, timeout: float) -> None:
-    """One closed, FULL-synchronized connection; called inside the local gate."""
+    """Called with the process gate held. FULL commit always precedes HTTP."""
     path = root / "request_traffic.sqlite3"
     stage = 'connect'
+    entry = None
+    connection = None
+    keep = False
     try:
-        with closing(sqlite3.connect(path, timeout=timeout)) as connection:
+        if _traffic_cycles:
+            path = path.resolve()
+            entry = _traffic_cycles.get(path)
+        if entry is not None:
+            connection = entry[1]
+        if connection is not None:
+            stage = 'identity'
+            if entry[2] != _traffic_files(path) or connection.in_transaction:
+                raise ProviderError('local_traffic_unavailable', retry_after=60)
+            connection.execute(f"PRAGMA busy_timeout={max(0, int(timeout * 1000))}")
+        else:
+            connection = sqlite3.connect(path, timeout=timeout, check_same_thread=entry is None)
             stage = 'journal_mode'
             mode = connection.execute("PRAGMA journal_mode=WAL").fetchone()[0]
             if mode != 'wal':
                 raise ProviderError('local_traffic_unavailable', retry_after=60)
             connection.execute("PRAGMA synchronous=FULL")
-            with connection:
-                stage = 'schema'
-                connection.execute(
-                    "CREATE TABLE IF NOT EXISTS requests ("
-                    "started_at_utc TEXT NOT NULL, dataset TEXT NOT NULL)"
-                )
-                connection.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_finmind_requests_started "
-                    "ON requests(started_at_utc)"
-                )
-                stage = 'insert'
-                connection.execute(
-                    "INSERT INTO requests (started_at_utc, dataset) VALUES (?, ?)",
-                    (_iso(_utc_now()), dataset),
-                )
-                stage = 'commit'
-            stage = 'close'
-    except sqlite3.Error as error:
+            stage = 'schema'
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS requests (started_at_utc TEXT NOT NULL, dataset TEXT NOT NULL)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_finmind_requests_started ON requests(started_at_utc)"
+            )
+            if entry is not None:
+                entry[2] = _traffic_files(path)
+        with connection:
+            stage = 'insert'
+            connection.execute(
+                "INSERT INTO requests (started_at_utc, dataset) VALUES (?, ?)",
+                (_iso(_utc_now()), dataset),
+            )
+            stage = 'commit'
+        if entry is not None:
+            if entry[2] != _traffic_files(path):
+                raise ProviderError('local_traffic_unavailable', retry_after=60)
+            entry[1] = connection
+            keep = True
+    except (sqlite3.Error, OSError) as error:
         busy = getattr(error, 'sqlite_errorcode', 0) & 0xff in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
         logging.getLogger(__name__).warning('finmind_traffic_preflight_failed stage=%s sqlite_name=%s',
                                            stage, getattr(error, 'sqlite_errorname', 'unknown'))
         raise ProviderError('local_traffic_busy' if busy else 'local_traffic_unavailable',
                             retry_after=15 if busy else 60) from None
+    finally:
+        if not keep and connection is not None:
+            if entry is not None:
+                entry[1] = entry[2] = None
+            try:
+                connection.close()
+            except sqlite3.Error:
+                raise ProviderError('local_traffic_unavailable', retry_after=60) from None
 
 
 def _calendar_dates(rows: list[dict[str, Any]]) -> list[date]:

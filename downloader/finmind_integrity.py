@@ -60,11 +60,17 @@ def _cold_candidates(root, tasks):
 
 # Cold evidence is separate from the request queue. The queue owner still
 # controls all repair. No lost lock, index miss or I/O exception creates work.
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from concurrent.futures import ThreadPoolExecutor
+import subprocess
+import sys
+import threading
+import time
 import os
 import zipfile
 import zlib
 
+_OWNER_ROOT = Path('/root/stockAgent/data_finmind/complement')
 _COLD_TABLE = 'finmind_integrity_cold_v1'
 _COLD_ERRORS = (OSError, ValueError, RuntimeError, KeyError, TypeError, sqlite3.Error,
                 EOFError, zipfile.BadZipFile, zlib.error)
@@ -194,9 +200,6 @@ def _plan_cold(connection, root, tasks, repair):
 
 def verify_cold_object(connection, root, *, stage, version, object_sha256):
     """Explicit owner-only cold turn. One object, one authority, no task writes."""
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-
     if stage not in ('receipt_pending','payload_pending') or connection.in_transaction:
         raise ValueError('require a committed cold turn')
     cursor = connection.execute(
@@ -205,9 +208,18 @@ def verify_cold_object(connection, root, *, stage, version, object_sha256):
         "WHERE e.stage=? AND e.version=? AND e.object=?", (stage,version,object_sha256))
     fields = [item[0] for item in cursor.description]
     tasks = [dict(zip(fields,row)) for row in cursor.fetchall()]
+    info, changes = _prepare_cold(root, tasks, stage, version, object_sha256)
+    info['updated'] = _accept_cold(connection, changes)
+    return info
+
+
+def _prepare_cold(root, tasks, stage, version, object_sha256, *, stamp=None, stop=None):
+    # Only this side does cold file I/O. It cannot mutate the owner database.
+    import pyarrow as pa
+    import pyarrow.parquet as pq
     tasks = [r for r in tasks if r['state']=='complete' and r['cold_ticket']==_ticket(r)]
     if not tasks:
-        return {'checked':0,'updated':0,'reason':'no_current_tickets'}
+        return {'checked':0,'updated':0,'reason':'no_current_tickets'}, []
     changes = []
     try:
         names = _names(root, _cold_candidates(root, tasks))
@@ -216,6 +228,15 @@ def verify_cold_object(connection, root, *, stage, version, object_sha256):
         with _index(root) as (h, db, active, cold, fixed, doc):
             if active != version:
                 raise ValueError('fixed version changed')
+            if stop is not None and stop.is_set():
+                raise RuntimeError('audit owner closing')
+            if stamp is not None:
+                current = tuple((str(p), h._signature(p)) for p in (
+                    fixed.pin, fixed.manifest_path, doc, doc.with_suffix('.sqlite')))
+                if stamp and current != stamp[0]:
+                    raise RuntimeError('audit authority changed')
+                if not stamp:
+                    stamp.append(current)
             receipts = stage == 'receipt_pending'
             requests = names if receipts else {
                 r['integrity_rowid']: json.loads(r['cold_detail'])['name'] for r in tasks}
@@ -267,16 +288,29 @@ def verify_cold_object(connection, root, *, stage, version, object_sha256):
                             or pq.ParquetFile(pa.BufferReader(raw)).metadata.num_rows!=task['rows']):
                         raise ValueError('payload content mismatch')
                     next_stage, next_object, detail = 'verified',object_sha256,task['cold_detail']
-                changes.append((next_stage,next_object,detail,rid,task['cold_ticket'],stage,version,object_sha256))
+                changes.append((next_stage,next_object,detail,rid,task['cold_ticket'],stage,version,
+                                object_sha256,task['cold_detail'],rid,task['dataset'],task['data_id'],
+                                task['partition'],task['receipt_path'],task['rows']))
         if len(_names(root,_cold_candidates(root,tasks))) != len(tasks):
             raise ValueError('receipt generation changed')
     except _COLD_ERRORS + (pa.ArrowException,) as exc:
-        return {'checked':len(tasks),'updated':0,'deferred':type(exc).__name__}
+        return {'checked':len(tasks),'updated':0,'deferred':type(exc).__name__}, []
+    return {'checked':len(tasks),'updated':0}, changes
+
+
+def _accept_cold(connection, changes):
+    if not changes:
+        return 0
+    if connection.in_transaction:
+        raise ValueError('cannot adopt inside an open queue transaction')
     with _transaction(connection):
         updated = connection.executemany(
             'UPDATE finmind_integrity_cold_v1 SET stage=?,object=?,detail=? '
-            'WHERE task_id=? AND ticket=? AND stage=? AND version=? AND object=?', changes).rowcount
-    return {'checked':len(tasks),'updated':updated}
+            'WHERE task_id=? AND ticket=? AND stage=? AND version=? AND object=? AND detail=? '
+            "AND EXISTS (SELECT 1 FROM tasks t WHERE t.rowid=? AND t.state='complete' "
+            'AND t.dataset=? AND t.data_id=? AND t.partition=? AND t.receipt_path=? AND t.rows=?)',
+            changes).rowcount
+    return updated
 
 
 def audit_queue(connection: sqlite3.Connection, root: Path, *, after_rowid: int = 0,
@@ -357,6 +391,197 @@ def audit_queue(connection: sqlite3.Connection, root: Path, *, after_rowid: int 
 
 
 
+def _pending_window(db, stage, cursor, offset, limit):
+    """Use the stage/version/object/rowid index, with one non-overlapping wrap."""
+    if not (isinstance(cursor, list) and len(cursor) == 2 and
+            all(isinstance(x, str) and len(x) == 64 for x in cursor)):
+        cursor, offset = ['', ''], 0
+    if type(offset) is not int or not 0 <= offset < 2**63:
+        offset = 0
+    rows = []
+    for relation in ('>', '<='):
+        if len(rows) >= limit or (relation == '<=' and not cursor[0]):
+            break
+        query = (
+            'SELECT e.version,e.object,e.ticket AS cold_ticket,e.detail AS cold_detail,'
+            't.rowid AS integrity_rowid,t.dataset,t.data_id,t.partition,t.receipt_path,t.rows,t.state '
+            'FROM finmind_integrity_cold_v1 e INDEXED BY idx_finmind_cold_object_v1 '
+            'CROSS JOIN tasks t ON t.rowid=e.task_id '
+            'WHERE e.stage=? AND (e.version,e.object,e.task_id)' + relation + '(?,?,?) '
+            'ORDER BY e.version,e.object,e.task_id LIMIT ?')
+        found = db.execute(query, (stage, *cursor, offset, limit - len(rows)))
+        fields = [x[0] for x in found.description]
+        rows.extend(dict(zip(fields, r)) for r in found.fetchall())
+    return rows
+
+
+def _queue_identity(root):
+    path = root / 'queue.sqlite3'
+    if path.is_symlink() or path.resolve(strict=True) != path:
+        raise ValueError('redirected queue')
+    st = path.stat()
+    return st.st_dev, st.st_ino
+
+
+def _cold_window(root, generation, previous, limit, stop):
+    """No provider calls or writes. Close SQLite before touching a ZIP."""
+    started = time.monotonic()
+    if root != _OWNER_ROOT or _queue_identity(root) != generation:
+        raise RuntimeError('owner generation changed')
+    previous = previous if isinstance(previous, dict) else {}
+    cursors = dict(previous.get('cursor') or {})
+    offsets = dict(previous.get('cursor_rows') or {})
+    stages = ('receipt_pending', 'payload_pending')
+    path = root / 'queue.sqlite3'
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
+        db.execute('PRAGMA query_only=ON')
+        db.set_progress_handler(stop.is_set, 1000)
+        # Look ahead one window to avoid splitting the last physical pack.
+        pending = {s: _pending_window(db, s, cursors.get(s), offsets.get(s), 2 * limit)
+                   for s in stages}
+    summary = dict(checked=0, updated=0, objects=0, deferred_objects=0,
+                   cursor=cursors, cursor_rows=offsets, by_stage={})
+    stamp, changes = [], []
+    for stage in stages:
+        groups = {}
+        consumed = 0
+        for row in pending[stage]:
+            groups.setdefault((row['version'], row['object']), []).append(row)
+        for (version, obj), tasks in groups.items():
+            if stop.is_set():
+                raise RuntimeError('owner closing')
+            if consumed >= limit:
+                break
+            info, updates = _prepare_cold(root, tasks, stage, version, obj,
+                                          stamp=stamp, stop=stop)
+            changes.extend(updates)
+            consumed += len(tasks)
+            cursors[stage] = [version, obj]
+            offsets[stage] = tasks[-1]['integrity_rowid']
+            summary['stage'] = stage
+            summary['objects'] += 1
+            summary['checked'] += info['checked']
+            if 'deferred' in info:
+                summary['deferred_objects'] += 1
+                summary['deferred'] = info['deferred']
+        summary['by_stage'][stage] = consumed
+    summary['read_seconds'] = round(time.monotonic() - started, 6)
+    return summary, stamp, changes
+
+
+_SWEEP_CODE = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+_SWEEP_CMD = 'from downloader.finmind_integrity import _child_window; _child_window()'
+
+
+def _child_window():
+    """Separate interpreter, ZIP slot and GIL. No inherited owner handles."""
+    generation, previous, limit, code = json.loads(sys.stdin.buffer.read())
+    started = time.monotonic()
+    try:
+        if code != _SWEEP_CODE:
+            result = (dict(previous, deferred='worker_version_changed', checked=0, updated=0), [], [])
+        else:
+            result = _cold_window(_OWNER_ROOT, tuple(generation), previous, limit, threading.Event())
+    except Exception as exc:
+        result = (dict(previous, deferred=type(exc).__name__, updated=0, checked=0,
+                       read_seconds=round(time.monotonic() - started, 6)), [], [])
+    sys.stdout.buffer.write(json.dumps(result, separators=(',', ':')).encode())
+
+
+def _exchange(child, request):
+    raw, _ = child.communicate(request)
+    if child.returncode:
+        raise RuntimeError('cold reader exited')
+    return json.loads(raw)
+
+
+def _still_missing(root, relative):
+    # Only a positive ENOENT under an unredirected parent is eligible.
+    path = root / relative
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return path.is_relative_to(root) and path.resolve() == path
+    except OSError:
+        pass
+    return False
+
+
+class ColdOwner:
+    """A single read-only child inside the existing Complement owner lock.
+
+    Only the original queue connection adopts results. An independent writer
+    would invalidate the status reader's PRAGMA data_version on every window.
+    """
+    def __init__(self, root):
+        self.root = Path(root).absolute()
+        self.pending = self.generation = self.child = None
+        self.closed = False
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='finmind-cold')
+
+    def _accept(self, db, future):
+        from stockagent.data_sync import finmind_history_reader as h
+        info, stamp, changes = future.result()
+        if changes:
+            (claims,) = stamp
+            if (len(claims) != 4 or any(h._signature(Path(p)) != tuple(sig) for p, sig in claims)):
+                info.update(deferred='authority_changed', stale=len(changes))
+                return info
+            valid = [x for x in changes if _still_missing(self.root, x[-2])]
+            info['updated'] = _accept_cold(db, valid)
+            info['stale'] = len(changes) - info['updated']
+        return info
+
+    def poll(self, db, root, previous, limit):
+        if self.closed or root.absolute() != self.root or self.root != _OWNER_ROOT:
+            raise ValueError('unregistered or closed owner')
+        if db.in_transaction:
+            return None
+        if self.pending is not None and not self.pending.done():
+            return dict(previous or {}, running=True)
+        if not _exists(db):
+            return None
+        identity = _queue_identity(self.root)
+        if self.generation is None:
+            if Path(db.execute('PRAGMA database_list').fetchone()[2]) != self.root/'queue.sqlite3':
+                raise ValueError('unexpected queue connection')
+            self.generation = identity
+        if self.generation != identity:
+            raise RuntimeError('owner queue changed')
+        info = dict(previous or {}, checked=0, updated=0)
+        if self.pending is not None:
+            done, self.pending = self.pending, None
+            try:
+                info = self._accept(db, done)
+            except Exception as exc:
+                # An isolated proof failure can never fail a network batch.
+                info.update(deferred=type(exc).__name__)
+        if not db.execute("SELECT 1 FROM finmind_integrity_cold_v1 "
+                          "WHERE stage IN ('receipt_pending','payload_pending') LIMIT 1").fetchone():
+            return dict(info, running=False)
+        checkpoint = {k: info[k] for k in ('cursor', 'cursor_rows') if k in info}
+        request = json.dumps([identity, checkpoint, limit, _SWEEP_CODE]).encode()
+        self.child = subprocess.Popen(
+            [sys.executable, '-B', '-c', _SWEEP_CMD], cwd=Path(__file__).resolve().parents[1],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            close_fds=True)
+        self.pending = self.pool.submit(_exchange, self.child, request)
+        return dict(info, running=True, started_at_utc=datetime.now(UTC).isoformat(), pid=self.child.pid)
+
+    def close(self):
+        self.closed = True
+        # A child owns only a read-only SQLite connection or a read lease.
+        # Never wait for slow cold media or for the publisher on shutdown.
+        if self.child is not None and self.child.poll() is None:
+            self.child.terminate()
+            try:
+                self.child.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                self.child.kill()
+        self.pool.shutdown(wait=True, cancel_futures=False)
+        self.pending = self.child = None
+
+
 def _cold_step(connection, root, previous):
     """One original-owner turn. No access to market APIs or task creation."""
     if connection.in_transaction or not _exists(connection):
@@ -387,7 +612,7 @@ def _cold_step(connection, root, previous):
     return None
 
 
-def audit_completed_batch(connection: sqlite3.Connection, root: Path, *, limit: int = 512) -> dict:
+def audit_completed_batch(connection: sqlite3.Connection, root: Path, owner=None, *, limit: int = 512) -> dict:
     """Resume a rotating audit on each normal worker batch, without full rescans."""
     path = root / "integrity_status.json"
     try:
@@ -399,10 +624,13 @@ def audit_completed_batch(connection: sqlite3.Connection, root: Path, *, limit: 
     result.update(cursor=0 if result["end_of_sweep"] else result["last_rowid"],
                   completed_sweeps=int(previous.get("completed_sweeps", 0)) + int(result["end_of_sweep"]),
                   total_requeued=int(previous.get("total_requeued", 0)) + result["requeued"])
-    if root.absolute() == Path('/root/stockAgent/data_finmind/complement'):
+    if root.absolute() == _OWNER_ROOT:
         previous_step = previous.get('cold_turn')
         try:
-            step = _cold_step(connection, root, previous_step)
+            if owner is None:
+                step = _cold_step(connection, root, previous_step)
+            else:
+                step = owner.poll(connection, root, previous_step, limit)
         except _COLD_ERRORS as exc:
             step = dict(deferred=type(exc).__name__,updated=0)
         if step is not None:

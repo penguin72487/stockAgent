@@ -52,31 +52,94 @@ def run(runtime, **changes):
             limiter, 'not-a-token', **options)
 
 
-def test_scheduled_catchup_depends_on_both_verified_account_and_local_hour(tmp_path):
-    from downloader.finmind_account import USER_INFO_URL
-    from downloader.download_finmind_free import _record_request_start
+def test_verified_interval_stays_fixed_while_behind(runtime, monkeypatch):
+    from downloader.finmind_pacing import FinMindRateLimiter
+    limiter = FinMindRateLimiter(1/7.5, state_dir=runtime[0]/'isolated')
+    rec = []
+    def fetch(*args):
+        rec.append(limiter.interval_seconds)
+        return rows(args[3]), {}
+    monkeypatch.setattr(pipeline, '_fetch', fetch)
+    result = run(runtime, limiter=limiter, overlap_options=True)
+    assert rec == [3600/20000] * 4 and result['accepted_requests'] == 4
+    assert json.loads((runtime[0]/'json_pipeline_last.json').read_bytes())['account_interval_seconds'] == .18
 
-    _record_request_start(tmp_path, US)  # Create the same indexed WAL as production.
-    account = {'source': USER_INFO_URL, 'tier': 'SponsorPro', 'official_requests_per_hour': 20_000,
-               'observed_at_utc': NOW.isoformat(), 'provider_used_in_hour': 19_000}
-    with pipeline.Sessions(traffic_root=tmp_path) as sessions:
-        def enabled(stamp=NOW, available=360, configured_account=account, scheduled=True):
-            return pipeline._can_recover_idle_slots(configured_account, available, sessions,
-                                                   stamp, scheduled=scheduled)
 
-        assert enabled()
-        assert not enabled(available=359)
-        assert not enabled(scheduled=False)
-        assert not enabled(configured_account={**account, 'tier': 'Sponsor', 'official_requests_per_hour': 6000})
-        assert not enabled(configured_account={**account, 'source': None})
-        assert not enabled(stamp=NOW + timedelta(seconds=60))
-        with sqlite3.connect(tmp_path / 'request_traffic.sqlite3') as traffic:
-            traffic.executemany('INSERT INTO requests VALUES (?,?)',
-                                [((NOW - timedelta(minutes=30)).isoformat(), US)] * 19_635)
-        assert not enabled(stamp=NOW + timedelta(seconds=1))
+def test_scheduled_small_replies_return_credit_within_physical_limit():
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+    maximum = 64 * 1024**2
+    queue = pipeline._Inbox(True, 16, 4, maximum, 16*maximum)
+    task = SimpleNamespace(dataset=US, kind='id_day', priority=8, state='pending')
+    jobs = {Future(): task for _ in range(12)}
+    assert queue.slots(jobs, set()) == 0
+    for f in list(jobs)[:2]:
+        f.set_result(([{'symbol':'A','price':1.}], {}))
+    assert queue.slots(jobs, set()) == 0
+    for f in list(jobs)[2:]:
+        f.set_result(([{'symbol':'A','price':1.}], {}))
+    assert queue.slots(jobs, set()) == 11
+    queue.observe(11)
+    assert queue.report()['peak_reserved_bytes'] <= 16*maximum
+    assert queue.slots(jobs, set(jobs)) == 12
+    large = Future()
+    large.set_result((object(), {}))
+    assert queue.slots({large:task}, set()) == 11
+    bad = Future()
+    bad.set_exception(OSError())
+    assert queue.slots({bad:task}, set()) == 0
+    assert pipeline._small_reply_bytes([[[[[[[[1]]]]]]]], maximum) == maximum
 
-    with pipeline.Sessions() as missing_ledger:
-        assert not pipeline._can_recover_idle_slots(account, 1000, missing_ledger, NOW, scheduled=True)
+
+def test_grouped_claims_durable_before_submission_and_separate_from_store(runtime, monkeypatch):
+    from downloader.finmind_pacing import FinMindRateLimiter
+    root, db = runtime
+    worker._add_tasks(db, [(US, 'K%04d' % i, '2024-06-03', 'id_day', 8) for i in range(28)])
+    db.commit()
+    fetched, release = [], threading.Event()
+    original = worker._store
+    def fetch(_s, _l, _r, task, *_args):
+        with sqlite3.connect(root/'queue.sqlite3') as inspect:
+            assert inspect.execute('select count(*) from finmind_object_prefetch_claims where '
+                    'data_id=?', (task.data_id,)).fetchone()[0] == 1
+        fetched.append(task.data_id)
+        if len(fetched) >= 18:
+            release.set()
+        return rows(task), {}
+    def store(*args, **kwargs):
+        assert release.wait(12)
+        return original(*args, **kwargs)
+    monkeypatch.setattr(pipeline, '_fetch', fetch)
+    monkeypatch.setattr(worker, '_store', store)
+    result = run(runtime, limiter=FinMindRateLimiter(.18, state_dir=root/'private'),
+                 overlap_options=True, max_calls=32, config=pipeline.settings())
+    assert result['accepted_requests'] == len(set(fetched)) == 32
+    status = json.loads((root/'json_pipeline_last.json').read_bytes())['response_queue']
+    assert status['enabled'] and status['peak_waiting_responses'] > 0
+    assert status['grouped_claims'] == 32 and status['admission_commits'] < 32
+    assert status['peak_reserved_bytes'] <= pipeline.settings()['max_buffered_response_bytes']
+    assert not db.execute('select 1 from finmind_object_prefetch_claims').fetchone()
+
+
+def test_grouped_claim_conflict_rolls_back_before_network(runtime, monkeypatch):
+    from downloader import finmind_object_pipeline as object_pipeline
+    from downloader.finmind_pacing import FinMindRateLimiter
+    root, db = runtime
+    original = object_pipeline._claim
+    seen, sent = [], []
+    def conflict(c, t, **kw):
+        seen.append(t)
+        if len(seen) == 2:
+            raise RuntimeError('claim_conflict')
+        original(c, t, **kw)
+    monkeypatch.setattr(object_pipeline, '_claim', conflict)
+    monkeypatch.setattr(pipeline, '_fetch', lambda *args: sent.append(args))
+    with pytest.raises(RuntimeError, match='claim_conflict'):
+        run(runtime, limiter=FinMindRateLimiter(.18, state_dir=root/'private'),
+            overlap_options=True, config=pipeline.settings())
+    assert not sent and not db.in_transaction
+    assert not db.execute('select 1 from finmind_object_prefetch_claims').fetchone()
+    assert db.execute("select count(*) from tasks where state='pending'").fetchone()[0] == 4
 
 
 def test_new_release_can_run_while_a_scheduled_history_request_is_in_flight(runtime, monkeypatch):

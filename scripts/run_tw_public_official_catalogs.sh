@@ -38,14 +38,31 @@ record_etf_dispatch() {
     echo "[tw-public-catalogs] unable to record ETF dispatch status" >&2
   fi
 }
+# Probe the actual registered target before waiting on the opening lock.
+# Do not stage a retry-only batch when native publication has no capacity.
+# The provider still budgets every real write after admission.
+source scripts/runtime_env.sh
+download_rc=0
+new_versions=0
+source_root=/srv/stockagent-live/data_tw_public
+working_root="$(run_fintech_python -c 'import sys; from stockagent.service_layout import canonical_service_path; print(canonical_service_path(sys.argv[1]))' "$source_root")"
+if run_fintech_python scripts/check_acquisition_capacity.py --path "$working_root"; then
+  :
+else
+  capacity_rc=$?
+  if (( etf_history_round )); then
+    if (( capacity_rc == 75 )); then record_etf_dispatch waiting_capacity
+    else record_etf_dispatch retry_pending; fi
+  fi
+  exit "$capacity_rc"
+fi
 if (( etf_history_round )); then
   if ! flock -n 9; then
     record_etf_dispatch waiting_source_lock 480
     # Only the working table needs an exclusive lease. Acquire immutable
     # provider responses while readers hold it, then drain and adopt locally.
     stage_control="$(mktemp -d)"
-    (source scripts/runtime_env.sh
-     run_fintech_python scripts/stage_yuanta_etf_responses.py --stop-file "$stage_control/stop") 9>&- &
+    (run_fintech_python scripts/stage_yuanta_etf_responses.py --stop-file "$stage_control/stop") 9>&- &
     stage_pid=$!
     finish_preparation() {
       touch "$stage_control/stop"
@@ -79,14 +96,6 @@ else
   flock -w 1800 9 || { echo "[tw-public-catalogs] canonical source writer stayed active for 30 minutes" >&2; exit 75; }
 fi
 
-source scripts/runtime_env.sh
-download_rc=0
-new_versions=0
-source_root=/srv/stockagent-live/data_tw_public
-if (( !etf_history_round )); then
-  working_root="$(run_fintech_python -c 'import sys; from stockagent.service_layout import canonical_service_path; print(canonical_service_path(sys.argv[1]))' "$source_root")"
-  run_fintech_python scripts/check_acquisition_capacity.py --path "$working_root"
-fi
 merge_download_result() {
   local rc="$1"
   if (( rc != 0 && (download_rc == 0 || download_rc == 75) )); then

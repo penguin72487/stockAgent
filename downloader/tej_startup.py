@@ -286,6 +286,65 @@ def drain_interactive_transport(root: Path, *, timeout_seconds: float = 1900) ->
         return {'state': 'interactive_relay_drained', 'provider_queries_sent': 0}
 
 
+def _desktop_code_stage(pinned, bridge) -> str:
+    """Stage immutable code only, keeping a read lease until this attempt exits."""
+    if len(pinned) != 2 or any(not re.fullmatch(r'[0-9a-f]{64}', digest) for _, digest in pinned):
+        raise ValueError('Two exact desktop release identities required')
+    # Local mutexes avoid duplicate copies in one interactive session. CreateNew,
+    # atomic no-overwrite rename and the final digest cover cross-session races.
+    # A failed staging file is never executed or removed by a later invocation.
+    ps = r"""
+$ErrorActionPreference='Stop'
+$tejLeases=[Collections.Generic.List[IO.FileStream]]::new()
+function Resolve-TejOwnedCode($sourcePath,$digest,$kind){
+    $base=[Environment]::GetFolderPath('LocalApplicationData')
+    if($base -notmatch '^[A-Za-z]:\\'){throw 'Local Windows storage required'}
+    $bridge=($kind -ceq 'bridge')
+    $parts=if($bridge){@('StockAgent','TEJSmartWizard','bridge-cache',$digest)}else{@('StockAgent','TEJStartup','code-cache',$digest)}
+    foreach($part in $parts){
+        $base=[IO.Path]::Combine($base,$part)
+        if(![IO.Directory]::Exists($base)){[void][IO.Directory]::CreateDirectory($base)}
+        if(([IO.File]::GetAttributes($base) -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Desktop code directory redirected'}
+    }
+    $final=[IO.Path]::Combine($base,($kind+'.ps1'))
+    if(![IO.File]::Exists($final)){
+        $mutex=[Threading.Mutex]::new($false,'Local\StockAgentTEJCode-'+$digest)
+        $owned=$false
+        try{
+            try{$owned=$mutex.WaitOne(5000)}catch [Threading.AbandonedMutexException]{$owned=$true}
+            if(!$owned){throw 'Desktop code publication busy'}
+            if(![IO.File]::Exists($final)){
+                $size=([IO.FileInfo]::new($sourcePath)).Length
+                if($size -lt 1 -or $size -gt 262144){throw 'Invalid release size'}
+                $bytes=[IO.File]::ReadAllBytes($sourcePath)
+                $sha=[Security.Cryptography.SHA256]::Create()
+                try{$copied=[BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','').ToLowerInvariant()}finally{$sha.Dispose()}
+                if($copied -cne $digest){throw 'Pinned desktop source differs'}
+                $tmpCode=$final+'.'+[Guid]::NewGuid().ToString('N')+'.tmp'
+                $out=[IO.File]::Open($tmpCode,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+                try{$out.Write($bytes,0,$bytes.Length);$out.Flush($true)}finally{$out.Dispose()}
+                try{[IO.File]::Move($tmpCode,$final)}catch [IO.IOException]{if(![IO.File]::Exists($final)){throw}}
+            }
+        }finally{
+            if($owned){$mutex.ReleaseMutex()}
+            $mutex.Dispose()
+        }
+    }
+    $invalid=[IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory
+    if(([IO.File]::GetAttributes($final) -band $invalid) -ne 0){throw 'Desktop code target redirected'}
+    $lease=[IO.File]::Open($final,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+    $tejLeases.Add($lease)
+    if($lease.Length -lt 1 -or $lease.Length -gt 262144 -or (Get-FileHash -InputStream $lease -Algorithm SHA256).Hash.ToLowerInvariant() -cne $digest){throw 'Pinned startup code differs'}
+    return $final
+}
+try{
+"""
+    for i, ((script, digest), kind) in enumerate(zip(pinned, ('start', 'bridge'))):
+        ps += (f"$p{i}=Resolve-TejOwnedCode " + bridge.quote(bridge.windows_path(script)) +
+               ' ' + bridge.quote(digest) + ' ' + bridge.quote(kind) + ';')
+    return ps.strip() + ' '
+
+
 def bootstrap(root: Path, repo: Path, windows_session_id: int, *, config: dict) -> dict:
     """Caller holds the canonical dataset lock; no provider request is issued."""
     from downloader.tej_history import DesktopBridge, connect
@@ -327,19 +386,13 @@ def bootstrap(root: Path, repo: Path, windows_session_id: int, *, config: dict) 
         else:
             atomic_write_bytes(release, code)
         pinned.append((release, digest))
-    # Stage immutable code on Windows, as the canonical bridge already does.
-    # Do not hash a mutable checkout twice or execute a UNC script directly.
-    command = "$ErrorActionPreference='Stop';$d=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) ('StockAgent\\TEJStartup\\worker-'+[Guid]::NewGuid().ToString('N'));[void](New-Item -ItemType Directory -Path $d);"
-    for i, (script, digest) in enumerate(pinned):
-        command += ('$p'+str(i)+"=Join-Path $d '"+str(i)+".ps1';Copy-Item -LiteralPath "+
-            DesktopBridge.quote(DesktopBridge.windows_path(script))+' -Destination $p'+str(i)+';'+
-            'if((Get-FileHash -LiteralPath $p'+str(i)+').Hash.ToLowerInvariant() -cne '+
-            DesktopBridge.quote(digest)+"){throw 'Pinned startup code differs'};")
+    command = _desktop_code_stage(pinned, DesktopBridge)
     command += ('& $p0 -BridgeScript $p1'+
         ' -Session '+DesktopBridge.quote(DesktopBridge.windows_path(session_path))+
         ' -OwnedWorkbook '+DesktopBridge.quote(policy['owned_workbook_windows'])+
         ' -Output '+DesktopBridge.quote(DesktopBridge.windows_path(output))+
-        ' -WindowsSessionId '+str(windows_session_id))
+        ' -WindowsSessionId '+str(windows_session_id)+
+        '}finally{foreach($lease in $tejLeases){$lease.Dispose()}}')
     status = {'contract': CONTRACT, 'state': 'desktop_startup_unverified', 'provider_queries_sent': 0,
               'observed_at_utc': datetime.now(UTC).isoformat()}
     output.parent.mkdir(parents=True, exist_ok=True)
