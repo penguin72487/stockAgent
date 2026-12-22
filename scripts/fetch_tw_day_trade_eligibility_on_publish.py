@@ -11,6 +11,7 @@ and atomically updating the mutable live rule tree.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, time as datetime_time, timedelta
 import fcntl
@@ -311,8 +312,290 @@ def _stable_existing_coverage(
     return coverage if coverage is not None and signature() == before else None
 
 
+def _last_rule_receipt(handle, key: str, day: date):
+    """Read backwards in chunks. Historical repair shares the same journal.
+
+    Skip only unambiguously older-session entries from this exact dataset.
+    The first record for this session always wins, including a failed attempt.
+    A later session, malformed history or a partial write cannot be bypassed.
+    """
+    end = os.fstat(handle.fileno()).st_size
+    if not end:
+        return None
+    handle.seek(end - 1)
+    if handle.read(1) != b"\n":
+        return None
+    end -= 1
+    suffix = b""
+    while end > 0:
+        offset = max(0, end - 65536)
+        handle.seek(offset)
+        chunk = handle.read(end - offset)
+        if len(chunk) != end - offset:
+            return None
+        lines = (chunk + suffix).split(b"\n")
+        suffix = lines.pop(0) if offset else b""
+        if len(suffix) > 65536:
+            return None
+        for line in reversed(lines):
+            row = json.loads(line)
+            if not isinstance(row, dict) or row.get("schema_version") != 1 or row.get("dataset") != key:
+                return None
+            observed = date.fromisoformat(row["date"])
+            if row["date"] != observed.isoformat() or observed > day:
+                return None
+            if observed == day:
+                return row
+        end = offset
+    return None
+
+
+class PublicationCapacityPending(PublicationPending):
+    """The requested date is verified but physical capacity is not ready."""
+
+
+def _saved_rule_pair(root: Path, day: date):
+    """Adopt only the latest complete, same-date pair from the native network journals.
+
+    A previous downloader may have committed its immutable evidence before the
+    data-volume gate rejected publication. Never search backward past a newer
+    failure. No service decisions are made from these files directly.
+    """
+    from downloader import download_tw_public_data as d
+    pair = {}
+    for venue in ("twse", "tpex"):
+        key = f"{venue}_day_trade_eligibility"
+        spec = DEFAULT_DATASETS[key]
+        journal = root / "state" / "journals" / f"{key}.jsonl"
+        raw = root / "raw" / key / f"{day}.json"
+        try:
+            if journal.resolve(strict=True) != journal or raw.resolve(strict=True) != raw:
+                return None
+            with journal.open("rb") as handle:
+                item = _last_rule_receipt(handle, key, day)
+            if item is None:
+                return None
+            url, kind = ((TWSE_DAY_TRADE_OPENAPI_URL, "twse_day_trade_openapi_json")
+                         if venue == "twse" else _historical_request_info(spec, day))
+            expected = {"schema_version": 1, "dataset": key, "date": str(day),
+                        "source": "network", "http_status": 200, "status": "data",
+                        "url": url, "raw_path": raw.relative_to(root).as_posix(),
+                        "error": None, "source_unavailable_reason": None}
+            if (not isinstance(item, dict) or any(item.get(k) != v for k, v in expected.items())
+                    or not 0 < raw.stat().st_size == item["raw_size"] <= 4 * 1024**2):
+                return None
+            stamp = datetime.fromisoformat(item["recorded_at_utc"])
+            if stamp.tzinfo is None or stamp > datetime.now(TAIPEI):
+                return None
+            body = raw.read_bytes()
+            digest = hashlib.sha256(body).hexdigest()
+            if (len(body) != item["raw_size"]
+                    or not digest == item["body_sha256"] == item["raw_sha256"]):
+                return None
+            frame, _ = _parse_historical_response_content(spec, day, body, kind)
+            ids = frame["證券代號"].str.strip_chars()
+            if (not frame.height == item["rows"] == ids.n_unique() or not frame.height
+                    or ids.null_count() or "" in ids or frame["date"].unique().to_list() != [str(day)]):
+                return None
+            evidence = {"trading_date": day, "body_sha256": digest, "rows": frame.height,
+                        "url": url, "http_status": 200, "body_bytes": 0,
+                        "source": "verified_network_journal", "recorded_at_utc": item["recorded_at_utc"]}
+            pair[venue] = (evidence, d._append_common_columns(
+                frame, spec, fetched_at=item["recorded_at_utc"], url=url))
+        except (OSError, IndexError, ValueError, KeyError, TypeError, d.HistoricalResponseError):
+            return None
+    return pair
+
+
+def _canonical_rule_root(root: Path) -> bool:
+    """Only the enrolled C-side live public store may use a finite rules lease."""
+    anchor = REPO_ROOT / "service_data/stockagent-live/data_tw_public"
+    return (root == anchor and root.resolve(strict=True) == root
+            and root.samefile("/srv/stockagent-live/data_tw_public")
+            and root.stat().st_dev == REPO_ROOT.stat().st_dev)
+
+
+def _pair_growth(root: Path, day: date, pair) -> tuple[int, dict]:
+    """Bound only the last native row group and the one new day per venue."""
+    from stockagent.data import working_parquet as wp
+    from stockagent.data.partitioned_parquet import ParquetSource
+
+    current = _saved_rule_pair(root, day)
+    if (not current or set(pair) != {"twse", "tpex"}
+            or any(current[v][0] != pair[v][0] or not current[v][1].equals(pair[v][1])
+                   for v in current)):
+        raise PublicationPending("same-day network pair changed before reservation")
+    bound, references = 0, {}
+    for venue, (evidence, frame) in current.items():
+        if (evidence["trading_date"] != day or evidence["source"] != "verified_network_journal"
+                or not 0 < frame.height <= 65536):
+            raise PublicationPending("not a finite verified rule pair")
+        path = root / f"{venue}_day_trade_eligibility.parquet"
+        reference = wp.reference_path(path)
+        if not reference.is_file():
+            raise PublicationPending("rule baseline needs ordinary adoption")
+        with ParquetSource(wp.resolve_working_source(path)) as source:
+            members = source.manifest["members"]
+            if not members or source.manifest.get("partition_rows") != 65536:
+                raise PublicationPending("unexpected native eligibility layout")
+            footer = source.member_footers[-1]
+            boundary = (sum(footer.row_group(i).total_byte_size for i in range(footer.num_row_groups))
+                        if members[-1]["rows"] < 65536 else 0)
+            references[path] = reference.read_bytes()
+            # Match append_working_parquet's ordinary encoded-growth envelope.
+            bound += 3 * (boundary + frame.to_arrow().nbytes) + 64 * 1024**2
+    return bound, references
+
+
+@contextmanager
+def _rule_lease(root: Path, day: date, pair):
+    """Reserve both native tails before holding the publisher lock."""
+    from scripts.check_acquisition_capacity import priority_dispatch_status
+    from stockagent.data_sync import cache_capacity as cache
+    from stockagent.data_sync.completed_forward_capacity import CONTROL_HEADROOM_BYTES
+
+    if not _canonical_rule_root(root):
+        raise PublicationCapacityPending("ineligible rules workspace")
+    maximum, references = _pair_growth(root, day, pair)
+    floor = cache.load_capacity_policy()["minimum_free_bytes"]
+    if floor < 25 * 1024**3:
+        raise PublicationCapacityPending("shared ledger floor unavailable")
+    key = hashlib.sha256(("tw-public-rule-pair\0" + str(root)).encode()).hexdigest()
+    try:
+        check = priority_dispatch_status(root, additional_headroom_bytes=maximum + CONTROL_HEADROOM_BYTES)
+        if check.get("state") != "admitted":
+            raise PublicationCapacityPending(f"finite rule preflight refused: {check.get('reason')}")
+        device = root.stat().st_dev
+        controls = cache._control_directory(f"filesystem-{device}")
+        if controls.stat().st_dev != device:
+            raise PublicationCapacityPending("eligibility reservation on another filesystem")
+        with cache.reserve_capacity(controls, key=key, maximum_growth_bytes=maximum,
+                minimum_free_bytes=floor, capacity_bytes=2**63-1) as lease:
+            total = floor + maximum + lease["other_reserved_growth_bytes"] + lease["control_bytes"]
+            checked = cache._admit_backing_volume(root, total)
+            if (type(checked.get("physical_free_bytes")) is not int
+                    or checked["physical_free_bytes"] < total or checked.get("physical_volume") == "E:"):
+                raise PublicationCapacityPending("eligibility backing capacity unverified")
+            with cache.GenerationWriteBudget(maximum) as budget:
+                yield budget, references
+    except cache.CapacityDeferred as exc:
+        raise PublicationCapacityPending(f"finite rules capacity: {exc.details.get('reason')}") from exc
+
+
+def _append_reserved_rule(path, fresh, old, before_commit, lease):
+    """Use the native stream writer for a proven, already-partitioned suffix only."""
+    import pyarrow.parquet as pq
+    from downloader.artifact_io import atomic_write_json, sha256_file
+    from stockagent.data import working_parquet as wp
+    from stockagent.data.ordered_parquet_stream import write_ordered_stream
+    from stockagent.data.partitioned_parquet import ParquetSource
+
+    budget, references = lease
+    reference = wp.reference_path(path)
+    prior = references[path]
+    record = json.loads(prior)
+    def unchanged():
+        if reference.read_bytes() != prior or reference.is_symlink():
+            raise PublicationPending("eligibility reference changed before commit")
+        before_commit()
+
+    unchanged()
+    source = wp.resolve_working_source(path)
+    target = source.parent.parent / (path.name + ".manifest.json")
+    if (not target.is_file() or target.resolve(strict=True) != target
+            or old.manifest is None or old.manifest["partition_rows"] != 65536):
+        raise PublicationPending("not a native rule suffix")
+    arrow = fresh.to_arrow()
+    if not old.schema.remove_metadata().equals(arrow.schema.remove_metadata()):
+        raise PublicationPending("rule schema changed")
+    grain = old.manifest["partition_rows"]
+    prefix = len(old.members) - int(old.manifest["members"][-1]["rows"] < grain)
+    def batches():
+        if prefix < len(old.members):
+            with pq.ParquetFile(old.members[-1]) as tail:
+                yield from tail.iter_batches(batch_size=grain, use_threads=False)
+        yield from arrow.replace_schema_metadata(old.schema.metadata).to_batches(max_chunksize=grain)
+
+    identity = {"contract": "provider_native_working_table_v1", "root": path.parent.name,
+                "logical_name": path.name}
+    with ParquetSource(target) as head:
+        if head.manifest["manifest_sha256"] != old.manifest["manifest_sha256"]:
+            raise PublicationPending("uncommitted eligibility head needs reconciliation")
+    saved = write_ordered_stream(batches(), old.schema, target, partition_rows=grain,
+        source_identity=identity, write_budget=budget, before_commit=unchanged,
+        unchanged_prefix_members=prefix, prefix_manifest_sha256=old.manifest["manifest_sha256"],
+        keep_existing_grain=True)
+    new = Path(saved["immutable_manifest"])
+    with ParquetSource(new) as verified:
+        if verified.rows != old.rows + arrow.num_rows or saved["rows"] != verified.rows:
+            raise PublicationPending("eligibility suffix row count changed")
+        record.update(source_path=new.relative_to(path.parent).as_posix(),
+                      source_sha256=sha256_file(new), rows=verified.rows, source_identity=identity)
+    unchanged()
+    budget.charge_json(record)
+    atomic_write_json(reference, record, durable=True)
+
+
+def _promote_saved_pair(root: Path, day: date, pair, *, lease=None) -> None:
+    """Caller holds the public writer lease. Advance the ordinary native heads."""
+    import polars as pl
+    from types import SimpleNamespace
+    from downloader import download_tw_public_data as d
+    from stockagent.data.partitioned_parquet import ParquetSource
+    from stockagent.data.polars_io import scan_parquet
+    from stockagent.data.working_parquet import append_working_parquet
+    def unchanged():
+        current = _saved_rule_pair(root, day)
+        if not current or any(current[v][0] != pair[v][0] for v in ("twse", "tpex")):
+            raise PublicationPending("official rule evidence changed during admission")
+    unchanged()
+    args = SimpleNamespace(mode="daily", start_date=str(day), end_date=str(day),
+                           same_session_rule_date=str(day), require_taiex_session_calendar=True,
+                           daily_overlap_days=1, refresh=False, include_weekends=False)
+    plans = []
+    for venue in ("twse", "tpex"):
+        spec = DEFAULT_DATASETS[f"{venue}_day_trade_eligibility"]
+        plan = d._plan_historical_download(spec, args, root)
+        if plan.replace_output or plan.all_weekdays != {day} or list(plan.dates) != [day]:
+            raise PublicationPending("rule recovery requires a single native session plan")
+        frame = pair[venue][1]
+        path = root / f"{spec.name}.parquet"
+        source = ParquetSource(path)
+        lazy = scan_parquet(path)
+        dates = lazy.select("date").collect()["date"]
+        if (not len(dates) or dates.null_count() or not dates.is_sorted() or dates[-1] > str(day)):
+            raise PublicationPending("unexpected existing eligibility chronology")
+        schema = lazy.collect_schema()
+        if any(schema.get(name) != kind for name, kind in frame.schema.items()):
+            raise PublicationPending("rule schema change requires ordinary correction")
+        fresh = frame.select([pl.col(k) if k in frame.columns else pl.lit(None, dtype=t).alias(k)
+                              for k, t in schema.items()])
+        if dates[-1] == str(day):
+            if not d._unchanged_historical_overlap(path, frame, refresh=False):
+                raise PublicationPending("same-day official correction needs ordinary replacement")
+            fresh = None
+        plans.append((spec, plan, path, source, fresh))
+    for spec, plan, path, source, fresh in plans:
+        def guard():
+            source.verify()
+            unchanged()
+        guard()
+        if fresh is not None and lease is not None:
+            _append_reserved_rule(path, fresh, source, guard, lease)
+        elif fresh is not None:
+            append_working_parquet(path, fresh, before_commit=guard, reserve_as_written=True,
+                source_identity={"contract": "provider_native_working_table_v1",
+                                 "root": root.name, "logical_name": path.name})
+        unchanged()
+        ok, missing = d._finish_historical_coverage_state(
+            spec, args, root, plan, data_dates={day}, empty_dates=set(),
+            errors={}, replacement_promoted=True)
+        if not ok or missing:
+            raise PublicationPending("native coverage state incomplete")
+
+
 def _ensure_exact_session_coverage(
-    live_root: Path, trading_date: date, *, timing_ms: dict[str, float] | None = None
+    live_root: Path, trading_date: date, *, timing_ms: dict[str, float] | None = None, saved=None
 ) -> tuple[dict[str, object], bool]:
     started = time.perf_counter()
     coverage = _stable_existing_coverage(live_root, trading_date)
@@ -323,11 +606,30 @@ def _ensure_exact_session_coverage(
         if timing_ms is not None:
             timing_ms["total"] = round((time.perf_counter() - started) * 1000, 3)
         return coverage, True
+    if (saved is not None and _canonical_rule_root(live_root)
+            and trading_date == _minimum_acceptable_rule_date(datetime.now(TAIPEI))):
+        with _rule_lease(live_root, trading_date, saved) as lease:
+            return _publish_verified_session(live_root, trading_date, timing_ms, saved, started, lease)
+    # Never hold the shared publisher lease during a physical volume probe.
+    from stockagent.data.working_parquet import admit_registered_source
+    admission = admit_registered_source(live_root, 0)
+    if admission.get("state") not in {"admitted", "not_enrolled"}:
+        raise PublicationCapacityPending(
+            f"eligibility publication deferred: {admission.get('reason')}; "
+            f"physical_free_bytes={admission.get('physical_free_bytes')} "
+            f"required_bytes={admission.get('required_bytes')}")
+    return _publish_verified_session(live_root, trading_date, timing_ms, saved, started)
+
+
+def _publish_verified_session(live_root, trading_date, timing_ms, saved, started, lease=None):
     lock_path = live_root.parent / ".locks" / "tw-public-refresh.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+", encoding="utf-8") as lock_handle:
         lock_started = time.perf_counter()
-        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+        try:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise PublicationPending("another public source owns publication") from exc
         lock_acquired = time.perf_counter()
         if timing_ms is not None:
             timing_ms["producer_lock_wait"] = round((lock_acquired - lock_started) * 1000, 3)
@@ -339,11 +641,14 @@ def _ensure_exact_session_coverage(
             )
         reused = coverage is not None
         if coverage is None:
-            subprocess.run(
-                _download_command(live_root=live_root, trading_date=trading_date),
-                cwd=REPO_ROOT,
-                check=True,
-            )
+            if saved is not None:
+                _promote_saved_pair(live_root, trading_date, saved, lease=lease)
+            else:
+                subprocess.run(
+                    _download_command(live_root=live_root, trading_date=trading_date),
+                    cwd=REPO_ROOT,
+                    check=True,
+                )
             if timing_ms is not None:
                 timing_ms["official_download"] = round(
                     (time.perf_counter() - locked_check_done) * 1000, 3
@@ -459,13 +764,17 @@ def main() -> int:
         attempt_count += 1
         try:
             probe_started = time.perf_counter()
-            twse = _probe_twse(
+            minimum_date = max(minimum_date, _minimum_acceptable_rule_date(datetime.now(TAIPEI)))
+            saved = _saved_rule_pair(live_root, minimum_date)
+            twse = saved["twse"][0] if saved is not None else _probe_twse(
                 timeout=int(args.request_timeout_seconds),
                 minimum_date=minimum_date,
                 cache=twse_cache,
             )
             twse_done = time.perf_counter()
-            if twse["http_status"] == 304:
+            if saved is not None:
+                twse_transport["journal_pairs"] = twse_transport.get("journal_pairs", 0) + 1
+            elif twse["http_status"] == 304:
                 twse_transport["not_modified"] += 1
             else:
                 twse_transport["full_bodies"] += 1
@@ -483,7 +792,7 @@ def main() -> int:
                 first_twse_observed_at = first_tpex_observed_at = both_sources_observed_at = None
                 observed_rule_date = None
             first_twse_observed_at = first_twse_observed_at or observed.isoformat()
-            tpex = _probe_tpex(
+            tpex = saved["tpex"][0] if saved is not None else _probe_tpex(
                 trading_date,
                 timeout=int(args.request_timeout_seconds),
             )
@@ -512,10 +821,12 @@ def main() -> int:
 
             coverage_timing_ms: dict[str, float] = {}
             coverage, reused = _ensure_exact_session_coverage(
-                live_root, trading_date, timing_ms=coverage_timing_ms
+                live_root, trading_date, timing_ms=coverage_timing_ms, saved=saved
             )
 
             completed = datetime.now(TAIPEI)
+            if trading_date < _minimum_acceptable_rule_date(completed):
+                raise PublicationPending("rule session changed during publication")
             payload: dict[str, object] = {
                 "schema_version": 1,
                 "status": "ok",
@@ -587,7 +898,13 @@ def main() -> int:
                     observed_rule_date=observed_rule_date,
                 )
                 last_heartbeat = time.monotonic()
-            time.sleep(float(args.poll_interval_seconds))
+            delay = float(args.poll_interval_seconds)
+            if isinstance(exc, PublicationCapacityPending) and saved is not None:
+                # No new network data or writer lock can change a volume
+                # rejection. Rejoin the existing heartbeat and respect expiry.
+                delay = min(max(delay, float(args.heartbeat_seconds)),
+                            max(0.0, deadline - time.monotonic()))
+            time.sleep(delay)
 
 
 if __name__ == "__main__":

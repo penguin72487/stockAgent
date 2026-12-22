@@ -99,6 +99,30 @@ def sync_historical_share_catalog(root: Path, output: Path, day: date) -> dict:
         result["elapsed_seconds"] = round(time.monotonic() - started, 3)
 
 
+def _require_action_capacity(admission: dict, receipt: dict,
+                             target: Path, started: float) -> None:
+    """Never launch remote collectors against a known rejected physical volume.
+
+    The native write budget stays authoritative. Temporary failure exits
+    through the existing 5-minute owner retry; the shell cannot cold-publish
+    a failed attempt. No additional process or retry clock is created.
+    """
+    if admission.get("state") in {"admitted", "not_enrolled"}:
+        return
+    details = {key: admission[key] for key in (
+        "state", "reason", "available_bytes", "minimum_free_bytes",
+        "required_bytes", "physical_free_bytes", "error_type",
+    ) if key in admission}
+    receipt.update(status="blocked", capacity=details,
+                   error="publication_capacity:" + str(details.get("reason", "unknown")),
+                   retryable=True, remaining_collectors_deferred=True,
+                   observed_at_taipei=datetime.now(ZoneInfo("Asia/Taipei")).isoformat(),
+                   total_elapsed_seconds=round(time.monotonic() - started, 3))
+    atomic_write_json(target, receipt)
+    print(json.dumps(receipt, ensure_ascii=False), flush=True)
+    raise SystemExit(75)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--public-root", type=Path)
@@ -113,6 +137,10 @@ def main() -> None:
     if root != canonical:
         raise ValueError("execution-action writer must use the catalog-resolved tw-public producer")
     output = root / "execution_actions"
+    from stockagent.data.working_parquet import admit_registered_source
+    # Probe before taking the dedicated refresh lock. Do not contend with
+    # eligibility or the TW publication lock while awaiting a C: sample.
+    admitted = admit_registered_source(output, 0)
     output.mkdir(parents=True, exist_ok=True)
     with (output / ".refresh.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -121,10 +149,16 @@ def main() -> None:
                    "simulation_only": True, "production_order_possible": False,
                    "feature_panel_end_date_unchanged": True, "steps": [], "status": "running"}
         target = output / "readiness.json"
+        _require_action_capacity(admitted, receipt, target, refresh_started)
         atomic_write_json(target, receipt)
         try:
             share_failure: str | None = None
             for command in commands(root, output, args.start_year, day):
+                if receipt["steps"]:
+                    # The preceding collector may have consumed the available
+                    # headroom or exhausted a native publication budget.
+                    _require_action_capacity(admit_registered_source(output, 0),
+                                             receipt, target, refresh_started)
                 is_share = Path(command[1]).name == "download_tw_share_replacement_reference.py"
                 step_started = time.monotonic()
                 try:

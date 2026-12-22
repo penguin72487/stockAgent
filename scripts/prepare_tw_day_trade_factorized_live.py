@@ -203,6 +203,57 @@ def _fixed_seed_event_paths(parent_path: Path, parent: dict, years: set[int]) ->
     return [selected[year] for year in sorted(selected)]
 
 
+class _SourceWindow:
+    """Protect capture and the final compare-and-publish. Keep the private sweep outside."""
+
+    def __init__(self, public: Path, leases: ExitStack):
+        self.public = public
+        self.views = leases.enter_context(ExitStack())
+        self.views.enter_context(live_tw_public_source_read_guard(public / "stocks"))
+        self.anchor = self._root()
+        self.suspended = False
+
+    def _root(self):
+        root = (self.public / "stocks").resolve().parent
+        lock = root.parent / ".locks" / "tw-public-refresh.lock"
+        if not lock.parent.is_dir() or not any(
+            (root / marker).exists() for marker in (
+                "tw_corporate_action_reference.parquet", "twse_daily_ohlcv.parquet"
+            )
+        ):
+            return None
+        return (root, root.stat(), lock, lock.stat())
+
+    def suspend(self):
+        if self.suspended:
+            raise RuntimeError("source window already closed")
+        self.views.close()
+        self.suspended = True
+
+    def rejoin(self):
+        if not self.suspended:
+            raise RuntimeError("missing private projection boundary")
+        # The only operation allowed while waiting here is to reacquire the
+        # same OS lock. Avoid replaying the expensive private sweep on contention.
+        if self.anchor is not None:
+            root, directory, path, lock = self.anchor
+            with path.open("rb") as pending:
+                if not os.path.samestat(lock, os.fstat(pending.fileno())):
+                    raise ValueError("public source lock was replaced")
+                fcntl.flock(pending.fileno(), fcntl.LOCK_SH)
+                self.views.enter_context(live_tw_public_source_read_guard(self.public / "stocks"))
+                current = self._root()
+                if (current is None or current[0] != root or current[2] != path
+                        or not os.path.samestat(current[1], directory)
+                        or not os.path.samestat(current[3], lock)):
+                    raise ValueError("public source root or guard changed during projection")
+        else:
+            self.views.enter_context(live_tw_public_source_read_guard(self.public / "stocks"))
+            if self._root() is not None:
+                raise ValueError("public source registration changed during projection")
+        self.suspended = False
+
+
 def prepare(*, config_path: Path, parent_path: Path, native_source: Path,
             public: Path, finlab: Path, output: Path, start_date: str,
             annual_cache_root: Path | None = None, base_cache_root: Path | None = None) -> dict:
@@ -210,14 +261,15 @@ def prepare(*, config_path: Path, parent_path: Path, native_source: Path,
     output.mkdir(parents=True, exist_ok=True)
     with (output / "prepare.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        with ExitStack() as capacity_leases, live_tw_public_source_read_guard(public / "stocks"):
-            return _prepare(config_path=config_path, parent_path=parent_path,
+        with ExitStack() as capacity_leases, ExitStack() as readers:
+            source_window = _SourceWindow(public, readers)
+            return _prepare(config_path=config_path, parent_path=parent_path, source_window=source_window,
                             native_source=native_source, public=public, finlab=finlab,
                             output=output, start_date=start_date, annual_cache_root=annual_cache_root,
                             capacity_leases=capacity_leases, base_cache_root=base_cache_root)
 
 
-def _prepare(*, config_path, parent_path, native_source, public, finlab, output, start_date,
+def _prepare(*, config_path, parent_path, native_source, public, finlab, output, start_date, source_window,
              annual_cache_root=None, capacity_leases, base_cache_root=None):
     started = time.perf_counter()
     stage_started = started
@@ -453,6 +505,10 @@ def _prepare(*, config_path, parent_path, native_source, public, finlab, output,
                 lifecycle[date_map[day], s] = start.toordinal()
     lifecycle[-1] = lifecycle[-2]
     finish_stage("report_resets_and_issuer_lifecycle")
+    # All exchange columns, actions, price data and lifecycle vectors are now
+    # materialized. The sweep reads only the sealed seed and private deltas.
+    source_window.suspend()
+    unlocked_at = time.perf_counter()
     sweep_dates = dates + [decision]
     checkpoint_row = len(dates) - 1
     resume_row, resume_reason = causal_projection_state.continuation_row(
@@ -551,6 +607,9 @@ def _prepare(*, config_path, parent_path, native_source, public, finlab, output,
                 "stage_elapsed_seconds": stages}
     verify_factorized_members(out, manifest)
     finish_stage("new_generation_member_integrity")
+    stages["private_sweep_outside_source_lock"] = round(time.perf_counter() - unlocked_at, 6)
+    source_window.rejoin()
+    finish_stage("source_read_lock_reacquisition")
     if file_sha256(parent_path) != parent_sha:
         raise ValueError("fixed parent changed during projection")
     current_summary = json.loads(summary_path.read_text())

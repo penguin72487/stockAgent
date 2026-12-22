@@ -1237,127 +1237,342 @@ def _evidence_schedule(now, *, index=_EVIDENCE_INDEX, hourly=_EVIDENCE_HOURLY, u
 def _continuous_acquisition(root: Path, now: datetime) -> dict:
     """Only the live collector's own receipts, no provider requests or queue scan."""
     task = root / "artifacts/operations/architecture-migration-20261212/one-cut/single-ops-2236"
+    ops = task.parent / "single-ops-1052"
     try:
-        ready = _activity_proof("fm-complement-ready.json", "491d8712859c69eaf0b6753bdc364d426025e156088c65da716e151fb7cc4f05", task)
         area = (root / "data_finmind").resolve(strict=True)
         base = (area / "complement").resolve(strict=True)
         current = _automation_read(base / "worker_status.json", 16384)
+        order = _activity_proof("smooth-order.json", "eaadd5136d519d210627616952d150b2224d1b4fa4bdef527837f571829ddca5", ops)
+        anchor = _activity_proof("sustain-order.json", "e401663f64d7d5daaf75d9b3ab1d496fb713b253a29e07d5fe59e201625a84de", ops)
+        adopted = (ops / "smooth-complement-ready.json").is_file()
+        prefix, proof = ("smooth", order) if adopted else ("sustain", anchor)
+        ready = _automation_read(ops / (prefix + "-complement-ready.json"), 4096)
+        if (ready["controller_requests"] or ready["claims_cleared_or_rewritten"] or not ready["owner_changed"]
+                or _automation_read(ops / (prefix + "-installed.json"), 4096)["after"] != proof["after"]
+                or ready["runtime"] != proof["runtime"] or ready["child"] == proof["owners"]["complement"]["child"]):
+            raise ValueError("unverified worker transition")
         at = _automation_time(ready["observed"], now)
+        successor = ops.parent / "single-ops-1354"
+        if adopted and (ops / "calendar-turn/ready.json").is_file():
+            switch = ops / "calendar-turn"
+            permit = _activity_proof("intent2.json", "3e4761f964813307b76e0bb6d4b1b2a1159c44bebc1fec7ba02261245e00e8f2", switch)
+            newer = _activity_proof("ready.json", "becbdc94bf5d418db9c8985b19b4bc365b159dd398f4c229239e069f4610ca3c", switch)
+            if (permit["owner"] != ready["child"] or any(permit["claims"].values())
+                    or newer["controller_requests"] or newer["claims_cleared_or_rewritten"]
+                    or not newer["owner_changed"] or newer["child"] == permit["owner"]):
+                raise ValueError("unverified calendar transfer")
+            ready = newer
+        v40 = successor / "v40-turn"
+        ticket = "0e0e3c9f404e512778d6d1e2e849cd88098e2d4e4857a992db853ed2619c64e4"
+        queued = _activity_proof("v40-order.json", ticket, successor)
+        switching = (v40 / "ready.json").is_file()
+        version = 40 if switching else 39 if adopted else 38
+        if switching:
+            candidate = _automation_read(v40 / "ready.json", 4096)
+            intent = _automation_read(v40 / "intent2.json", 4096)
+            if (candidate["order"] != ticket or any(intent["claims"].values())
+                    or intent["owner"] != ready["child"] or intent["unit"] != ready["unit"]
+                    or queued["owners"]["complement"] != {k: ready[k] for k in ("unit", "child")}
+                    or candidate["unit"]["InvocationID"] == ready["unit"]["InvocationID"]
+                    or not candidate["owner_changed"] or candidate["child"] == ready["child"]
+                    or candidate["runtime"] != queued["runtime"]
+                    or candidate["claims_cleared_or_rewritten"] or candidate["controller_requests"]):
+                raise ValueError("unverified grouped dispatch transition")
+            ready = candidate
+        wakeup = ops.parent / "single-ops-1501"
+        handoff = wakeup / "wake-turn"
+        change = _activity_proof("wake-order.json", "4be1d7a39c194aea5fad6c067b0da407ee08958dbdcaeafb42fc7a92aaecaba5", wakeup)
+        swapped = (handoff / "ready.json").is_file()
+        if not switching or change["owners"]["complement"] != {"unit":ready["unit"],"child":ready["child"]}:
+            raise ValueError("dispatch parent changed")
+        if swapped:
+            taken = _automation_read(handoff / "intent2.json", 4096)
+            receipt = _automation_read(handoff / "ready.json", 4096)
+            installed = _automation_read(wakeup / "wake-installed.json",4096)
+            if (receipt["order"] != "4be1d7a39c194aea5fad6c067b0da407ee08958dbdcaeafb42fc7a92aaecaba5" or installed["after"] != change["after"]
+                    or installed["before"] != change["before"] or installed["dispatch"] or any(taken["claims"].values())
+                    or taken["owner"] != ready["child"] or taken["unit"] != ready["unit"]
+                    or receipt["unit"]["InvocationID"] == ready["unit"]["InvocationID"]
+                    or receipt["runtime"] != change["runtime"] or receipt["child"] == ready["child"]
+                    or not receipt["owner_changed"] or receipt["claims_cleared_or_rewritten"] or receipt["controller_requests"]):
+                raise ValueError("dispatch handoff incomplete")
+            ready = receipt
+        relay = ops.parent / "single-ops-2134"
+        ticket = _activity_proof("dispatch-order.json", "f2543a3fc5cd5796bfb0f60d7800fd0e08c8146468f6d2c35d7daafea0a88945", relay)
+        relay_turn = relay / "dispatch-turn"
+        replaced = (relay_turn / "ready.json").is_file()
+        if not swapped or ticket["owners"]["complement"] != {"unit":ready["unit"],"child":ready["child"]}:
+            raise ValueError("unverified predecessor")
+        if replaced:
+            newer = _automation_read(relay_turn / "ready.json", 4096)
+            appeared = _automation_read(relay_turn / "intent2.json", 4096)
+            bundle = _automation_read(relay / "dispatch-installed.json", 8192)
+            if (newer["order"] != "f2543a3fc5cd5796bfb0f60d7800fd0e08c8146468f6d2c35d7daafea0a88945" or not newer["owner_changed"] or newer["controller_requests"]
+                    or newer["claims_cleared_or_rewritten"] or not appeared["claims"] or any(appeared["claims"].values())
+                    or appeared["unit"] != ready["unit"] or appeared["owner"] != ready["child"]
+                    or newer["unit"]["InvocationID"] == ready["unit"]["InvocationID"]
+                    or newer["child"] == ready["child"] or bundle["dispatch"]
+                    or bundle["before"] != ticket["before"] or bundle["after"] != ticket["after"]
+                    or newer["runtime"] != ticket["runtime"]):
+                raise ValueError("unverified indexed dispatch transition")
+            ready = newer
         live = _automation_time(current["observed_at_utc"], now)
         if (current["owner_pid"] != ready["child"] or current["phase"] not in {"running", "waiting"}
-                or current["loaded_runtime_sha256"] != ready["runtime"] or live < at
-                or (now-live).total_seconds() > 1800):
+                or current["loaded_runtime_sha256"] != ready["runtime"] or live.timestamp() < at.timestamp() - 420):
             return dict(state="review", observed=live.isoformat())
         sample = _automation_read(base / "json_pipeline_last.json", 65536)
         seen = _automation_time(sample["observed_at_utc"], now)
-        if seen < at:
-            return dict(state="observing", observed=live.isoformat())
-        if (sample["contract_version"] != 36 or sample["configuration_sha256"] !=
-                "f0bbf0b663ee0e0ae4a0cad0cd3259537e8fdeb11ef8e0f9741c8253b9d13bef"
+        if seen < _automation_time(ready["observed"], now):
+            return dict(state="observing", observed=live.isoformat(), worker_version=version)
+        config = ("7be9d2f2a533b95e2a986aca68f3bc72ed4c9fb42d684440eba3e859c30c5649" if adopted
+                  else "a83bc78b33d62b2b39804dca4c1ab260a4542e507557a2879c2826e9ad2e5095")
+        if switching:
+            config = "25866d5eb597f1519bee3a01282a3d0f8adfc637329614c43da6cbf8db3df781"
+        if (sample["contract_version"] != version or sample["configuration_sha256"] != config
+                or (now-max(live, seen)).total_seconds() > 1800
                 or sample["failed_tasks"] != 0 or sample["retained_receipt_windows"]["failed"] != 0):
             return dict(state="review", observed=seen.isoformat())
-        out = dict(state="collecting", observed=live.isoformat(), batch_observed=seen.isoformat(),
+        elapsed = sample["elapsed_seconds"]
+        if type(elapsed) not in (float, int) or not 0 < elapsed <= 86400:
+            raise ValueError("invalid elapsed time")
+        held = (not adopted and ((ops / "smooth-complement-deferred.json").exists()
+                                or now.timestamp() >= order["deadline"]))
+        out = dict(state="collecting", observed=max(live, seen).isoformat(), batch_observed=seen.isoformat(),
+                   worker_version=version, transition="active" if adopted else "review" if held else "draining",
+                   batch_rps=round(_automation_count(sample["accepted_requests"]) / elapsed, 3),
                    accepted=_automation_count(sample["accepted_tasks"]), rows=_automation_count(sample["rows"]))
+        if version == 39:
+            out["transition"] = "review" if now.timestamp() >= queued["deadline"] else "draining"
+        if switching:
+            q = sample["response_queue"]
+            if swapped:
+                out["wakeup_turns"] = _automation_count(q["ready_before_wait_turns"])
+                if replaced:
+                    timing = sample["dispatch_cost"]
+                    out["reused_reads"] = _automation_count(timing["traffic_reuses"])
+                    reg = timing["registration"]
+                    if _automation_count(reg["n"]) and type(reg["p95_ms"]) in (float, int) and 0 <= reg["p95_ms"] < 3600000:
+                        out["preflight_ms"] = round(reg["p95_ms"], 1)
+                else:
+                    path = Path("/sys/fs/cgroup/system.slice/stockagent-dispatch-2134.service/cgroup.events")
+                    if now.timestamp() > ticket["deadline"] or not path.exists() or b"populated 1" not in path.read_bytes().splitlines():
+                        out["transition"] = "review"
+                    else:
+                        out["transition"] = "staging"
+            elif (handoff / "intent2.json").is_file():
+                out["transition"] = "switching"
+            else:
+                out["transition"] = "staged" if now.timestamp() < change["deadline"] else "review"
+
+            joins = _automation_count(q["shared_commits"])
+            groups = _automation_count(q["settlement_commits"])
+            claims = _automation_count(q["admission_commits"])
+            if q["enabled"] and 0 <= joins <= min(claims, groups) and q["grouped_results"] > 0:
+                out["group_commits"] = groups + claims - joins
+                out["grouped_results"] = _automation_count(q["grouped_results"])
         try:
             account = _automation_read(area / "account_status.json", 16384)
             paid = _automation_time(account["observed_at_utc"], now)
             used = _automation_count(account["provider_used_in_hour"])
             cap = _automation_count(account["official_requests_per_hour"])
             if used <= cap and cap > 0 and (now-paid).total_seconds() <= 300:
+                if (adopted and cap == 20000 and sample.get("account_interval_seconds") == 0.18):
+                    out["dispatch_ms"] = 180
                 out.update(usage=used, capacity=cap, quota_at=paid.isoformat())
         except _ACTIVITY_ERRORS:
+            pass
+        try:
+            sp = _activity_proof("sponsor-ready.json", "86d78206c939680378ea482b15405ce2bac40ad3c99b4a9213cd7eaacc0ce6cf", successor)
+            sw = _automation_read(area / "sponsor/worker_status.json", 16384)
+            sr = _automation_read(area / "sponsor/report_files/status.json", 32768)
+            sa = _automation_time(sr["observed_at_utc"], now)
+            attempted = _automation_count(sr["attempted_this_run"])
+            peak = _automation_count(sr["peak_in_flight"])
+            refill = _automation_count(sr["rolling_refills"])
+            if (sp["child"] == sw["owner_pid"] and sw["phase"] in {"running", "waiting"}
+                    and sw["loaded_runtime_sha256"] == ready["runtime"]
+                    and 0 <= (now-_automation_time(sw["observed_at_utc"], now)).total_seconds() <= 900
+                    and sa.timestamp() >= sp["at"] and 0 <= (now-sa).total_seconds() <= 900
+                    and sr["dispatch_version"] == 2 and sr["pause_reason"] in ("batch_complete", "primary_ready")
+                    and 0 < peak <= 8 and peak <= attempted and refill <= attempted):
+                out.update(report_starts=attempted, report_refills=refill, report_peak=peak, report_at=sa.isoformat())
+        except _ACTIVITY_ERRORS:
+            pass
+        # One bounded covering-index seek shared by every web reader. Keep
+        # production provider usage independent of these local start rates.
+        try:
+            from datetime import timedelta
+            path = area / "request_traffic.sqlite3"
+            if path.is_file() and not path.is_symlink():
+                end = now.astimezone(UTC)
+                with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=0)) as conn:
+                    conn.execute("PRAGMA query_only=ON")
+                    starts, minute, hour = conn.execute(
+                        "SELECT coalesce(sum(started_at_utc>?),0),coalesce(sum(started_at_utc>?),0),count(*) "
+                        "FROM requests INDEXED BY idx_finmind_requests_started "
+                        "WHERE started_at_utc>? AND started_at_utc<=?",
+                        ((end-timedelta(seconds=300)).isoformat(), (end-timedelta(seconds=60)).isoformat(),
+                         (end-timedelta(hours=1)).isoformat(),
+                         end.isoformat())).fetchone()
+                if 0 <= minute <= starts:
+                    out.update(recent_starts=_automation_count(minute), five_minute_starts=_automation_count(starts))
+                    if hour >= starts and adopted and (now-at).total_seconds() >= 3600:
+                        out["account_hour_starts"] = _automation_count(hour)
+        except _ACTIVITY_ERRORS + (sqlite3.Error,):
             pass
         return out
     except _ACTIVITY_ERRORS:
         return dict(state="review")
 
 
-def _paper_replay_summary(root: Path, now: datetime, *, cgroups=Path("/sys/fs/cgroup/system.slice")) -> dict:
-    """Only a sealed trading day and independently checked totals are eligible."""
+def _paper_delta(root, now, result, cgroups):
+    """Read the last verified day and the two small, ordered replay counters."""
     lab = root / "artifacts/operations/architecture-migration-20261212/one-cut"
-    task = lab / "single-ops-2236/revision"
-    audit = task / "audit"
+    task = lab / "single-ops-1501/follow"
+    v = task / "validation"
+    span = lab / "single-paper-1501/follow"
+    owner = _activity_proof("resume-owner.json", "2ab5430d0a84133414318a23368af1b69be4d3667817b39cb4d61999b211aead", task)
+    waiter = _activity_proof("attached.json", "a6dce3b423c8ec13e64d847127d6c59a4c47429c4480d8aac36ab765191abfa6", v)
+    sign = waiter["approved_order"]
+    approved = _automation_read(span / "ready.json", 65536, raw=True)
+    if hashlib.sha256(approved).hexdigest() != sign:
+        raise ValueError("invalid price replay sources")
+    ready = json.loads(approved)
+    if (owner["info"] != waiter["owner"] or waiter["writer"] or ready["remaining"] != 13
+            or result["fills"] != 292786 or ready["may_promote"] or len(ready["frozen"]) != 31
+            or ready["resume_tip"] != "6c87dc9e6ec6f59cad0adce8a36eb39d08dd027ffa6f8940d51570482007d5d1"):
+        raise ValueError("changed private boundary")
+    def active(name):
+        try:
+            path = cgroups / ("stockagent-tail-" + name + "-1501.service") / "cgroup.events"
+            with path.open("rb") as data:
+                flags = data.read(256).splitlines()
+            return b"populated 1" in flags and b"frozen 1" not in flags
+        except OSError:
+            return False
+    last = (span / "work/progress.json").exists()
+    work = (span if last else span.parent) / "work"
+    pulse = (_automation_read(work / "progress.json", 4096) if last
+             else _activity_proof("progress.json", "5fe0fa71d5700814c83bec6726ea043c16fab4102dd2f3a1056d461fcf211170", work))
+    n = _automation_count(pulse["days"])
+    asof = datetime.strptime(pulse["asof"], "%Y-%m-%d").date().isoformat()
+    observed = _automation_time(pulse["at"], now)
+    if (not 31 <= n <= 44 or not "2026-12-02" <= asof <= "2026-12-21"
+            or last != (n > 31) or last != (asof > "2026-12-02")
+            or (n == 44) != (asof == "2026-12-21") or pulse["may_promote"] is not False
+            or pulse["status"] != "verified_private_close"):
+        raise ValueError("unexpected simulation progress")
+    raw = _automation_read(work / asof / "sealed.json", 65536, raw=True)
+    seal = json.loads(raw)
+    if (seal["day"] != asof or last and (seal["plan"] != ready["plan"] or seal["owner"] != ready["owner"])
+            or seal["broker_orders"] or not seal["chronology"]["settlement_verified"]
+            or seal["may_promote"] is not False or seal["status"] != pulse["status"]):
+        raise ValueError("unverified paper day")
+    def entries(name, count):
+        lines = _automation_read(task / name, 32768, raw=True).splitlines()
+        return [json.loads(b) for b in lines if b.startswith(b"{")][:count]
+    # The 221 day prefix has an immutable closing seal. Never parse all previous logs on a poll.
+    stats = [{"day":"2026-11-27", "fills":3132, "frames":1192, "seconds":549.54914}]
+    stats.extend([{'day': '2026-11-30', 'frames': 550, 'seconds': 347.8793929290259, 'fills': 1479}, {'day': '2026-12-01', 'frames': 8, 'seconds': 32.77246330899652, 'fills': 1385}, {'day': '2026-12-02', 'frames': 271, 'seconds': 136.75036852800986, 'fills': 1093}])
+    if last:
+        stats.extend(entries("resume.log", n-31))
+    dates = [s["day"] for s in stats]
+    if (len(stats) != n-27 or sorted(set(dates)) != dates or dates[0] != "2026-11-27"
+            or dates[-1] != asof or stats[-1]["fills"] != seal["funds"]["fills"]
+            or (n == 31 and hashlib.sha256(raw).hexdigest() != ready["resume_tip"])):
+        raise ValueError("unexpected replay log")
+    result.update(batch=234, days=n+190, asof=asof, observed=observed.isoformat(), audited=196,
+                  fills=374702 + sum(_automation_count(v["fills"]) for v in stats),
+                  delta=True, booked=n+190)
+    if (v / "accepted.json").exists():
+        ack = _automation_read(v / "accepted.json", 65536)
+        late = owner
+        if (n != 44 or ack["invocation"] != late["info"]["InvocationID"] or ack["continuation"] != sign
+                or ack["status"] != "verified_private_split_190_5_7_12_1_3_3_13_v1" or ack["verified_days"] != 234
+                or ack["tip"] != hashlib.sha256(raw).hexdigest() or len(ack["sealed_days"]) != 44
+                or ack["may_promote"] is not False or ack["broker_orders"]
+                or ack["tail_totals"]["fills"] + 292786 != result["fills"]):
+            raise ValueError("independent paper check mismatch")
+        stopped = any((task / k).exists() for k in ("comparison/blocked.json", "suffix/blocked.json"))
+        if not stopped:
+            owner_root = lab / "single-ops-2134"
+            bound = _activity_proof("milestone.json", "d7f9e98834e4179ee90c21fe8040c7dedf801cdfd70fb19490491010ec5c3294", owner_root)
+            if (result["fills"] != bound["fills"] or bound["broker_orders"] or bound["days"] != 234
+                    or bound["through"] != asof or bound["held"] != 440 or bound["valuation"] != 2160):
+                raise ValueError("year-end proof changed")
+            observed = _automation_time(bound["at"], now)
+            recovery = owner_root / "restore"
+            accepted = owner_root / "adopted.json"
+            if accepted.is_file():
+                ack2 = _automation_read(accepted, 16384)
+                if (ack2["milestone"] != "d7f9e98834e4179ee90c21fe8040c7dedf801cdfd70fb19490491010ec5c3294" or ack2["broker_orders"] != 0
+                        or ack2["readers"] != 8 or not ack2["new_ledger_confirmed"]):
+                    raise ValueError("unconfirmed service transfer")
+                return {}
+            row = _automation_read(recovery / "progress.json", 32768)
+            observed = _automation_time(row["observed_at"], now)
+            stage = row["phase"]
+            if stage == "independent_D_restore_verified" and (recovery / "restored.json").is_file():
+                state = "handover"
+            elif stage == "not_accepted":
+                state = "recovery_review"
+            else:
+                path = cgroups / "stockagent-paper-before-2134b.service/cgroup.events"
+                running = path.exists() and b"populated 1" in path.read_bytes().splitlines() and (now-observed).total_seconds()<600
+                state = "restoring" if running else "recovery_review"
+            result.update(year_closed=True)
+            if stage in ("verify_fixed_live_signal","packing","independent_readback","independent_signal_restore",
+                        "publish_fixed_carrier_to_D","copy_captured_members","copy_captured_member","waiting_for_D_sealed_object_capacity"):
+                result["recovery_step"] = stage
+            done, total = row.get("completed_bytes",row.get("bytes")), row.get("total_bytes")
+            if type(done) is int and type(total) is int and 0 < done <= total < 2**53 and stage in ("independent_signal_restore", "verify_fixed_live_signal", "independent_readback"):
+                result["phase_pct"] = round(100 * done / total, 1)
+                if state == "restoring" and done < total and done > total*.1 and stage=="verify_fixed_live_signal":
+                    result["phase_minutes"] = max(1, round(max(0,row["elapsed_s"]-100) * (total-done) / done / 60))
+            return dict(result, state=state, audited=234, observed=observed.isoformat())
+        return dict(result, state="blocked_delta" if stopped else "reconciled", audited=234,
+                    observed=_automation_time(ack["at"], now).isoformat())
+    if (v / "blocked.json").exists() or (v / "rejected.json").exists():
+        return dict(result, state="stopped")
+    if not active("audit"):
+        return dict(result, state="stopped")
+    if n == 44:
+        return dict(result, state="checking")
+    if not active("next"):
+        return dict(result, state="stopped")
+    # Frozen per-day frame counts from the approved input. A short session has
+    # per-day setup costs even if there are only eight opening frames.
+    workload = {'2026-11-30': 550, '2026-12-01': 8, '2026-12-02': 271, '2026-12-03': 204, '2026-12-04': 46, '2026-12-07': 177, '2026-12-08': 267, '2026-12-09': 8, '2026-12-10': 8, '2026-12-11': 8, '2026-12-14': 217, '2026-12-15': 280, '2026-12-16': 330, '2026-12-17': 315, '2026-12-18': 325, '2026-12-21': 1055}
+    results = stats[1:]
+    if (dates[1:] != list(workload)[:len(results)]
+            or any(workload[row["day"]] != _automation_count(row["frames"]) for row in results)):
+        raise ValueError("different replay workload")
+    if results and (now - observed).total_seconds() < 1800:
+        short = [row["seconds"] for row in results if row["frames"] == 8]
+        long = [row for row in results if row["frames"] > 8]
+        if short and long and all(0 < row["seconds"] < 86400 for row in results):
+            baseline = sum(short) / len(short)
+            cost = sum(row["seconds"] - baseline for row in long) / sum(row["frames"] - 8 for row in long)
+            if 0 < cost < 300:
+                left = list(workload.values())[len(results):]
+                result["eta_minutes"] = max(1, round(sum(baseline + (size-8)*cost for size in left) / 60))
+    return dict(result, state="running")
+
+
+def _paper_replay_summary(root: Path, now: datetime, *, cgroups=Path("/sys/fs/cgroup/system.slice")) -> dict:
+    """Require the audited prefix and the current offline job chain."""
+    task = root / "artifacts/operations/architecture-migration-20261212/one-cut/single-ops-2236"
+    if not (task / "revision/front.json").exists():
+        return {}
     try:
-        began = _activity_proof("revised-order.json", "7f0ad58938d1d0233e455fcf4b305a6d960128ba63f45081eb99593a80f50d32", task.parent)
-        v = _automation_read(task / "ledger/prefix.json", 4096)
-        n = _automation_count(v["days"])
-        stamp = _automation_time(v["at"], now)
-        session = datetime.strptime(v["asof"], "%Y-%m-%d")
-        if (v.get("prior") != "dec0a60dd746a018c6947312af933f28d3ee96bbe8ccf451041b244a141ebbac" or not 100 <= n <= 190 or not "2026-01-02" <= v["asof"] <= "2026-10-16"
-                or (n == 190) != (v["asof"] == "2026-10-16")
-                or v["calendar"] != 234 or v["markets"] != 8 or v["may_promote"] is not False
-                or v["assumption"] != "2026_paper_only_one_tick_touch_capacity_strict_cross_full_no_reentry_v1"
-                or v["status"] != "settled_official_close"):
-            raise ValueError("unexpected paper scope")
-        result = dict(days=n, total=234, batch=190, asof=session.date().isoformat(), observed=stamp.isoformat())
-        progress = _automation_read(audit / "progress.json", 65536)
-        checked = _automation_count(progress["days"])
-        if (0 < checked <= n and progress["script"] == "a97b4510ce6ae64e1f8ea2bda606437f0455662ae8875165300c42eb608e8a65"
-                and not progress["issues"] and progress["totals"]["strategy_days"] == checked * 8
-                and progress["asof"] <= v["asof"] and (checked != n or progress["asof"] == v["asof"])):
-            result.update(audited=checked, fills=_automation_count(progress["totals"]["fills"]))
-        validation = task.parent / "validation"
-        if n == 190 and result.get("audited") == n and (validation / "accepted.json").exists():
-            final = _automation_read(validation / "accepted.json", 65536)
-            if (final["status"] != "verified_private_tail_counter_assertion_only"
-                    or final["order"] != "7f0ad58938d1d0233e455fcf4b305a6d960128ba63f45081eb99593a80f50d32" or final["invocation"] != "86f9684c14494d2784b8584e9b603193"
-                    or not final["original_block_preserved"] or final["verified_days"] != 234
-                    or final["tail_days"] != 44 or final["asof"] != "2026-12-21"
-                    or final["may_promote"] is not False or final["broker_orders"] != 0
-                    or len(final["sealed_days"]) != 44 or final["sealed_days"][final["asof"]] != final["tip"]
-                    or final["front"] != _automation_read(task / "front.json", 16384)["check"]):
-                return dict(result, state="review")
-            result.update(state="reconciled", days=234, batch=234, audited=234, asof=final["asof"],
-                          fills=result["fills"] + _automation_count(final["tail_totals"]["fills"]),
-                          observed=_automation_time(final["at"], now).isoformat())
-            return result
-        if (task / "blocked.json").exists() or (audit / "blocked.json").exists() or (task / "ledger/unresolved.json").exists():
-            return dict(result, state="review")
-        def alive():
-            try:
-                with (cgroups / "stockagent-revision-2236b.service/cgroup.events").open("rb") as stream:
-                    flags = stream.read(256).splitlines()
-                return b"populated 1" in flags and b"frozen 1" not in flags
-            except OSError:
-                return False
-        if n == 190:
-            if not (audit / "verified.json").exists():
-                return dict(result, state="review")
-            progress_path = lab / "single-ops-2236/tail-b/work/progress.json"
-            if progress_path.exists():
-                tail = _automation_read(progress_path, 8192)
-                done = _automation_count(tail["days"])
-                timestamp = _automation_time(tail["at"], now)
-                day = datetime.strptime(tail["asof"], "%Y-%m-%d").date().isoformat()
-                if (not 0 < done <= 44 or not "2026-10-19" <= day <= "2026-12-21"
-                        or tail["status"] != "verified_private_close" or tail["may_promote"] is not False
-                        or timestamp < stamp):
-                    raise ValueError("unexpected late session receipt")
-                result.update(days=190+done, batch=234, asof=day, observed=timestamp.isoformat())
-                if done == 44:
-                    return dict(result, state="final")
-                if alive() and (now-timestamp).total_seconds() <= 1800:
-                    rate = tail["elapsed_seconds"]/done
-                    if 0 < rate < 1800:
-                        result["eta_minutes"] = max(1, round(rate * (44-done)/60))
-            return dict(result, state="running" if alive() else "next")
-        if not alive():
-            return dict(result, state="inactive")
-        if n - result.get("audited", 0) > 1:
-            return dict(result, state="audit")
-        started = _automation_time(began["at"], now)
-        if n == 100:
-            stamp = started
-            result.update(observed=stamp.isoformat())
-        if (now - stamp).total_seconds() > 300:
-            return dict(result, state="stale")
-        if n > 100 and result.get("audited", 0) >= 101:
-            seconds = (stamp - started).total_seconds() / (n - 100)
-            if 0 < seconds <= 300:
-                result["eta_minutes"] = max(1, round(seconds * (190 - n) / 60))
-        return dict(result, state="running")
+        proof = _automation_read(task / "revision/audit/progress.json", 65536)
+        if (proof["days"] != 190 or proof["issues"] or proof["asof"] != "2026-10-16"
+                or proof["totals"]["strategy_days"] != 1520
+                or proof["script"] != "a97b4510ce6ae64e1f8ea2bda606437f0455662ae8875165300c42eb608e8a65"):
+            raise ValueError("front not accepted")
+        return _paper_delta(root, now, dict(total=234, fills=_automation_count(proof["totals"]["fills"])), cgroups)
     except _ACTIVITY_ERRORS:
-        return {"state": "unconfirmed"}
+        return {"state": "review", "total": 234}
 
 
 def _paper_last_summary(root: Path, now: datetime, *, cgroups=Path("/sys/fs/cgroup/system.slice")) -> dict:
@@ -1478,6 +1693,23 @@ def _inference_summary(root: Path, now: datetime) -> dict:
         result = {"state": state, "observed": stamp.isoformat(), "warmed": count, "total": total,
                   "prior": sum(w == "prior_execution_head" for w in waits.values()),
                   "writer": sum(w == "source_writer" for w in waits.values())}
+        # A warm model still needs the prior session. Surface only a
+        # signed-off gate state, never raw error strings or financial data.
+        try:
+            close = _automation_read(root / "artifacts/data_refresh/tw_public/completed_session/latest.json", 65536)
+            if close.get("status") == "waiting_source" and close.get("reason") == "publication_pending":
+                pending = _automation_time(close["observed_at_taipei"], now)
+                if 0 <= (now - pending).total_seconds() <= 3600:
+                    result["close_pending_at"] = pending.isoformat()
+            checked = _automation_time(close["completed_at_taipei"], now)
+            gate = close["capacity_admission"]
+            if (close["status"] == "capacity_deferred" and gate["state"] == "deferred"
+                    and gate["reason"] == "physical_backing_reserve"
+                    and gate["minimum_free_bytes"] == 64 * 1024**3
+                    and 0 <= (now - checked).total_seconds() <= 86400):
+                result["close_deferred_at"] = checked.isoformat()
+        except _ACTIVITY_ERRORS:
+            pass
         # PyTorch is already sampled by the model owner. Never start CUDA to monitor it.
         allocator = v.get("cuda_allocator")
         if isinstance(allocator, dict) and allocator.get("status") == "available":
@@ -1485,6 +1717,16 @@ def _inference_summary(root: Path, now: datetime) -> dict:
             reserved = allocator.get("reserved_bytes")
             if type(used) is int and type(reserved) is int and 0 <= used <= reserved < 2**53:
                 result["gpu"] = {"allocated": used, "reserved": reserved}
+        try:
+            receipt = _automation_read(root / "artifacts/data_refresh/tw_day_trade_eligibility/latest.json", 32768)
+            import re
+            m = re.search(r"physical_backing_reserve; physical_free_bytes=(\d+) required_bytes=(\d+)",
+                          str(receipt.get("last_error", "")))
+            if (m and receipt.get("status") != "ok" and receipt.get("observed_rule_date")
+                    == stamp.astimezone().date().isoformat() and int(m[1]) < int(m[2])):
+                result["capacity_shortfall"] = _automation_count(int(m[2]) - int(m[1]))
+        except _ACTIVITY_ERRORS:
+            pass
         return result
     except _ACTIVITY_ERRORS:
         return {"state": "unconfirmed"}

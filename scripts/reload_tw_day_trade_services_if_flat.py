@@ -565,6 +565,22 @@ def check_reload_clock(now, *, discord_only=False, active_session_recovery=False
         raise ValueError("engine reload requires off-session flat state")
 
 
+def _require_discord_idle_receipt(bot):
+    if not bot.get("discord_connected") or bot.get("core_health") != "ready":
+        raise ValueError("Discord is not connected/ready; use failure recovery, not an idle cutover")
+    opening, jobs, maintenance = (bot.get(name) for name in (
+        "opening_input_dispatch", "interactive_signal_jobs", "background_maintenance"))
+    if not all(isinstance(value, dict) for value in (opening, jobs, maintenance)):
+        raise ValueError("native work-queue receipts required")
+    counts = [opening.get("inflight_mode_count"), maintenance.get("running_count")]
+    counts.extend(jobs.get(field) for field in (
+        "active_count", "running_count", "queued_count", "waiting_source_count"))
+    if any(type(value) is not int or value != 0 for value in counts):
+        raise ValueError("Discord has active, pending or unknown work")
+    if opening.get("scheduled_delivery_pending") is not False or opening.get("input_stages"):
+        raise ValueError("opening inputs/delivery still pending")
+
+
 def reload_plan(state, bot, sync, *, now, discord_only=False, engine_only=False, cuda_proof=None,
                 code_admission_only=False, events_path: Path | None = None,
                 active_session_recovery=False, preserve_open_inventory=False,
@@ -601,19 +617,7 @@ def reload_plan(state, bot, sync, *, now, discord_only=False, engine_only=False,
     if (not isinstance(modes, dict) or not modes or not isinstance(enabled, list)
             or not enabled or not set(enabled).issubset(modes)):
         raise ValueError("complete enabled-mode state required")
-    if not bot.get("discord_connected") or bot.get("core_health") != "ready":
-        raise ValueError("Discord is not connected/ready; use failure recovery, not an idle cutover")
-    opening, jobs, maintenance = (bot.get(name) for name in (
-        "opening_input_dispatch", "interactive_signal_jobs", "background_maintenance"))
-    if not all(isinstance(value, dict) for value in (opening, jobs, maintenance)):
-        raise ValueError("native work-queue receipts required")
-    counts = [opening.get("inflight_mode_count"), maintenance.get("running_count")]
-    counts.extend(jobs.get(field) for field in (
-        "active_count", "running_count", "queued_count", "waiting_source_count"))
-    if any(type(value) is not int or value != 0 for value in counts):
-        raise ValueError("Discord has active, pending or unknown work")
-    if opening.get("scheduled_delivery_pending") is not False or opening.get("input_stages"):
-        raise ValueError("opening inputs/delivery still pending")
+    _require_discord_idle_receipt(bot)
     idle_warmup = {"ready", "disabled", "pending"} if discord_only else {"ready", "disabled"}
     warmup = bot.get("startup_inference_warmup") or {}
     # An engine-only cutover preserves this exact idle Discord owner. Its
@@ -671,16 +675,66 @@ def wait_for_discord_idle_cutover(read_state, read_pair, *, events_path: Path | 
     cancelled, lock bypassed, or old observation reused.
     """
     deadline = time.monotonic() + timeout_seconds
+    owners = None
+    latest_revision = 0
     while True:
-        if initial is None:
-            state = read_state()
-            sync, bot, ack = read_pair()
+        read_needed = initial is None
+        if read_needed:
+            try:
+                sync, bot, ack = read_pair()
+            except ValueError as exc:
+                # The compact reader has its own one-second sub-deadline.
+                # Consume only the remaining cutover deadline and only for
+                # a real past heartbeat on these two previously matched owners.
+                if (str(exc) != "stale or future receipt: heartbeat_at" or owners is None
+                        or time.monotonic() >= deadline):
+                    raise
+                hint = read_object(SYNC_PATH)
+                peer = read_object(BOT_STATUS)
+                stamp = datetime.fromisoformat(str(hint.get("heartbeat_at", "")))
+                rev = hint.get("state_revision")
+                if (stamp.tzinfo is None or stamp > datetime.now(TAIPEI)
+                        or owners != (hint.get("engine_run_id"), peer.get("run_id"))
+                        or peer.get("engine_run_id") != owners[0]
+                        or type(rev) is not int or rev < latest_revision):
+                    raise
+                latest_revision = rev
+                time.sleep(min(.05, max(0., deadline - time.monotonic())))
+                if time.monotonic() >= deadline:
+                    raise
+                continue
         else:
             state, sync, bot, ack = initial
             initial = None
-        if ack.get("matched") is not True:
+        observed = (sync.get("engine_run_id"), bot.get("run_id"))
+        revision = sync.get("state_revision")
+        if (owners is not None and observed != owners
+                or not all(isinstance(item, str) and item for item in observed)
+                or observed[0] != bot.get("engine_run_id")
+                or type(revision) is not int or revision < max(latest_revision, 1)):
             raise ValueError("native owner pair changed before reload")
+        if ack.get("matched") is not True:
+            # A one-second observation can straddle the bot's one-second
+            # heartbeat. Re-observe only the same confirmed owners, never
+            # admit a lag or extend the original idle observation deadline.
+            seen = bot.get("engine_state_revision")
+            if (owners is not None and ack.get("stable_engine_pair") is True
+                    and type(seen) is int and 0 < seen == revision - 1
+                    and ack.get("revision_lag") == 1 and time.monotonic() < deadline):
+                latest_revision = revision
+                time.sleep(min(.05, max(0., deadline - time.monotonic())))
+                continue
+            raise ValueError("native owner pair changed before reload")
+        owners, latest_revision = observed, revision
         try:
+            if read_needed:
+                # A compact busy hint may postpone a large state read, never
+                # approve a cutover. Recheck all gates on the final snapshot.
+                _require_discord_idle_receipt(bot)
+                state = read_state()
+                if (state.get("state_revision", revision) != revision
+                        or state.get("engine_run_id", observed[0]) != observed[0]):
+                    raise ValueError("state changed during current ACK read")
             plan = reload_plan(state, bot, sync, now=datetime.now(TAIPEI),
                                discord_only=True, code_admission_only=True,
                                events_path=events_path, cuda_proof=cuda_proof)
