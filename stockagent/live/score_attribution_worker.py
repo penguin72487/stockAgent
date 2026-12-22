@@ -232,11 +232,24 @@ def _factorized_window_rows(features, rows):
     base_end = features.base.shape[-1]
     common_start = features.shape[-1] - features.common.shape[-1]
     values = np.zeros((len(rows), *features.shape[1:]), dtype=np.float32)
-    values[..., :base_end] = features.base[rows[:, None], order[None, :]]
-    values[..., common_start:] = features.common[rows, None, :]
+    # Normalize only the two raw sources, after conversion to the native
+    # Float32 layout. Codec members have already passed the finite check.
+    base = features.base[rows[:, None], order[None, :]]
+    common = np.asarray(features.common[rows], dtype=np.float32)
+    values[..., :base_end] = np.nan_to_num(base, nan=0., posinf=0., neginf=0.)
+    values[..., common_start:] = np.nan_to_num(common, nan=0., posinf=0., neginf=0.)[:, None, :]
     for dates, stocks, columns, member in features.compact_transfer_rectangles(rows):
-        values[np.ix_(dates, stocks, columns)] = member
-    return torch.from_numpy(values).nan_to_num_(nan=0., posinf=0., neginf=0.)
+        # The codec's rectangles are disjoint. Skip only bits equal to +0.
+        # Negative zero must survive. Limit the temporary indices to a single
+        # output date and keep contiguous high-density writes on the native path.
+        for date, block in zip(dates, member, strict=True):
+            bits = block.view(np.uint32)
+            if np.count_nonzero(bits) * 4 < bits.size:
+                i, j = np.nonzero(bits)
+                values[date, stocks[i], columns[j]] = block[i, j]
+            else:
+                values[date][np.ix_(stocks, columns)] = block
+    return torch.from_numpy(values)
 
 
 @lru_cache(maxsize=4096)
@@ -298,8 +311,10 @@ def _remember_work_window(key, tensor):
         _WINDOW_WORK.popitem(last=False)
 
 
-def load_window(root: Path, job: dict, device) -> torch.Tensor:
-    """Reconstruct the exact (normalized and ordered) logical model input."""
+def load_window(root: Path, job: dict, device, *, _scratch=None) -> torch.Tensor:
+    """Reconstruct one window. The opening lane may own one unshared CPU base."""
+    if _scratch is not None and (torch.device(device).type != "cpu" or job["window"].get("overlay") is not None):
+        raise ValueError("opening scratch requires an unmodified CPU base")
     from .completed_inference_cache import identity_digest
     if "_anchor" in job:
         from .score_reference_inputs import anchor_window_root
@@ -343,10 +358,18 @@ def load_window(root: Path, job: dict, device) -> torch.Tensor:
             # inputs, but not a mask, checkpoint or score result.
             reuse=(ref,witness[0],tuple(witness[1]),
                    identity_digest([window,job["symbols"],job["features"],job["window_dates"]]))
-            cached=_work_window(reuse)
+            # Scratch belongs to one synchronous opening pass. Never lend it
+            # to a public reader, or write an overlay into a borrowed tensor.
+            if _scratch is not None and reuse not in _scratch:
+                _scratch.clear()
+            owned = _scratch.get(reuse) if _scratch is not None else None
+            cached = owned if owned is not None else _work_window(reuse)
             if cached is not None:
                 if _factorized_source_readset(source,manifest,verify=False)!=witness:
                     raise StudyDeferred("original_changed")
+                if _scratch is not None and owned is None:
+                    cached = cached.clone()
+                    _scratch[reuse] = cached
                 return cached
         features = FactorizedPanelFeatures(witness[0], manifest, base, symbols=order, cache_bytes=128*1024**2,
             date_offset=contract["date_offset"], max_slab_bytes=2*1024**3, transfer_mode="dense_cpu")
@@ -364,7 +387,10 @@ def load_window(root: Path, job: dict, device) -> torch.Tensor:
             raise StudyDeferred("original_changed")
         result[-1, :, column] = torch.tensor(values, dtype=torch.float32, device=device)
     if reuse is not None:
-        _remember_work_window(reuse,result)
+        if _scratch is None:
+            _remember_work_window(reuse,result)
+        else:
+            _scratch[reuse] = result
     return result
 
 
@@ -1539,6 +1565,25 @@ def _opening_day_rotation(groups, cursor):
     return older + [latest] if cursor.get("last_worked") == latest[0] else [latest] + older
 
 
+def _opening_overlay(work, overlay, score):
+    """Apply only the last quote column for one synchronous score."""
+    column, values = overlay["column"], overlay["values"]
+    if (type(column) is not int or not 0 <= column < work.size(2)
+            or len(values) != work.size(1) or not all(math.isfinite(v) for v in values)):
+        raise StudyDeferred("original_changed")
+    target = work[-1, :, column]
+    saved = target.clone()
+    try:
+        target.copy_(torch.as_tensor(values,dtype=torch.float32))
+        version = work._version
+        result = score(work)
+        if work._version != version:
+            raise StudyDeferred("original_changed", component="opening_window_mutated")
+        return result
+    finally:
+        target.copy_(saved)
+
+
 def verify_recent_opening_scores(root, headers, *, deadline, clock=None):
     """Bounded evidence-only lane; don't drop pending jobs at the next date rollover."""
     from .completed_inference_cache import identity_digest
@@ -1566,6 +1611,7 @@ def verify_recent_opening_scores(root, headers, *, deadline, clock=None):
             break
     else:
         return dict(metrics)
+    scratch = {}
     for _,market,directories in sorted(agenda,key=lambda pair:(-pair[0],pair[1])):
         reusable, work = None, None
         for path in directories:
@@ -1579,20 +1625,16 @@ def verify_recent_opening_scores(root, headers, *, deadline, clock=None):
                     forward = _load_forward(job,mask)
                     overlay = job["window"].get("overlay")
                     if overlay is None:
-                        observed = load_window(root,job,"cpu")
+                        got, error, exact = reproduce_scores(forward,load_window(root,job,"cpu"),mask,expected)
                     else:
                         base = {k:v for k,v in job["window"].items() if k!="overlay"}
                         key = identity_digest([base,job["window_dates"],job["symbols"],job["features"]])
                         if reusable != key:
-                            work = load_window(root,{**job,"window":base},"cpu").clone()
+                            reusable, work = None, None
+                            work = load_window(root,{**job,"window":base},"cpu",_scratch=scratch)
                             reusable = key
-                        column, values = overlay["column"], overlay["values"]
-                        if (type(column) is not int or not 0 <= column < work.size(2)
-                                or len(values) != work.size(1) or not all(math.isfinite(v) for v in values)):
-                            raise StudyDeferred("original_changed")
-                        work[-1,:,column].copy_(torch.as_tensor(values,dtype=torch.float32))
-                        observed = work
-                    got, error, exact = reproduce_scores(forward,observed,mask,expected)
+                        got, error, exact = _opening_overlay(work,overlay,
+                            lambda tensor: reproduce_scores(forward,tensor,mask,expected))
                     code = forward.evaluated_code_sha256
                 else:
                     got,error,exact,code = None,math.inf,False,None
@@ -1600,10 +1642,13 @@ def verify_recent_opening_scores(root, headers, *, deadline, clock=None):
                     maximum_error=error,exact=exact,evaluated_code_sha256=code)
                 metrics[witness["status"]]+=1
             except StudyDeferred as error:
+                scratch.clear()
+                reusable, work = None, None
                 metrics[error.state]+=1
                 if error.state in {"waiting_original_files", "score_code_mismatch"}:
                     break
             except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
+                scratch.clear()
                 metrics[type(error).__name__]+=1
                 break
         del work

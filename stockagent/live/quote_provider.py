@@ -3081,6 +3081,14 @@ def serve_shared_day_trade_quote_requests(
     return results
 
 
+def _shioaji_snapshot_timeout_ms() -> int:
+    try:
+        value = int(os.environ.get("STOCKAGENT_SHIOAJI_SNAPSHOT_TIMEOUT_MS", "3000"))
+    except (TypeError, ValueError):
+        value = 3_000
+    return max(250, min(5_000, value))
+
+
 def _fetch_shioaji_stock_snapshots_once(
     symbols: list[str],
     fallback_prices: np.ndarray,
@@ -3136,19 +3144,7 @@ def _fetch_shioaji_stock_snapshots_once(
         queried_batches = (len(missing_codes) + 499) // 500
         avoided_batches = max(0, uncached_batches - queried_batches)
 
-        try:
-            configured_snapshot_timeout_ms = int(
-                os.environ.get(
-                    "STOCKAGENT_SHIOAJI_SNAPSHOT_TIMEOUT_MS",
-                    "3000",
-                )
-            )
-        except (TypeError, ValueError):
-            configured_snapshot_timeout_ms = 3_000
-        snapshot_timeout_ms = max(
-            250,
-            min(5_000, configured_snapshot_timeout_ms),
-        )
+        snapshot_timeout_ms = _shioaji_snapshot_timeout_ms()
         snapshot_batches: list[list[object]] = []
         for start in range(0, len(missing_codes), 500):
             batch_codes = missing_codes[start : start + 500]
@@ -3666,6 +3662,119 @@ def fetch_shioaji_futures_snapshot(
     raise AssertionError("unreachable Shioaji futures snapshot retry state")
 
 
+# The benchmark has one fallback observation per minute. Never queue another
+# SDK submission behind a native call that failed to return even with timeout=0.
+_SHIOAJI_FUTURES_PENDING = threading.Lock()
+
+
+def _request_futures_snapshots(
+    api: object,
+    logical_code: str,
+    contracts: dict[str, object],
+) -> tuple[list[Any], int]:
+    """Bound submission and callback together, without the stock cache mutex."""
+
+    timeout_ms = _shioaji_snapshot_timeout_ms()
+    details = {
+        "logical_code": logical_code,
+        "contract_count": len(contracts),
+        "contracts": list(contracts),
+        "batch_count": 1,
+        "nonblocking": True,
+        "timeout_ms": timeout_ms,
+    }
+    condition = threading.Condition()
+    closed = launched = submitted = False
+    response: tuple[list[Any], int] | None = None
+    failure: BaseException | None = None
+
+    def receive(rows: Any) -> None:
+        nonlocal response
+        received_ms = int(time.time() * 1000)
+        with condition:
+            if closed or response is not None or time.monotonic() >= deadline:
+                return
+            # The native callback supplies a list. Detach before returning to
+            # the SDK. Never decode, update a cache or touch a ledger here.
+            try:
+                materialized = list(rows or ())
+            except TypeError:
+                materialized = []
+            response = (materialized, received_ms)
+            condition.notify()
+
+    def submit() -> None:
+        nonlocal submitted, failure
+        error = None
+        try:
+            with condition:
+                if closed or time.monotonic() >= deadline:
+                    return
+            immediate = api.snapshots(list(contracts.values()), timeout=0, cb=receive)
+            if immediate:
+                receive(immediate)
+        except BaseException as exc:
+            error = exc
+        finally:
+            with condition:
+                submitted = True
+                if closed:
+                    # Caller already timed out during native submission.
+                    _SHIOAJI_FUTURES_PENDING.release()
+                else:
+                    failure = (TimeoutError("Shioaji futures submission timed out")
+                               if time.monotonic() >= deadline else error)
+                    condition.notify()
+
+    if not _SHIOAJI_FUTURES_PENDING.acquire(blocking=False):
+        raise RuntimeError("Shioaji futures snapshot submission still pending")
+    try:
+        _wait_stock_quote_query_slot()
+        if _SHIOAJI_STOCK_API is not api:
+            raise RuntimeError("Shioaji futures quote client changed before submission")
+        with shioaji_query(
+            api,
+            consumer="tw_day_trade_futures_benchmark",
+            method="snapshots",
+            asset_class="futures",
+            observe_usage=False,
+            details=details,
+        ) as set_ledger_result:
+            deadline = time.monotonic() + timeout_ms / 1000.0
+            with condition:
+                threading.Thread(
+                    target=submit, name="shioaji-futures-submit", daemon=True
+                ).start()
+                launched = True
+                while not submitted or (failure is None and response is None):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        details["timed_out_batch_count"] = 1
+                        raise TimeoutError("Shioaji futures snapshot timed out")
+                    condition.wait(remaining)
+                if failure is not None:
+                    if isinstance(failure, TimeoutError):
+                        details["timed_out_batch_count"] = 1
+                        raise TimeoutError("Shioaji futures submission timed out") from failure
+                    if response is not None:
+                        # Once rows arrived a disconnect cannot safely be
+                        # retried as if submission had failed before delivery.
+                        raise RuntimeError("Futures submission failed after delivery") from failure
+                    raise failure
+                assert response is not None
+                result = response
+            set_ledger_result(result[0])
+            if _SHIOAJI_STOCK_API is not api:
+                raise RuntimeError("Shioaji futures quote client changed during request")
+            details["completed_batch_count"] = 1
+            return result
+    finally:
+        with condition:
+            closed = True
+            if not launched or submitted:
+                _SHIOAJI_FUTURES_PENDING.release()
+
+
 def _fetch_shioaji_futures_snapshot_once(
     logical_code: str = "TXFR1",
     *,
@@ -3711,73 +3820,59 @@ def _fetch_shioaji_futures_snapshot_once(
             contract = api.contracts.get(code)
             if contract is not None:
                 contracts[code] = contract
-        requested_contracts = list(contracts.values())
-        with shioaji_query(
-            api,
-            consumer="tw_day_trade_futures_benchmark",
-            method="snapshots",
-            asset_class="futures",
-            observe_usage=False,
-            details={
-                "logical_code": normalized_logical,
-                "contract_count": len(requested_contracts),
-                "contracts": list(contracts),
-            },
-        ) as set_ledger_result:
-            rows = list(api.snapshots(requested_contracts))
-            received_ms = int(time.time() * 1000)
-            set_ledger_result(rows)
-        quotes: dict[str, dict[str, float | int | str | None]] = {}
-        for row in rows:
-            code = str(getattr(row, "code", "") or "").strip().upper()
-            contract = contracts.get(code)
-            if not code or contract is None:
-                continue
-            values = _shioaji_snapshot_values(
-                row,
-                contract,
-                received_ms=received_ms,
+
+    rows, received_ms = _request_futures_snapshots(api, normalized_logical, contracts)
+    quotes: dict[str, dict[str, float | int | str | None]] = {}
+    for row in rows:
+        code = str(getattr(row, "code", "") or "").strip().upper()
+        contract = contracts.get(code)
+        if not code or contract is None:
+            continue
+        values = _shioaji_snapshot_values(
+            row,
+            contract,
+            received_ms=received_ms,
+        )
+        delivery_date = getattr(contract, "delivery_date", None)
+        last_trading_date = getattr(contract, "last_trading_date", None)
+        quotes[code] = {
+            "contract_code": code,
+            "last": values.get("price"),
+            "bid": values.get("bid"),
+            "ask": values.get("ask"),
+            "bid_volume": values.get("bid_volume"),
+            "ask_volume": values.get("ask_volume"),
+            "quote_at": datetime.fromtimestamp(
+                received_ms / 1000.0,
+                tz=timezone.utc,
             )
-            delivery_date = getattr(contract, "delivery_date", None)
-            last_trading_date = getattr(contract, "last_trading_date", None)
-            quotes[code] = {
-                "contract_code": code,
-                "last": values.get("price"),
-                "bid": values.get("bid"),
-                "ask": values.get("ask"),
-                "bid_volume": values.get("bid_volume"),
-                "ask_volume": values.get("ask_volume"),
-                "quote_at": datetime.fromtimestamp(
-                    received_ms / 1000.0,
-                    tz=timezone.utc,
-                )
-                .astimezone(ZoneInfo("Asia/Taipei"))
-                .isoformat(timespec="milliseconds"),
-                "source": "shioaji:futures_snapshot",
-                "logical_code": normalized_logical if code == current_code else None,
-                "delivery_month": str(getattr(contract, "delivery_month", "") or ""),
-                "delivery_date": (
-                    delivery_date.isoformat()
-                    if hasattr(delivery_date, "isoformat")
-                    else str(delivery_date or "")
-                ),
-                "last_trading_date": (
-                    last_trading_date.isoformat()
-                    if hasattr(last_trading_date, "isoformat")
-                    else str(last_trading_date or delivery_date or "")
-                ),
-            }
-        if current_code not in quotes:
-            raise RuntimeError(
-                f"Shioaji returned no usable current futures snapshot: {current_code}"
-            )
-        return {
-            "logical_code": normalized_logical,
-            "current_contract_code": current_code,
-            "quotes": quotes,
-            "received_at": quotes[current_code]["quote_at"],
-            "source": "shioaji:futures_snapshot+contract_v2_target",
+            .astimezone(ZoneInfo("Asia/Taipei"))
+            .isoformat(timespec="milliseconds"),
+            "source": "shioaji:futures_snapshot",
+            "logical_code": normalized_logical if code == current_code else None,
+            "delivery_month": str(getattr(contract, "delivery_month", "") or ""),
+            "delivery_date": (
+                delivery_date.isoformat()
+                if hasattr(delivery_date, "isoformat")
+                else str(delivery_date or "")
+            ),
+            "last_trading_date": (
+                last_trading_date.isoformat()
+                if hasattr(last_trading_date, "isoformat")
+                else str(last_trading_date or delivery_date or "")
+            ),
         }
+    if current_code not in quotes:
+        raise RuntimeError(
+            f"Shioaji returned no usable current futures snapshot: {current_code}"
+        )
+    return {
+        "logical_code": normalized_logical,
+        "current_contract_code": current_code,
+        "quotes": quotes,
+        "received_at": quotes[current_code]["quote_at"],
+        "source": "shioaji:futures_snapshot+contract_v2_target",
+    }
 
 
 def fetch_futures_snapshot_prefer_stream(

@@ -169,7 +169,7 @@ from stockagent.data.tw_current_trading_universe import TWTradingUniversePending
 from stockagent.live.stock_history import StockHistoryResult, load_stock_history
 from stockagent.live.time_display import DEFAULT_DISPLAY_TIMEZONE, display_timezone_label, format_display_time
 from services.discord_bot.source_watchdog import SourceOperationRegistry
-from services.discord_bot.opening_source_retry import DeviceRetry, lane as _opening_retry_lane, source_epoch as _opening_source_epoch, writer_active as _opening_writer_active
+from services.discord_bot.opening_source_retry import DeviceRetry, lane as _opening_retry_lane, source_epoch as _native_opening_source_epoch, writer_active as _opening_writer_active
 from stockagent.service_layout import service_path
 
 
@@ -2571,6 +2571,84 @@ def _updater_error(command, reason):
     return _OpeningActivationRetry(reason, command) if _opening_retry_lane(command) else BotUserError(reason)
 
 
+_TW_OPEN_STOCK = ("scripts/activate_tw_public_opening_data.py", "--link", "data_tw_public")
+_TW_OPEN_PRICE = _TW_OPEN_STOCK + ("--market", "tw_day_trade_multi_basis_22")
+_TW_OPEN_PROJECTION = ("scripts/update_tw_day_trade_factorized_live.py", "--phase", "preopen")
+
+
+def _opening_source_epoch(root, command):
+    # The price-only activator accepts either of two 08:30 records. A new
+    # latest gate must invalidate the negative cache even before its TTL.
+    epoch = _native_opening_source_epoch(root, command)
+    if epoch is not None and tuple(command[1:]) == _TW_OPEN_PRICE:
+        return epoch + (_opening_parent_generation(root / "artifacts/data_refresh/tw_public/0830/latest.json"),)
+    return epoch
+
+
+@lru_cache(maxsize=16)
+def _opening_capacity_blocked(args, day, files):
+    """Memoize only a negative fact about specific local file generations."""
+    receipts = []
+    for path, generation in files:
+        with path.open("rb") as handle:
+            raw = handle.read(generation[2] + 1)
+        if len(raw) != generation[2] or _opening_parent_generation(path) != generation:
+            raise ValueError("changing opening source")
+        receipts.append(json.loads(raw))
+    record = receipts[0]
+    if str(record.get("started_at_taipei") or "")[:10] != day:
+        return False
+    if args == _TW_OPEN_PROJECTION:
+        # exact_opening_context requires status=ok, regardless of the
+        # projection or company-action generation.
+        return record.get("status") == "capacity_deferred"
+    if record.get("phase") != "preopen_all" or record.get("status") != "failed":
+        return False
+    from stockagent.live.tw_opening_source_scope import PRICE_UNUSED
+    for failure in record.get("failed_datasets") or ():
+        dataset = failure.get("dataset")
+        if (not isinstance(dataset, str) or not dataset
+                or failure.get("message") != "provider_working_source_capacity_deferred"):
+            continue
+        if args == _TW_OPEN_STOCK:
+            return True
+        # A price model may omit a small collector set OR have an exact
+        # full 08:30 receipt. Never assume the full lane has failed.
+        if dataset not in PRICE_UNUSED and all(
+                g.get("status") != "ok" or str(g.get("started_at_taipei") or "")[:10] != day
+                for g in receipts[1:]):
+            return True
+    return False
+
+
+def _opening_wait_for_capacity(command, key):
+    """Suppress repeat child launches only while a mandatory input cannot pass.
+
+    No result is accepted here. Observe new file identities on the next
+    scheduler tick. Unknown commands and unreadable inputs use normal retries.
+    """
+    args = command[1:]
+    if (not command or command[0] != sys.executable
+            or args not in (_TW_OPEN_STOCK, _TW_OPEN_PRICE, _TW_OPEN_PROJECTION)
+            or _pre_signal_failure_ttl_seconds() <= 0):
+        return False
+    day = datetime.now(ZoneInfo("Asia/Taipei")).date().isoformat()
+    if not isinstance(key, str) or not key.startswith(day + ":"):
+        return False
+    root = ROOT / "artifacts/data_refresh/tw_public"
+    paths = [root / ("completed_session/latest.json" if args == _TW_OPEN_PROJECTION
+                     else "publications/preopen_all/latest.json")]
+    if args == _TW_OPEN_PRICE:
+        paths.extend((root / "0830/accepted.json", root / "0830/latest.json"))
+    files = tuple((p, _opening_parent_generation(p)) for p in paths)
+    if any(not g or not 0 < g[2] <= 4_000_000 for _, g in files):
+        return False
+    try:
+        return _opening_capacity_blocked(args, day, files)
+    except (OSError, ValueError, AttributeError, TypeError, RecursionError):
+        return False
+
+
 def _opening_activation_waiting(cfg, key):
     writer = bot._scheduled_writer_waits.get(cfg.market)
     if writer is not None:
@@ -2583,7 +2661,8 @@ def _opening_activation_waiting(cfg, key):
     if wait is None:
         return False
     command = tuple(_mode_pre_signal_command(cfg))
-    if wait == (key, command) and _recent_pre_signal_failure(command) is not None:
+    if wait == (key, command) and (
+            _opening_wait_for_capacity(command, key) or _recent_pre_signal_failure(command) is not None):
         return True
     bot._scheduled_activation_waits.pop(cfg.market, None)
     if wait[0] == key:
@@ -2704,7 +2783,8 @@ def _tw_data_layer_lock_path(command: list[str]) -> Path | None:
     return path if path.is_absolute() else ROOT / path
 
 
-def _wait_for_existing_tw_data_update(command: list[str], *, timeout_seconds: int) -> bool:
+def _wait_for_existing_tw_data_update(command: list[str], *, timeout_seconds: int,
+                                      defer_opening_writer: bool = False) -> bool:
     """Wait for an actual source writer, not concurrent source readers.
 
     The canonical TW refresh lock uses shared leases for model reads and an
@@ -2721,7 +2801,13 @@ def _wait_for_existing_tw_data_update(command: list[str], *, timeout_seconds: in
     try:
         try:
             fcntl.flock(handle.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError:
+        except BlockingIOError as exc:
+            if defer_opening_writer:
+                # The scheduler already owns a generation-aware writer wakeup.
+                # Release the same-command mutex before another market queues.
+                raise TWPublicSourceUpdatePending(
+                    lock_path.parent.parent / "data_tw_public", lock_path
+                ) from exc
             print(
                 f"[pre-signal] existing TW data update owns lock={_display_path(lock_path)}; waiting",
                 flush=True,
@@ -2775,6 +2861,20 @@ def _run_pre_signal_command(
     if not cfg.pre_signal_command:
         return
     command = _mode_pre_signal_command(cfg)
+    if getattr(cfg, "day_trade_simulation_enabled", False):
+        lane = _opening_retry_lane(command)
+        if lane == "projection":
+            source = (ROOT / "data_tw_public").resolve()
+            lease = source.parent / ".locks/tw-public-refresh.lock"
+        elif lane == "stock":
+            lease = _tw_data_layer_lock_path(command)
+            source = lease.parent.parent / "data_tw_public" if lease is not None else None
+        else:
+            lease = None
+        if lease is not None and _opening_writer_active(lease) is True:
+            # Do not queue behind a sibling or start a 600-second child loop.
+            # This observation only defers. Unlock always retries native gates.
+            raise TWPublicSourceUpdatePending(source, lease)
     with _pre_signal_run_lock(command):
         _run_pre_signal_command_serialized(cfg, bypass_cache=bypass_cache)
 
@@ -2812,7 +2912,12 @@ def _run_pre_signal_command_serialized(
             flush=True,
         )
         raise _updater_error(command, recent_failure)
-    if _wait_for_existing_tw_data_update(command, timeout_seconds=timeout_seconds):
+    immediate = bool(getattr(cfg, "day_trade_simulation_enabled", False)
+                     and _opening_retry_lane(command) == "stock")
+    if _wait_for_existing_tw_data_update(
+        command, timeout_seconds=timeout_seconds,
+        **({"defer_opening_writer": True} if immediate else {}),
+    ):
         log_path = ROOT / "artifacts" / "discord_bot" / "pre_signal_commands.log"
         try:
             _validate_pre_signal_download_artifacts(cfg, command, log_path)
